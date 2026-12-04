@@ -1,3 +1,7 @@
+**[← Home](../README.md)** · [Docs Hub](README.md) · **Architecture** · [Kindle Hardware](hardware_kindle.md) · [HTTP API](api.md) · [Security](security.md) · [Development](development.md)
+
+---
+
 # Architecture & System Design
 
 **FolioCast v2** is a general-purpose, worldwide e-ink dashboard engine engineered to deliver real-time transit, micromobility, weather, and custom HTTP/JSON telemetry to ultra-low-power displays (jailbroken Amazon Kindle Paperwhite 5 devices) and web browsers with minimal energy consumption and end-to-end Ed25519 verification.
@@ -6,72 +10,12 @@
 
 ## 1. System Topology
 
-```mermaid
-flowchart TD
-    subgraph External["External Data Feeds"]
-        GTFS["Generic GTFS Static + GTFS-RT (Any Agency Worldwide)"]
-        NJT["First-Party Examples: NJ Transit Bus & NJ Transit Rail"]
-        GBFS["Generic GBFS v2/v3 & Citi Bike NYC/NJ"]
-        METEO["Open-Meteo Weather API (Metric & Imperial)"]
-        HTTP_SRC["Arbitrary HTTP/JSON & Home Assistant"]
-    end
+<p align="center">
+  <img src="images/architecture-overview.png" alt="FolioCast v2 system architecture and data flow" width="100%" />
+</p>
 
-    subgraph Server["Host Server (server/, 28 Modules)"]
-        direction TB
-        SiteStore["Site Configuration Store (site_config.py, geo.py)"]
-        FeedMgr["Feed Registry & Demand-Driven Manager (feeds.py, observations.py)"]
-        Providers["Pluggable Providers (server/providers/*.py)"]
-        DashEngine["Unified Declarative DSL & Renderer (dashboards.py, dashboard_dsl.py, canvas.py, render_dashboard.py)"]
-        ScheduleEngine["Schedule State Machine v2 (state_machine.py)"]
-        FleetReg["Device Registry (device_registry.py)"]
-        WebUI["Web UI & API Server (server.py :8000, web_ui.py, ota.py, identity.py)"]
-        DiscoveryResp["Discovery Responder (discovery.py :8001 / mDNS _foliocast._tcp.local.)"]
-
-        SiteStore --> FeedMgr
-        FeedMgr --> Providers
-        Providers --> DashEngine
-        DashEngine --> WebUI
-        ScheduleEngine --> WebUI
-        FleetReg --> WebUI
-    end
-
-    subgraph Client["Kindle Paperwhite Client (client-go/)"]
-        direction TB
-        Bootstrap["FolioCast.sh (Cascading LAN Discovery & Supervisor)"]
-        GoBinary["foliocast-arm Native Go Binary"]
-
-        subgraph Subsystems["foliocast-arm Subsystems"]
-            Disc["discovery.go (UDP 8001 FOLIOCAST_DISCOVER & /24 Sweep)"]
-            Http["dashboard.go (ETag 304 Polling, foliocast-resp-v2 & OTA)"]
-            Sec["security.go & internal/otasig (Ed25519 & Constant-Time SHA-256)"]
-            Ev["input.go & gesture.go (Evdev Touch & Dynamic Policy Button Bar)"]
-            Overlay["interaction.go (Interaction Overlay & Policy v2 Parser)"]
-            Disp["kindle.go & panel.go (Framebuffer Geometry, eips & Frontlight)"]
-            PwrMgmt["power.go (Clamped RTC Wakealarm & Kernel Suspend)"]
-            Act["actions.go & launcher.go (Lifecycle Actions, Probes & Launcher Sync)"]
-        end
-
-        Bootstrap -->|Launch & Recovery| GoBinary
-        GoBinary --> Subsystems
-    end
-
-    subgraph HW["Kindle Hardware"]
-        FB["E-Ink Display (/dev/fb0)"]
-        Touch["pt_mt Digitizer (/dev/input/event1)"]
-        Pwr["bd71828-pwrkey (/dev/input/event0)"]
-        Light["Frontlight Controller (lipc / powerd)"]
-        RTC["Hardware RTC (/sys/class/rtc/rtc0/wakealarm)"]
-    end
-
-    External --> Providers
-    WebUI -->|"dashboard.png, Signed OTA, X-FolioCast-Policy"| Http
-    Disc --> DiscoveryResp
-    Disp --> FB
-    Touch --> Ev
-    Pwr --> Ev
-    Http --> Light
-    PwrMgmt --> RTC
-```
+> [!NOTE]
+> All three tiers communicate over explicit, narrow boundaries: upstream feeds normalize into typed `Observation[T]` envelopes, the declarative DSL renders directly at native panel resolution (`1648×1236`), and the Kindle client authenticates every poll and OTA binary against a compile-time pinned Ed25519 key.
 
 ---
 
@@ -134,10 +78,14 @@ The schedule is a configurable two-layer state machine (`version: 2`). The serve
 ```mermaid
 stateDiagram-v2
     direction LR
-    offpeak --> peak: window start
-    peak --> offpeak: window end
-    offpeak --> overnight: window start
-    overnight --> offpeak: window end
+    state "Off-Peak (Idle)" as offpeak
+    state "Peak (Interactive)" as peak
+    state "Overnight (Dormant)" as overnight
+
+    offpeak --> peak: Commute window starts
+    peak --> offpeak: Commute window ends
+    offpeak --> overnight: Sleep window starts
+    overnight --> offpeak: Morning wake
 ```
 
 Each phase defines presentation, cadence, lighting, telemetry, suspend, and view behavior:
@@ -191,14 +139,17 @@ The Kindle client is a statically linked **Go 1.27** binary (`foliocast-arm`) co
 ```mermaid
 stateDiagram-v2
     direction LR
+    state "Idle (Follows Server Phase)" as Idle
+    state "Session (90s Interactive Wake)" as Session
+    state "Hold (Manual View / Light Override)" as Hold
+
     [*] --> Idle
-    Idle --> Session: EvPowerWake
-    Session --> Session: EvTouch (extends hold)
-    Session --> Hold: EvSessionEnd (timeout)
-    Idle --> Hold: EvDataTap / EvViewTap / EvLightTap
-    Hold --> Session: EvPowerWake
-    Hold --> Idle: EvPhaseChanged (clears overrides)
-    Hold --> Idle: EvTick (timers expired)
+    Idle --> Session: Power button wake
+    Session --> Session: Any touch resets 90s timer
+    Session --> Hold: 90s timeout
+    Idle --> Hold: Tab / brightness / refresh tap
+    Hold --> Session: Power button wake
+    Hold --> Idle: Phase changes or hold expires
 ```
 
 - **`idle`**: Server schedule phase applies unchanged.

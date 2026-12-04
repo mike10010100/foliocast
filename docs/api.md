@@ -1,6 +1,13 @@
+**[← Home](../README.md)** · [Docs Hub](README.md) · [Architecture](architecture.md) · [Kindle Hardware](hardware_kindle.md) · **HTTP API** · [Security](security.md) · [Development](development.md)
+
+---
+
 # HTTP API & Protocol Reference
 
 This document specifies all HTTP endpoints exposed by the **FolioCast v2 Server** (`server/server.py`). All protocol headers use `X-FolioCast-*` and all cryptographic signatures use `foliocast-*-v2`.
+
+> [!NOTE]
+> Read-only rendering and health endpoints are open on the LAN; every state-mutating or administrative endpoint requires `X-FolioCast-Token` over `POST` (or `DELETE /api/feeds/<id>`) with zero loopback bypass.
 
 ---
 

@@ -1,6 +1,14 @@
+**[← Home](../README.md)** · **Docs Hub** · [Architecture](architecture.md) · [Kindle Hardware](hardware_kindle.md) · [HTTP API](api.md) · [Security](security.md) · [Development](development.md)
+
+---
+
 # FolioCast Documentation Hub
 
 Welcome to the **FolioCast v2** technical documentation. This hub covers quick local exploration, worldwide transit/IoT feed configuration, Kindle Paperwhite 5 deployment, system architecture, HTTP APIs, cryptographic security, and developer quality gates.
+
+<p align="center">
+  <img src="images/architecture-overview.png" alt="FolioCast v2 system architecture overview" width="100%" />
+</p>
 
 ---
 
@@ -78,3 +86,6 @@ No. `v2.0.0` is a clean breaking protocol release (`X-FolioCast-*` headers, `fol
 
 ### How does the Kindle update itself on v2.x?
 `foliocast-arm` checks `X-FolioCast-Version` and `X-FolioCast-SHA256` on authenticated polls, downloads `/foliocast-arm.manifest` and `/foliocast-arm`, verifies the `foliocast-ota-v2` Ed25519 signature, strict SemVer increase, exact byte size, and constant-time SHA-256 digest, updates `/mnt/us/documents/foliocast_backup`, and hot-reloads via `syscall.Exec`. It also embeds `FolioCast.sh` via `//go:embed` to self-update the launcher script on disk.
+
+> [!TIP]
+> Looking for ready-to-copy city or smart-home configs? Start with **[`config/examples/`](../config/examples/README.md)** for Hoboken (Bus/Rail/PATH), NYC MTA Subway, Boston MBTA, Zürich Metric, and Home Assistant packs.
