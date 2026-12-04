@@ -956,7 +956,16 @@ class ConfigStore:
     def _apply_runtime_overrides(self, cfg: ScheduleConfig) -> ScheduleConfig:
         phase = cfg.force_phase
         if self._override_phase is not None:
-            phase = self._override_phase
+            if self._override_phase and self._override_phase not in cfg.phases:
+                self._log(
+                    f"[Schedule] clearing stale phase override {self._override_phase!r}: phase no longer defined."
+                )
+                self._override_phase = None
+                phase = ""
+            else:
+                phase = self._override_phase
+        if phase and phase not in cfg.phases:
+            phase = ""
         fast_poll = cfg.force_fast_poll
         if self._override_fast_poll is not None:
             fast_poll = self._override_fast_poll

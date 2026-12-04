@@ -723,6 +723,23 @@ func TestBuildReexecArgs(t *testing.T) {
 	if !strings.Contains(joined2, "-view evening") {
 		t.Errorf("expected manual view preserved: %v", args2)
 	}
+
+	// Mode transition strips prior mode flags so sleep-suspend -> sleep does not loop
+	stripped := stripModeFlags([]string{"/tmp/foliocast-arm", "-server", "http://old:8000", "-sleep", "-suspend", "-launcher", "FolioCast.sh"})
+	args3 := append(buildReexecArgs(stripped, "http://new:8000", "weather", true), modeFlags("sleep")...)
+	joined3 := strings.Join(args3, " ")
+	if strings.Contains(joined3, "-suspend") {
+		t.Errorf("old -suspend flag must be stripped on mode switch: %v", args3)
+	}
+	if !strings.Contains(joined3, "-sleep") || !strings.Contains(joined3, "-view weather") || !strings.Contains(joined3, "-launcher FolioCast.sh") {
+		t.Errorf("unexpected mode switch args: %v", args3)
+	}
+	if gotMode := ResolveRunMode(args3); gotMode != ModeSleep || wantsSuspend(args3) {
+		t.Errorf("re-exec args parsed as mode=%v suspend=%v, want sleep/false", gotMode, wantsSuspend(args3))
+	}
+	if stripModeFlags(nil) != nil {
+		t.Error("expected nil for empty args")
+	}
 }
 
 func TestUpdateBackup(t *testing.T) {
@@ -734,16 +751,28 @@ func TestUpdateBackup(t *testing.T) {
 	src := filepath.Join(td, "src-binary")
 	_ = os.WriteFile(src, []byte("binary-content"), 0755)
 
-	var wroteBackup bool
+	var wrotePrimary, wroteLegacy bool
+	osStat = func(path string) (os.FileInfo, error) {
+		if path == LegacyBackupPath {
+			return os.Stat(src)
+		}
+		return nil, os.ErrNotExist
+	}
 	osWriteFile = func(path string, data []byte, perm os.FileMode) error {
+		if strings.Contains(path, "foliocast_backup") {
+			wrotePrimary = true
+		}
 		if strings.Contains(path, "tracker_backup") {
-			wroteBackup = true
+			wroteLegacy = true
 		}
 		return nil
 	}
 	updateBackup(src)
-	if !wroteBackup {
-		t.Error("expected backup file to be written")
+	if !wrotePrimary {
+		t.Error("expected foliocast_backup file to be written")
+	}
+	if !wroteLegacy {
+		t.Error("expected existing legacy tracker_backup file to be synced")
 	}
 
 	// Write failure fails silently

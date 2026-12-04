@@ -154,6 +154,23 @@ func parsePollInterval(s string) int {
 	return v
 }
 
+func stripModeFlags(origArgs []string) []string {
+	if len(origArgs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(origArgs))
+	out = append(out, origArgs[0])
+	for i := 1; i < len(origArgs); i++ {
+		switch strings.ToLower(strings.TrimSpace(origArgs[i])) {
+		case "-resident", "--resident", "-oneshot", "--oneshot", "-sleep", "--sleep", "-suspend", "--suspend":
+			continue
+		default:
+			out = append(out, origArgs[i])
+		}
+	}
+	return out
+}
+
 func buildReexecArgs(origArgs []string, server, view string, manualViewActive bool) []string {
 	var kept []string
 	skipNext := false
@@ -188,17 +205,63 @@ func buildReexecArgs(origArgs []string, server, view string, manualViewActive bo
 	return result
 }
 
+func writeAtomicBackup(dst string, data []byte) {
+	tmpBackup := dst + ".tmp"
+	if err := osWriteFile(tmpBackup, data, 0755); err != nil {
+		return
+	}
+	_ = osRename(tmpBackup, dst)
+}
+
 func updateBackup(src string) {
 	data, err := osReadFile(src)
 	if err != nil {
 		return
 	}
-	tmpBackup := "/mnt/us/documents/tracker_backup.tmp"
-	backupPath := "/mnt/us/documents/tracker_backup"
-	if err := osWriteFile(tmpBackup, data, 0755); err != nil {
-		return
+	writeAtomicBackup(BackupPath, data)
+	if _, err := osStat(LegacyBackupPath); err == nil {
+		writeAtomicBackup(LegacyBackupPath, data)
 	}
-	_ = osRename(tmpBackup, backupPath)
+}
+
+func (tc *TrackerClient) fetchOTAEndpoint(ctx context.Context, paths ...string) (*http.Response, error) {
+	server := tc.getServerURL()
+	var lastResp *http.Response
+	var lastErr error
+	for _, p := range paths {
+		req, err := http.NewRequestWithContext(ctx, "GET", server+p, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("X-Tracker-Client-ID", tc.getClientID())
+		req.Header.Set("X-Tracker-Client-Version", Version)
+		if fw := GetFirmwareVersion(); fw != "" {
+			req.Header.Set("X-Tracker-Firmware", fw)
+		}
+		resp, err := otaHTTPClient.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode == http.StatusOK {
+			if lastResp != nil {
+				lastResp.Body.Close()
+			}
+			return resp, nil
+		}
+		if lastResp != nil {
+			lastResp.Body.Close()
+		}
+		lastResp = resp
+		if resp.StatusCode != http.StatusNotFound {
+			return resp, nil
+		}
+	}
+	if lastResp != nil {
+		return lastResp, nil
+	}
+	return nil, lastErr
 }
 
 // maybeUpdateBinary downloads and installs a new binary if the version/SHA
@@ -225,18 +288,8 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 
 	server := tc.getServerURL()
 
-	// Step 1: GET /tracker-arm.manifest
-	req, err := http.NewRequestWithContext(ctx, "GET", server+"/tracker-arm.manifest", nil)
-	if err != nil {
-		recordOTAFailure(serverSHA)
-		return false
-	}
-	req.Header.Set("X-Tracker-Client-ID", tc.getClientID())
-	req.Header.Set("X-Tracker-Client-Version", Version)
-	if fw := GetFirmwareVersion(); fw != "" {
-		req.Header.Set("X-Tracker-Firmware", fw)
-	}
-	resp, err := otaHTTPClient.Do(req)
+	// Step 1: GET /foliocast-arm.manifest (fallback to /tracker-arm.manifest)
+	resp, err := tc.fetchOTAEndpoint(ctx, "/foliocast-arm.manifest", "/tracker-arm.manifest")
 	if err != nil {
 		recordOTAFailure(serverSHA)
 		return false
@@ -264,7 +317,7 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 		recordOTAFailure(serverSHA)
 		return false
 	}
-	if ownSHA != "" && manifest.SHA256 == ownSHA {
+	if ownSHA != "" && VerifySHA256(manifest.SHA256, ownSHA) {
 		recordOTAFailure(serverSHA)
 		return false
 	}
@@ -273,19 +326,9 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 		return false
 	}
 
-	// Step 3: GET /tracker-arm with dedicated client
+	// Step 3: GET /foliocast-arm (fallback to /tracker-arm) with dedicated client
 	tc.logRemote(fmt.Sprintf("Downloading verified update v%s (size: %d)...", manifest.Version, manifest.Size))
-	binReq, err := http.NewRequestWithContext(ctx, "GET", server+"/tracker-arm", nil)
-	if err != nil {
-		recordOTAFailure(serverSHA)
-		return false
-	}
-	binReq.Header.Set("X-Tracker-Client-ID", tc.getClientID())
-	binReq.Header.Set("X-Tracker-Client-Version", Version)
-	if fw := GetFirmwareVersion(); fw != "" {
-		binReq.Header.Set("X-Tracker-Firmware", fw)
-	}
-	binResp, err := otaHTTPClient.Do(binReq)
+	binResp, err := tc.fetchOTAEndpoint(ctx, "/foliocast-arm", "/tracker-arm")
 	if err != nil {
 		recordOTAFailure(serverSHA)
 		return false
@@ -318,7 +361,7 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 		return false
 	}
 	actualSHA := hex.EncodeToString(hasher.Sum(nil))
-	if actualSHA != manifest.SHA256 {
+	if !VerifySHA256(manifest.SHA256, actualSHA) {
 		tc.logRemote(fmt.Sprintf("OTA download checksum mismatch: %s != %s", actualSHA, manifest.SHA256))
 		recordOTAFailure(serverSHA)
 		return false
@@ -537,7 +580,7 @@ func (tc *TrackerClient) processControlHeaders(ctx context.Context, header http.
 	if want := strings.ToLower(strings.TrimSpace(header.Get("X-Tracker-Mode"))); want != "" && want != currentModeName() {
 		if flags := modeFlags(want); flags != nil {
 			tc.logRemote(fmt.Sprintf("Server requested run mode %q; relaunching.", want))
-			rebuiltArgs := buildReexecArgs(os.Args, tc.getServerURL(), tc.getViewMode(), tc.isManualViewActive())
+			rebuiltArgs := buildReexecArgs(stripModeFlags(os.Args), tc.getServerURL(), tc.getViewMode(), tc.isManualViewActive())
 			rebuiltArgs = append(rebuiltArgs, flags...)
 			if err := sysExec(BinaryPath, rebuiltArgs, os.Environ()); err != nil {
 				tc.logRemote(fmt.Sprintf("Mode relaunch exec FAILED (%v); staying in %q.", err, currentModeName()))
@@ -549,16 +592,18 @@ func (tc *TrackerClient) processControlHeaders(ctx context.Context, header http.
 	if !tc.overlayNow().LightingHeld() {
 		brightStr := header.Get("X-Kindle-Brightness")
 		warmStr := header.Get("X-Kindle-Warmth")
-		currB := lipcGet("com.lab126.powerd", "flIntensity")
-		currW := lipcGet("com.lab126.powerd", "schedAmberLevel")
+		if brightStr != "" || warmStr != "" {
+			currB := lipcGet("com.lab126.powerd", "flIntensity")
+			currW := lipcGet("com.lab126.powerd", "schedAmberLevel")
 
-		if brightVal, err := strconv.Atoi(brightStr); err == nil && brightVal >= 0 && brightVal <= 24 && brightStr != currB {
-			lipcSet("com.lab126.powerd", "flIntensity", brightStr)
-			tc.logRemote(fmt.Sprintf("Commute auto-lighting applied: brightness %s -> %s", currB, brightStr))
-		}
-		if warmVal, err := strconv.Atoi(warmStr); err == nil && warmVal >= 0 && warmVal <= 24 && warmStr != currW {
-			lipcSet("com.lab126.powerd", "schedAmberLevel", warmStr)
-			tc.logRemote(fmt.Sprintf("Commute auto-lighting applied: warmth %s -> %s", currW, warmStr))
+			if brightVal, err := strconv.Atoi(brightStr); err == nil && brightVal >= 0 && brightVal <= 24 && brightStr != currB {
+				lipcSet("com.lab126.powerd", "flIntensity", brightStr)
+				tc.logRemote(fmt.Sprintf("Commute auto-lighting applied: brightness %s -> %s", currB, brightStr))
+			}
+			if warmVal, err := strconv.Atoi(warmStr); err == nil && warmVal >= 0 && warmVal <= 24 && warmStr != currW {
+				lipcSet("com.lab126.powerd", "schedAmberLevel", warmStr)
+				tc.logRemote(fmt.Sprintf("Commute auto-lighting applied: warmth %s -> %s", currW, warmStr))
+			}
 		}
 	}
 }

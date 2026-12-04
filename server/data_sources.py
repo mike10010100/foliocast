@@ -7,8 +7,10 @@ system status, static data, and external HTTP/JSON endpoints (e.g. Home Assistan
 import json
 import logging
 import os
+import re
 import threading
 import time
+import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
 from typing import Any, Optional
@@ -169,6 +171,9 @@ class StaticDataSource(DataSource):
         return self.data
 
 
+_ENV_INTERP_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
 class HttpJsonDataSource(DataSource):
     """
     Queries an external JSON endpoint (e.g. Home Assistant, webhooks, IoT sensors)
@@ -193,20 +198,25 @@ class HttpJsonDataSource(DataSource):
         self._lock = threading.Lock()
 
     def _resolve_headers(self) -> dict[str, str]:
-        """Resolves ${ENV_VAR} references in headers."""
+        """Resolves ${ENV_VAR} references (exact or embedded) in headers."""
         resolved: dict[str, str] = {}
         for k, v in self.headers.items():
-            if isinstance(v, str) and v.startswith("${") and v.endswith("}"):
-                env_var = v[2:-1]
-                resolved[k] = os.environ.get(env_var, "")
-            else:
-                resolved[k] = str(v)
+            resolved[k] = _ENV_INTERP_RE.sub(
+                lambda m: os.environ.get(m.group(1), ""), str(v)
+            )
         return resolved
 
     def get_data(self, is_mock: bool = False) -> dict[str, Any]:
         if is_mock:
             # Generate mock data from field keys
             return {k: f"mock_{k}" for k in self.fields}
+
+        parsed = urllib.parse.urlparse(self.url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            logger.warning(
+                "HttpJsonDataSource rejected unsupported URL scheme for %r", self.url
+            )
+            return {}
 
         now = time.time()
         with self._lock:
@@ -248,6 +258,7 @@ class DataSourceRegistry:
 
     def __init__(self) -> None:
         self._sources: dict[str, DataSource] = {}
+        self._cached_configs: dict[str, DataSource] = {}
         self._lock = threading.Lock()
 
     def register(self, name: str, source: DataSource) -> None:
@@ -257,6 +268,25 @@ class DataSourceRegistry:
     def get(self, name: str) -> Optional[DataSource]:
         with self._lock:
             return self._sources.get(name)
+
+    def get_or_create_source(self, config: dict[str, Any]) -> Optional[DataSource]:
+        """Returns a cached DataSource instance for the given config signature."""
+        try:
+            key = json.dumps(config, sort_keys=True, separators=(",", ":"))
+        except TypeError:
+            return self.create_source(config)
+        with self._lock:
+            existing = self._cached_configs.get(key)
+            if existing is not None:
+                return existing
+        created = self.create_source(config)
+        if created is None:
+            return None
+        with self._lock:
+            if len(self._cached_configs) >= 64:
+                self._cached_configs.clear()
+            self._cached_configs[key] = created
+            return created
 
     def create_source(self, config: dict[str, Any]) -> Optional[DataSource]:
         """Instantiates a data source from a configuration dict."""

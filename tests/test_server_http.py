@@ -178,14 +178,18 @@ class TestDiagnosticsEndpoints(ServerHTTPTestBase):
         self.assertEqual(server._diag_requested, "1")
 
         status, headers, _body = _http_get(
-            self.port, "/dashboard.png?mock=1&kindle=pw5"
+            self.port,
+            "/dashboard.png?mock=1&kindle=pw5",
+            headers={"X-Tracker-Mode": "resident"},
         )
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("X-Tracker-Diag"), "1")
         self.assertEqual(server._diag_requested, "")
 
         status, headers, _body = _http_get(
-            self.port, "/dashboard.png?mock=1&kindle=pw5"
+            self.port,
+            "/dashboard.png?mock=1&kindle=pw5",
+            headers={"X-Tracker-Mode": "resident"},
         )
         self.assertNotIn("X-Tracker-Diag", headers)
 
@@ -199,9 +203,18 @@ class TestDiagnosticsEndpoints(ServerHTTPTestBase):
         )
         self.assertEqual(server._diag_requested, "1")
 
+        # Neither standard browser preview nor PW5 full-res browser preview
+        # (?kindle=pw5&rotate=0, as embedded by Web UI) may pop queued commands.
         status, headers, _body = _http_get(self.port, "/dashboard.png?mock=1")
         self.assertEqual(status, 200)
         self.assertNotIn("X-Tracker-Diag", headers)
+        self.assertEqual(server._diag_requested, "1")
+
+        status_pw5, headers_pw5, _body = _http_get(
+            self.port, "/dashboard.png?mock=1&kindle=pw5&rotate=0"
+        )
+        self.assertEqual(status_pw5, 200)
+        self.assertNotIn("X-Tracker-Diag", headers_pw5)
         self.assertEqual(server._diag_requested, "1")
 
     def test_diag_full_request_forwarded(self):
@@ -214,14 +227,18 @@ class TestDiagnosticsEndpoints(ServerHTTPTestBase):
         )
         self.assertEqual(server._diag_requested, "full")
         _status, headers, _body = _http_get(
-            self.port, "/dashboard.png?mock=1&kindle=pw5"
+            self.port,
+            "/dashboard.png?mock=1&kindle=pw5",
+            headers={"X-Tracker-Mode": "resident"},
         )
         self.assertEqual(headers.get("X-Tracker-Diag"), "full")
         self.assertEqual(server._diag_requested, "")
 
     def test_diag_flag_also_sent_on_304(self):
         _status, headers, _body = _http_get(
-            self.port, "/dashboard.png?mock=1&kindle=pw5"
+            self.port,
+            "/dashboard.png?mock=1&kindle=pw5",
+            headers={"X-Tracker-Mode": "resident"},
         )
         etag = headers.get("ETag")
         self.assertTrue(etag)
@@ -238,10 +255,12 @@ class TestDiagnosticsEndpoints(ServerHTTPTestBase):
         status, headers, _body = _http_get(
             self.port,
             "/dashboard.png?mock=1&kindle=pw5",
-            headers={"If-None-Match": etag},
+            headers={"If-None-Match": etag, "X-Tracker-Mode": "resident"},
         )
         self.assertEqual(status, 304)
         self.assertEqual(headers.get("X-Tracker-Diag"), "1")
+        self.assertIn("X-Kindle-Brightness", headers)
+        self.assertIn("X-Kindle-Warmth", headers)
         self.assertEqual(server._diag_requested, "")
 
 
@@ -359,11 +378,26 @@ class TestRunModeEndpoint(ServerHTTPTestBase):
         _s, hw, _ = _http_get(self.port, "/dashboard.png?mock=1")
         self.assertNotIn("X-Tracker-Action", hw)
 
-        _s, hk, _ = _http_get(self.port, "/dashboard.png?mock=1&kindle=pw5")
+        # Browser PW5 preview must NOT pop queued device actions either.
+        _s, hw_pw5, _ = _http_get(
+            self.port, "/dashboard.png?mock=1&kindle=pw5&rotate=0"
+        )
+        self.assertNotIn("X-Tracker-Action", hw_pw5)
+        self.assertEqual(server._device_action, "disable-ads")
+
+        _s, hk, _ = _http_get(
+            self.port,
+            "/dashboard.png?mock=1&kindle=pw5",
+            headers={"X-Tracker-Mode": "resident"},
+        )
         self.assertEqual(hk.get("X-Tracker-Action"), "disable-ads")
         self.assertEqual(server._device_action, "")
 
-        _s, hk2, _ = _http_get(self.port, "/dashboard.png?mock=1&kindle=pw5")
+        _s, hk2, _ = _http_get(
+            self.port,
+            "/dashboard.png?mock=1&kindle=pw5",
+            headers={"X-Tracker-Mode": "resident"},
+        )
         self.assertNotIn("X-Tracker-Action", hk2)
 
     def test_mode_forwarded_on_304(self):
@@ -657,7 +691,11 @@ class TestServerCoverageAdditions(ServerHTTPTestBase):
                 os.remove(binary)
 
     def test_dashboard_304_with_action_header(self):
-        status, headers, _ = _http_get(self.port, "/dashboard.png?mock=1&kindle=pw5")
+        status, headers, _ = _http_get(
+            self.port,
+            "/dashboard.png?mock=1&kindle=pw5",
+            headers={"X-Tracker-Mode": "resident"},
+        )
         self.assertEqual(status, 200)
         etag = headers.get("ETag")
         self.assertIsNotNone(etag)
@@ -668,13 +706,34 @@ class TestServerCoverageAdditions(ServerHTTPTestBase):
             status_304, headers_304, _ = _http_get(
                 self.port,
                 "/dashboard.png?mock=1&kindle=pw5",
-                headers={"If-None-Match": etag},
+                headers={"If-None-Match": etag, "X-Tracker-Mode": "resident"},
             )
             self.assertEqual(status_304, 304)
             self.assertEqual(headers_304.get("X-Tracker-Action"), "disable-ads")
+            self.assertIn("X-Kindle-Brightness", headers_304)
+            self.assertIn("X-Kindle-Warmth", headers_304)
         finally:
             with server._diag_lock:
                 server._device_action = ""
+
+    def test_get_devices_uses_active_poll_interval_for_online_status(self):
+        import time as _time
+
+        from device_registry import get_device_registry
+
+        reg = get_device_registry()
+        rec = reg.get_or_register("overnight-kindle", remote_ip="192.168.1.99")
+        # Seen 300s ago: offline under 60s peak interval, online under 600s offpeak.
+        rec.last_seen = _time.time() - 300.0
+        with patch("server.get_target_poll_interval", return_value=600):
+            status, _headers, body = _http(
+                "GET", self.port, "/devices", headers=_auth_headers()
+            )
+        self.assertEqual(status, 200)
+        devices = json.loads(body)["devices"]
+        match = next(d for d in devices if d["client_id"] == "overnight-kindle")
+        self.assertTrue(match["online"])
+        self.assertEqual(match["status"], "online")
 
     def test_send_forbidden_on_head(self):
         with patch("server.check_control_auth", return_value=False):

@@ -67,11 +67,13 @@ func ResolveServerURLWithDiscoverer(
 		}
 	}
 
-	// 3. Configuration files
+	// 3. Configuration files (FolioCast primary + legacy Transit Tracker fallback)
 	if readFile != nil {
 		paths := []string{
 			ServerConfigFile,
+			LegacyServerConfigFile,
 			FallbackConfigFile,
+			LegacyFallbackConfigFile,
 		}
 		for _, p := range paths {
 			if data, err := readFile(p); err == nil {
@@ -212,20 +214,21 @@ func ResolveRunMode(args []string) RunMode {
 	return mode
 }
 
-// ResolveViewMode parses the initial view mode from command-line arguments ('morning', 'evening', 'auto').
-// Defaults to 'auto'.
+// ResolveViewMode parses the initial view mode from command-line arguments.
+// Accepts "auto" or any valid dashboard view ID matching ^[a-z0-9_-]{1,32}$.
+// Defaults to "auto".
 func ResolveViewMode(args []string) string {
 	for i, arg := range args {
 		if (arg == "-view" || arg == "--view") && i+1 < len(args) {
 			val := strings.ToLower(strings.TrimSpace(args[i+1]))
-			if val == "morning" || val == "evening" || val == "auto" {
+			if val == "auto" || policyViewRe.MatchString(val) {
 				return val
 			}
 		}
 		if strings.HasPrefix(arg, "-view=") || strings.HasPrefix(arg, "--view=") {
 			parts := strings.SplitN(arg, "=", 2)
 			val := strings.ToLower(strings.TrimSpace(parts[1]))
-			if val == "morning" || val == "evening" || val == "auto" {
+			if val == "auto" || policyViewRe.MatchString(val) {
 				return val
 			}
 		}

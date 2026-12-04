@@ -292,8 +292,17 @@ class TestCitiBikeTracker(unittest.TestCase):
     def test_set_stations_thread_safe_update(self):
         tracker = CitiBikeTracker()
         self.assertEqual(len(tracker.stations), 6)
+        tracker._cached_data = [{"id": "s1", "ebikes": 2}]
+        tracker._last_fetch_time = 12345.0
+        # Calling set_stations with identical stations must preserve cache & stale fallback
+        tracker.set_stations(list(DEFAULT_STATIONS))
+        self.assertEqual(tracker._cached_data, [{"id": "s1", "ebikes": 2}])
+        self.assertEqual(tracker._last_fetch_time, 12345.0)
+        # Changing stations must invalidate cache
         tracker.set_stations([])
         self.assertEqual(tracker.stations, [])
+        self.assertEqual(tracker._cached_data, [])
+        self.assertEqual(tracker._last_fetch_time, 0.0)
         tracker.set_stations(None)
         self.assertEqual(tracker.stations, DEFAULT_STATIONS)
 

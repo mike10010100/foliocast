@@ -151,3 +151,25 @@ class TestDataSources(unittest.TestCase):
 
         s7 = reg.create_source({"type": "invalid_unknown"})
         self.assertIsNone(s7)
+
+        # get_or_create_source caches stateful instances by config signature
+        cfg = {"type": "http_json", "url": "http://example.com/a", "cache_ttl": 60}
+        c1 = reg.get_or_create_source(cfg)
+        c2 = reg.get_or_create_source(cfg)
+        self.assertIs(c1, c2)
+        self.assertIsNone(reg.get_or_create_source({"type": "invalid_unknown"}))
+
+    def test_http_json_embedded_env_header_and_scheme_guard(self):
+        with patch.dict(os.environ, {"HASS_TOKEN": "secret-tok"}):
+            src = HttpJsonDataSource(
+                url="http://ha.local/api/states/sensor.temp",
+                headers={"Authorization": "Bearer ${HASS_TOKEN}"},
+            )
+            resolved = src._resolve_headers()
+            self.assertEqual(resolved["Authorization"], "Bearer secret-tok")
+
+        # Reject non-HTTP schemes like file://
+        bad_src = HttpJsonDataSource(url="file:///etc/passwd")
+        with patch("urllib.request.urlopen") as mock_open:
+            self.assertEqual(bad_src.get_data(is_mock=False), {})
+            mock_open.assert_not_called()

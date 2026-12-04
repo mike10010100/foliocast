@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.42.13] - 2026-12-03
+
+### Security
+
+- **Prevent V2-to-V1 Policy Downgrade & Hardened Certificate Verification** (`client-go/internal/otasig/otasig.go`, `server/server.py`, `client-go/dashboard.go`):
+  - Refused `transit-tracker-resp-v1` fallback in `otasig.VerifyResponse` whenever `X-Tracker-Policy` is present so a LAN MITM cannot force a v1 signature and tamper with unauthenticated policy headers.
+  - Prevented untrusted `X-Tracker-Resp-Format: transit-tracker-resp-v1` request headers from downgrading clients reporting version `>= 1.36.0` on the server, and omitted `X-Tracker-Policy` when signing legacy v1 responses.
+  - Rejected negative `IssuedAt` timestamps in Go `otasig.VerifyCert` to match `server/identity.py`, switched Go OTA SHA-256 comparison to constant-time `VerifySHA256`, and restricted `HttpJsonDataSource` to `http`/`https` schemes.
+- **Fail-Closed Kindle USB Installer** (`scripts/install_kindle_usb.sh`):
+  - Refused to compile and flash an unsigned ARM client when `secrets/ota_ed25519.key` is missing or key derivation fails unless `ALLOW_UNSIGNED_OTA=1` is explicitly passed, matching `Makefile` and `scripts/deploy.sh`.
+
+### Fixed
+
+- **OTA Reboot-Downgrade Loop & Path Unification** (`client-go/main.go`, `client-go/dashboard.go`, `client-go/discovery.go`, `client-go/config.go`, `client-go/actions.go`, `server/ota.py`, `Makefile`):
+  - Unified Go client `BinaryPath` (`/tmp/foliocast-arm`), `BackupPath` (`/mnt/us/documents/foliocast_backup`), and server URL files (`foliocast_server.txt`) with `FolioCast.sh` (keeping legacy read/sync compatibility for `tracker_backup` and `tracker_server.txt`) so OTA updates persist across Kindle reboots instead of reverting to the initial USB-flashed backup.
+  - Updated `client-go` OTA downloads and `server/ota.py` / `Makefile` builds to stage and prefer `foliocast-arm` + `foliocast-arm.manifest.json` with automatic fallback to `tracker-arm`.
+- **Browser Preview Silently Consuming Kindle Commands** (`server/server.py`):
+  - Gated `X-Tracker-Action`, `X-Tracker-Diag`, and `X-Tracker-Mode` dequeueing strictly on `_is_client_device(params)` instead of `is_kindle`, stopping desktop Web UI previews (`?kindle=pw5&rotate=0`) from popping queued Kindle commands every 30 seconds.
+- **Infinite Mode-Switch Re-Exec Loop & Custom View Preservation** (`client-go/dashboard.go`, `client-go/config.go`):
+  - Stripped prior mode flags (`-resident`, `-oneshot`, `-sleep`, `-suspend`) via `stripModeFlags` before appending target mode flags on `X-Tracker-Mode` relaunches, eliminating infinite re-exec loops when switching from `sleep-suspend` to `sleep` or out of `oneshot`.
+  - Updated `ResolveViewMode` to accept `"auto"` and any valid dashboard ID matching `^[a-z0-9_-]{1,32}$` so `weather` and custom views survive OTA and mode-switch `syscall.Exec`.
+- **Broken Server Caches (Weather, Citi Bike, Catalog, Custom HTTP Data Sources)** (`server/render_dashboard.py`, `server/server.py`, `server/citibike.py`, `server/citibike_discovery.py`, `server/data_sources.py`, `server/dashboards.py`):
+  - Routed dashboard renders and `/dashboards/<id>/data` through the `WEATHER_TRACKER` singleton instead of throwaway uncached `WeatherTracker()` instances.
+  - Preserved `CitiBikeTracker` TTL cache and 15-minute `CB_STATUS_STALE` fallback when `set_stations()` is called with unchanged stations.
+  - Bounded `CitiBikeCatalog`'s Tier-1 in-memory cache by its configured TTL (and a 5-minute retry window on degraded fallbacks).
+  - Added config-keyed instance caching (`DataSourceRegistry.get_or_create_source`) for `HttpJsonDataSource` and fixed embedded `${ENV_VAR}` interpolation in header values (e.g. `Bearer ${HASS_TOKEN}`).
+- **Frontlight Persistence, HTTP 304 Lighting Headers, & Awake Phase Clamping** (`server/server.py`, `client-go/main.go`, `client-go/dashboard.go`, `client-go/power.go`):
+  - Included `X-Kindle-Brightness` and `X-Kindle-Warmth` on HTTP `304 Not Modified` responses so lighting transitions apply without requiring an image change, and skipped redundant `lipc-get-prop` forks when both headers are absent.
+  - Cleared session frontlight upon `interactionAwake` exit so a failed post-session fetch cannot leave the panel lit across kernel suspend, and applied `policy.clampToBoundary` to the awake branch of `runSleepLoop`.
+- **Schedule Override Crash & Fleet Online Cutoff** (`server/state_machine.py`, `server/device_registry.py`, `server/server.py`):
+  - Cleared stale `_override_phase` references in `ConfigStore._apply_runtime_overrides` when a saved schedule removes that phase, preventing `KeyError` crashes in `resolve()`.
+  - Passed the active schedule `poll_interval` into `DeviceRecord.to_dict()` on `GET /devices` so healthy off-peak and overnight devices report as online.
+
+---
+
 ## [1.42.12] - 2026-12-03
 
 ### Changed

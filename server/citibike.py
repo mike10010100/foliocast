@@ -139,11 +139,12 @@ class CitiBikeTracker:
         self._lock = threading.Lock()
 
     def set_stations(self, stations: Optional[list[StationConfig]]) -> None:
-        """Updates target stations thread-safely and invalidates in-memory cache."""
+        """Updates target stations thread-safely and invalidates cache only when stations change."""
+        new_stations = list(DEFAULT_STATIONS) if stations is None else list(stations)
         with self._lock:
-            self.stations = (
-                list(DEFAULT_STATIONS) if stations is None else list(stations)
-            )
+            if new_stations == self.stations:
+                return
+            self.stations = new_stations
             self._cached_data = []
             self._last_fetch_time = 0.0
 

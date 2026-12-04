@@ -25,9 +25,12 @@ var Version = "0.0.0"
 var OTAPublicKey = ""
 
 const (
-	BinaryPath = "/tmp/tracker"
-	PrivateDir = "/tmp/transit-tracker"
-	ImagePath  = "/tmp/transit-tracker/dashboard.png"
+	BinaryPath       = "/tmp/foliocast-arm"
+	LegacyBinaryPath = "/tmp/tracker"
+	BackupPath       = "/mnt/us/documents/foliocast_backup"
+	LegacyBackupPath = "/mnt/us/documents/tracker_backup"
+	PrivateDir       = "/tmp/transit-tracker"
+	ImagePath        = "/tmp/transit-tracker/dashboard.png"
 	// The view-override and manual-lighting holds (formerly
 	// ManualHoldDuration) are now the policy's `hold`: see interaction.go.
 )
@@ -237,7 +240,17 @@ func (tc *TrackerClient) setInteracting(v bool) {
 // overlay leaves the session (to `hold`). Returns false if ctx ended.
 func (tc *TrackerClient) interactionAwake(ctx context.Context, cancel context.CancelFunc, d time.Duration) bool {
 	tc.interact(InteractionEvent{Kind: EvPowerWake})
-	defer tc.interact(InteractionEvent{Kind: EvSessionEnd})
+	defer func() {
+		tc.interact(InteractionEvent{Kind: EvSessionEnd})
+		// Ensure session lighting never remains lit across a subsequent
+		// kernel suspend if the post-session poll fails or returns 304.
+		if !tc.overlayNow().LightingHeld() {
+			if currB := lipcGet("com.lab126.powerd", "flIntensity"); currB != "" && currB != "0" {
+				lipcSet("com.lab126.powerd", "flIntensity", "0")
+				tc.logRemote(fmt.Sprintf("Interactive session ended: cleared frontlight (was %s).", currB))
+			}
+		}
+	}()
 	// Hold the screensaver open so powerd doesn't auto-sleep mid-browse.
 	lipcSet("com.lab126.powerd", "preventScreenSaver", "1")
 	// Light the panel for the session (off-peak the auto-lighting leaves it
@@ -388,7 +401,7 @@ func run(parent context.Context) {
 	}()
 
 	tc.startLogSender(ctx)
-	_ = osWriteFile("/tmp/tracker_server.txt", []byte(serverURL), 0644)
+	_ = osWriteFile(FallbackConfigFile, []byte(serverURL), 0644)
 
 	// Launcher self-update
 	launcherPath := resolveLauncherPath(os.Args)

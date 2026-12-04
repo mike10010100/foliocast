@@ -147,6 +147,13 @@ class TestVectorsAndCrypto(unittest.TestCase):
         h.headers = {"X-Tracker-Client-Version": "1.37.0"}
         self.assertEqual(h._resolve_resp_format(), "transit-tracker-resp-v2")
 
+        # Modern client must not be downgraded to v1 by untrusted X-Tracker-Resp-Format
+        h.headers = {
+            "X-Tracker-Client-Version": "1.42.13",
+            "X-Tracker-Resp-Format": "transit-tracker-resp-v1",
+        }
+        self.assertEqual(h._resolve_resp_format(), "transit-tracker-resp-v2")
+
         h.headers = {"X-Tracker-Resp-Format": "transit-tracker-resp-v1"}
         self.assertEqual(h._resolve_resp_format(), "transit-tracker-resp-v1")
 

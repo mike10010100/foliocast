@@ -76,11 +76,11 @@ func actionUpdate(ctx context.Context) string {
 		}
 		osExit(0)
 	}()
-	return shell(ctx, "rm -f /tmp/tracker-arm /tmp/tracker 2>&1; echo update scheduled on restart")
+	return shell(ctx, "rm -f /tmp/foliocast-arm /tmp/tracker-arm /tmp/tracker 2>&1; echo update scheduled on restart")
 }
 
 func actionClearBackup(ctx context.Context) string {
-	return shell(ctx, "rm -rf /mnt/us/documents/tracker_backup /tmp/tracker_backup* 2>&1; echo done")
+	return shell(ctx, "rm -rf /mnt/us/documents/foliocast_backup /mnt/us/documents/tracker_backup /tmp/foliocast_backup* /tmp/tracker_backup* 2>&1; echo done")
 }
 
 // runAction executes a named action and returns a human-readable result.

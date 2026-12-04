@@ -117,9 +117,21 @@ VERSION=$(tr -d '[:space:]' < VERSION 2>/dev/null || echo "1.0.0")
 # 1. Compile static ARMv7 binary
 echo "🔨 Compiling static ARM binary (v${VERSION})..."
 mkdir -p build
+OTA_SIGNING_KEY="${OTA_SIGNING_KEY:-${ROOT_DIR}/secrets/ota_ed25519.key}"
+ALLOW_UNSIGNED_OTA="${ALLOW_UNSIGNED_OTA:-${ALLOW_UNSIGNED:-0}}"
 PUB=""
-if [[ -s "secrets/ota_ed25519.key" ]]; then
-    PUB=$(go -C client-go run ./cmd/otasign pubkey -key "${ROOT_DIR}/secrets/ota_ed25519.key" 2>/dev/null || true)
+if [[ -s "${OTA_SIGNING_KEY}" ]]; then
+    PUB="$(go -C client-go run ./cmd/otasign pubkey -key "${OTA_SIGNING_KEY}")"
+    if [[ -z "${PUB}" ]]; then
+        echo "❌ Failed to derive Ed25519 public key from ${OTA_SIGNING_KEY}." >&2
+        exit 1
+    fi
+elif [[ "${ALLOW_UNSIGNED_OTA}" == "1" ]]; then
+    echo "⚠️  WARNING: building UNSIGNED client (no ${OTA_SIGNING_KEY}); OTA and response verification will be DISABLED." >&2
+else
+    echo "❌ Refusing to flash an unsigned Kindle binary: missing ${OTA_SIGNING_KEY}." >&2
+    echo "   Run 'make keygen' first, or re-run with ALLOW_UNSIGNED_OTA=1 for dev-only flashing." >&2
+    exit 1
 fi
 
 CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -C client-go \

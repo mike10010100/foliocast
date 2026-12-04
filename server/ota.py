@@ -22,6 +22,8 @@ from typing import Any, NamedTuple, Optional
 
 from paths import artifact_candidates, find_artifact
 
+PRIMARY_BINARY_NAME = "foliocast-arm"
+PRIMARY_MANIFEST_NAME = "foliocast-arm.manifest.json"
 BINARY_NAME = "tracker-arm"
 MANIFEST_NAME = "tracker-arm.manifest.json"
 MANIFEST_FORMAT = "transit-tracker-ota-v1"
@@ -61,10 +63,15 @@ class ManifestError(ValueError):
     """Raised when a manifest is malformed."""
 
 
-# Search order for the binary (server/ first, then the repo root). Tests point
-# this at a temporary directory.
-BINARY_SEARCH_PATHS = artifact_candidates(BINARY_NAME)
-BINARY_PATH = find_artifact(BINARY_NAME) or BINARY_SEARCH_PATHS[-1]
+# Search order for the binary (foliocast-arm primary, tracker-arm compat).
+BINARY_SEARCH_PATHS = artifact_candidates(PRIMARY_BINARY_NAME) + artifact_candidates(
+    BINARY_NAME
+)
+BINARY_PATH = (
+    find_artifact(PRIMARY_BINARY_NAME)
+    or find_artifact(BINARY_NAME)
+    or BINARY_SEARCH_PATHS[-1]
+)
 
 _cache_lock = threading.Lock()
 _blob_cache: dict[str, Any] = {"key": None, "blob": None}
@@ -191,7 +198,13 @@ def parse_manifest(raw: bytes) -> ManifestInfo:
 
 def manifest_path_for(binary_path: str) -> str:
     """The manifest always sits next to the binary it describes."""
-    return os.path.join(os.path.dirname(binary_path), MANIFEST_NAME)
+    base_dir = os.path.dirname(binary_path)
+    base_name = os.path.basename(binary_path)
+    if base_name == PRIMARY_BINARY_NAME:
+        cand = os.path.join(base_dir, PRIMARY_MANIFEST_NAME)
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join(base_dir, MANIFEST_NAME)
 
 
 def get_valid_manifest(binary_path: Optional[str] = None) -> Optional[ManifestInfo]:

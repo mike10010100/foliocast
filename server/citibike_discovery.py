@@ -399,11 +399,15 @@ class CitiBikeCatalog:
         self._log = log
         self._lock = threading.Lock()
         self._cached_stations: list[dict[str, Any]] | None = None
+        self._cached_at: float = 0.0
+        self._cached_ttl: float = 0.0
 
     def invalidate_memory_cache(self) -> None:
         """Clears in-memory catalog, forcing next call to evaluate disk/network."""
         with self._lock:
             self._cached_stations = None
+            self._cached_at = 0.0
+            self._cached_ttl = 0.0
 
     def _read_file_stations(self, file_path: str) -> list[dict[str, Any]] | None:
         if not os.path.exists(file_path):
@@ -452,8 +456,13 @@ class CitiBikeCatalog:
     def get_stations(self, force_refresh: bool = False) -> list[Any]:
         """Returns station list following the 6-tier fallback sequence. Never raises."""
         with self._lock:
-            # Tier 1: In-Memory Catalog
-            if not force_refresh and self._cached_stations is not None:
+            now = time.time()
+            # Tier 1: In-Memory Catalog (bounded by TTL)
+            if (
+                not force_refresh
+                and self._cached_stations is not None
+                and (now - self._cached_at) < self._cached_ttl
+            ):
                 return self._cached_stations
 
             # Tier 2: Valid Disk Cache (< ttl_seconds)
@@ -461,15 +470,24 @@ class CitiBikeCatalog:
                 disk_stations = self._read_file_stations(self.cache_path)
                 if disk_stations:
                     self._cached_stations = disk_stations
+                    try:
+                        self._cached_at = os.stat(self.cache_path).st_mtime
+                    except OSError:
+                        self._cached_at = now
+                    self._cached_ttl = float(self.ttl_seconds)
                     return disk_stations
 
             # Tier 3: Live Upstream GBFS Fetch
             try:
                 live_stations = self._fetch_live()
                 self._cached_stations = live_stations
+                self._cached_at = time.time()
+                self._cached_ttl = float(self.ttl_seconds)
                 return live_stations
             except Exception as e:
                 self._log(f"[CitiBikeCatalog] live GBFS fetch failed: {e}")
+
+            fallback_ttl = float(min(self.ttl_seconds, 300))
 
             # Tier 4: Stale Disk Cache (> 24h)
             if os.path.exists(self.cache_path):
@@ -483,6 +501,8 @@ class CitiBikeCatalog:
                         f"[CitiBikeCatalog] Live GBFS fetch failed; serving stale disk cache (age {age}s)"
                     )
                     self._cached_stations = stale_stations
+                    self._cached_at = time.time()
+                    self._cached_ttl = fallback_ttl
                     return stale_stations
 
             # Tier 5: Bundled Offline Seed Data
@@ -493,6 +513,8 @@ class CitiBikeCatalog:
                         f"[CitiBikeCatalog] Serving bundled offline seed data ({len(seed_stations)} stations)"
                     )
                     self._cached_stations = seed_stations
+                    self._cached_at = time.time()
+                    self._cached_ttl = fallback_ttl
                     return seed_stations
 
             # Tier 6: Emergency Fallback Defaults
@@ -501,6 +523,8 @@ class CitiBikeCatalog:
             )
             defaults = _default_stations_as_catalog()
             self._cached_stations = defaults
+            self._cached_at = time.time()
+            self._cached_ttl = fallback_ttl
             return defaults
 
 

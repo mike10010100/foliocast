@@ -757,10 +757,13 @@ func TestGetServerURL_InvokesAutoDiscover(t *testing.T) {
 	defer func() { os.Args = origArgs }()
 	os.Args = []string{"tracker"}
 
-	if _, err := os.Stat(FallbackConfigFile); err == nil {
-		origContent, _ := os.ReadFile(FallbackConfigFile)
-		_ = os.Remove(FallbackConfigFile)
-		defer func() { _ = os.WriteFile(FallbackConfigFile, origContent, 0644) }()
+	for _, cfgFile := range []string{FallbackConfigFile, LegacyFallbackConfigFile} {
+		if _, err := os.Stat(cfgFile); err == nil {
+			origContent, _ := os.ReadFile(cfgFile)
+			_ = os.Remove(cfgFile)
+			path := cfgFile
+			defer func() { _ = os.WriteFile(path, origContent, 0644) }()
+		}
 	}
 
 	url := GetServerURL()
