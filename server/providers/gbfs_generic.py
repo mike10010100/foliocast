@@ -116,12 +116,16 @@ def _compute_bbox_deltas(user_lat: float, max_walk_min: int) -> tuple[float, flo
     return delta_lat, margin_m / (111_139.0 * cos_lat)
 
 
+DEFAULT_MAX_STATIONS = 4
+MAX_STATIONS_LIMIT = 12
+
+
 def select_closest_gbfs_stations(
     catalog: list[dict[str, Any]],
     lat: float,
     lon: float,
     max_walk_minutes: int = 15,
-    max_stations: int = 6,
+    max_stations: int = DEFAULT_MAX_STATIONS,
     name_cleaner: Callable[[str], str] | None = None,
 ) -> list[dict[str, Any]]:
     if not catalog or max_stations <= 0 or max_walk_minutes <= 0:
@@ -174,7 +178,7 @@ class GenericGBFSProvider(FeedProvider):
         station_status_url: str = "",
         headers: dict[str, str] | None = None,
         stations: list[dict[str, Any]] | None = None,
-        max_stations: int = 6,
+        max_stations: int = DEFAULT_MAX_STATIONS,
         max_walk_minutes: int = 15,
         cache_ttl: int = DEFAULT_STATUS_TTL,
         catalog_ttl: int = DEFAULT_CATALOG_TTL,
@@ -191,7 +195,7 @@ class GenericGBFSProvider(FeedProvider):
         self._status_url = station_status_url.strip()
         self.headers = dict(headers or {})
         self.pinned_stations = list(stations or [])
-        self.max_stations = max(1, int(max_stations))
+        self.max_stations = max(1, min(MAX_STATIONS_LIMIT, int(max_stations)))
         self.max_walk_minutes = max(1, int(max_walk_minutes))
         self.cache_ttl = max(1, int(cache_ttl))
         self.catalog_ttl = max(60, int(catalog_ttl))
@@ -415,35 +419,31 @@ class GenericGBFSProvider(FeedProvider):
     ) -> MicromobilitySnapshot:
         targets = self._resolve_targets(site, now_ts)
         if not targets:
+            compass = (
+                ("North", 3, 240),
+                ("East", 4, 320),
+                ("South", 5, 400),
+                ("West", 6, 480),
+                ("Plaza", 7, 560),
+                ("Park", 8, 640),
+                ("Station", 9, 720),
+                ("Square", 10, 800),
+                ("Pier", 11, 880),
+                ("Midtown", 12, 960),
+                ("Uptown", 13, 1040),
+                ("Downtown", 14, 1120),
+            )
             targets = [
                 {
-                    "id": "mock-1",
-                    "name": f"{site.name} North",
-                    "full_name": f"{site.name} North",
-                    "walk_min": 3,
-                    "distance_m": 240,
-                },
-                {
-                    "id": "mock-2",
-                    "name": f"{site.name} East",
-                    "full_name": f"{site.name} East",
-                    "walk_min": 5,
-                    "distance_m": 400,
-                },
-                {
-                    "id": "mock-3",
-                    "name": f"{site.name} South",
-                    "full_name": f"{site.name} South",
-                    "walk_min": 6,
-                    "distance_m": 480,
-                },
-                {
-                    "id": "mock-4",
-                    "name": f"{site.name} West",
-                    "full_name": f"{site.name} West",
-                    "walk_min": 8,
-                    "distance_m": 640,
-                },
+                    "id": f"mock-{i + 1}",
+                    "name": f"{site.name} {label}",
+                    "full_name": f"{site.name} {label}",
+                    "walk_min": walk_m,
+                    "distance_m": dist_m,
+                }
+                for i, (label, walk_m, dist_m) in enumerate(
+                    compass[: self.max_stations]
+                )
             ]
         sample_counts = [
             (5, 12, 9),
@@ -452,6 +452,12 @@ class GenericGBFSProvider(FeedProvider):
             (0, 14, 7),
             (3, 5, 10),
             (1, 4, 13),
+            (6, 8, 4),
+            (2, 11, 12),
+            (0, 9, 15),
+            (4, 6, 8),
+            (3, 10, 5),
+            (1, 7, 14),
         ]
         stations = []
         for i, t in enumerate(targets):

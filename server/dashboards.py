@@ -121,7 +121,11 @@ def parse_widget(data: dict[str, Any]) -> Widget:
             feed=str(data.get("feed", "citibike")),
             style=str(data.get("style", default_style)),
             title=str(data.get("title", "")),
-            max_stations=int(data.get("max_stations", 6)),
+            max_stations=(
+                int(data["max_stations"])
+                if data.get("max_stations") is not None
+                else None
+            ),
         )
     if wtype == "weather_hero":
         return WeatherHeroWidget(
@@ -427,7 +431,6 @@ def _builtin_micromobility_spec() -> DashboardSpec:
                     "type": "micromobility",
                     "feed": "citibike",
                     "style": "hero",
-                    "max_stations": 6,
                     "flex": 3.0,
                 },
                 {

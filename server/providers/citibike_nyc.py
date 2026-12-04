@@ -78,7 +78,7 @@ class CitiBikeNYCProvider(GenericGBFSProvider):
         self,
         feed_id: str = "citibike",
         stations: list[dict[str, Any]] | None = None,
-        max_stations: int = 6,
+        max_stations: int = 4,
         max_walk_minutes: int = 15,
         cache_ttl: int = 30,
         catalog_ttl: int = 86400,

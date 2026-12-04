@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.0] - 2026-12-04
+
+### Changed
+
+- **Configurable E-Bike Dock Count (Default 4, Range 1–12)** (`server/providers/gbfs_generic.py`, `server/providers/citibike_nyc.py`, `server/feeds.py`, `server/dashboards.py`, `config/feeds.example.json`, `config/examples/*/feeds.json`):
+  - Changed default `max_stations` for `gbfs` and `citibike_nyc` feeds from `6` to `4` and validated `1 <= max_stations <= 12` in `validate_feeds_config()`.
+  - Removed the hardcoded `"max_stations": 6` clamp on the built-in `micromobility` dashboard so `MicromobilityWidget` automatically honors the feed's configured dock count (while still allowing explicit `max_stations` overrides in custom dashboards).
+- **Size-Adaptive Dock Cards & Row-Balanced Grid** (`server/dashboard_dsl.py`):
+  - Replaced the fixed 2-column grid in `MicromobilityWidget` with a row-balanced layout (`_dock_grid_rows`) that eliminates orphan holes across `1..12` docks and gives higher-priority e-bike docks wider top-row cards when counts aren't evenly divisible (e.g. `2 + 3` for 5 docks).
+  - Introduced four distinct card visual tiers selected dynamically from each card's allocated `(width, height)`:
+    - **Hero / Showcase** (`card_h >= 240`, 1–3 docks): Shaded header band, giant `48–74pt` e-bike hero with vector bolt, status pill (`E-BIKES READY` / `LOW E-BIKES` / `CLASSIC ONLY`), bordered telemetry tiles, labeled capacity bar, and walk-distance footer.
+    - **Feature** (`150 <= card_h < 240`, default 4 docks on PW5 & 5-dock rows): Shaded header band, split `48pt` e-bike hero + Classic/Docks metrics + status pill, and labeled `8px` 3-segment dock capacity bar.
+    - **Standard KPI** (`96 <= card_h < 150`, 6–9 docks PW5 & 4 docks `800×480`): Compact header, 3-column `E-BIKES | CLASSIC | DOCKS` KPI strip scaled for wide/narrow columns, and `6px` capacity bar.
+    - **Compact Density** (`card_h < 96`, 10–12 docks PW5 & 6–12 docks `800×480`): Tight single-row telemetry strip with optional `4px` bottom capacity accent bar.
+
+---
+
 ## [2.2.1] - 2026-12-04
 
 ### Documentation

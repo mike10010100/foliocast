@@ -96,7 +96,7 @@ def default_feeds_config() -> dict[str, Any]:
             },
             "citibike": {
                 "type": "citibike_nyc",
-                "max_stations": 6,
+                "max_stations": 4,
                 "max_walk_minutes": 15,
             },
             "weather": {
@@ -179,6 +179,12 @@ def validate_feeds_config(data: Any) -> dict[str, Any]:
                     raise FeedConfigError(
                         f"feeds.{fid}.{url_key}: must be a valid http(s) URL"
                     )
+        if ftype in ("gbfs", "citibike_nyc") and "max_stations" in entry:
+            ms = entry["max_stations"]
+            if isinstance(ms, bool) or not isinstance(ms, int) or not 1 <= ms <= 12:
+                raise FeedConfigError(
+                    f"feeds.{fid}.max_stations: expected an integer between 1 and 12"
+                )
         cleaned[fid] = entry
     if "system" not in cleaned:
         cleaned["system"] = {"type": "system"}
@@ -238,7 +244,7 @@ def instantiate_provider(feed_id: str, spec: dict[str, Any]) -> FeedProvider:
             station_status_url=str(spec.get("station_status_url") or ""),
             headers=spec.get("headers"),
             stations=spec.get("stations"),
-            max_stations=int(spec.get("max_stations", 6)),
+            max_stations=int(spec.get("max_stations", 4)),
             max_walk_minutes=int(spec.get("max_walk_minutes", 15)),
             cache_ttl=int(spec.get("cache_ttl", 30)),
             catalog_ttl=int(spec.get("catalog_ttl", 86400)),
@@ -288,7 +294,7 @@ def instantiate_provider(feed_id: str, spec: dict[str, Any]) -> FeedProvider:
         return CitiBikeNYCProvider(
             feed_id=feed_id,
             stations=spec.get("stations"),
-            max_stations=int(spec.get("max_stations", 6)),
+            max_stations=int(spec.get("max_stations", 4)),
             max_walk_minutes=int(spec.get("max_walk_minutes", 15)),
             cache_ttl=int(spec.get("cache_ttl", 30)),
             catalog_ttl=int(spec.get("catalog_ttl", 86400)),

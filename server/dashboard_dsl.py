@@ -2152,20 +2152,86 @@ class TransitDeparturesWidget(Widget):
             )
 
 
+def _dock_grid_rows(n: int) -> list[int]:
+    """Splits n dock cards into balanced rows with larger/wider cards on top rows."""
+    if n <= 0:
+        return []
+    if n <= 3:
+        rows = 1
+    elif n <= 5:
+        rows = 2
+    elif n <= 9:
+        rows = 3
+    else:
+        rows = max(4, (n + 2) // 3)
+    base, rem = divmod(n, rows)
+    return [base] * (rows - rem) + [base + 1] * rem
+
+
+def _dock_status_pill(st: Any) -> tuple[str, str, str]:
+    """Returns (label, fill, text_fill) describing dock availability."""
+    if st.is_offline:
+        return "OFFLINE", "#e8e8e8", "#555555"
+    if st.ebikes >= 3:
+        return "E-BIKES READY", "black", "white"
+    if st.ebikes > 0:
+        return "LOW E-BIKES", "#f0f0f0", "black"
+    if st.classic_bikes > 0:
+        return "CLASSIC ONLY", "#f0f0f0", "#444444"
+    if st.docks > 0:
+        return "DOCKS ONLY", "#f4f4f4", "#555555"
+    return "EMPTY", "#f4f4f4", "#666666"
+
+
+def _draw_dock_capacity_bar(
+    draw: Any, x0: float, y0: float, x1: float, bar_h: int, st: Any
+) -> None:
+    """Draws a 3-segment capacity bar (black=e-bikes, gray=classic, white=open docks)."""
+    if x1 <= x0 + 8 or bar_h < 3:
+        return
+    radius = max(1, bar_h // 2)
+    total_cap = max(1, st.ebikes + st.classic_bikes + st.docks)
+    bar_w = x1 - x0
+    draw.rounded_rectangle(
+        [x0, y0, x1, y0 + bar_h],
+        radius=radius,
+        fill="white",
+        outline="#bbbbbb",
+        width=1,
+    )
+    eb_w = int(round(bar_w * (st.ebikes / total_cap)))
+    cl_w = int(round(bar_w * (st.classic_bikes / total_cap)))
+    if eb_w > 0:
+        draw.rounded_rectangle(
+            [x0, y0, min(x1, x0 + eb_w), y0 + bar_h],
+            radius=radius,
+            fill="black",
+        )
+    if cl_w > 0:
+        cl_x0 = min(x1, x0 + eb_w)
+        cl_x1 = min(x1, cl_x0 + cl_w)
+        if cl_x1 > cl_x0:
+            draw.rectangle(
+                [cl_x0, y0 + 1, cl_x1, y0 + max(2, bar_h - 1)], fill="#999999"
+            )
+
+
 class MicromobilityWidget(Widget):
-    """Universal rect-bound GBFS bikeshare/micromobility widget (hero grid or bar)."""
+    """Universal rect-bound GBFS bikeshare/micromobility widget (adaptive grid or bar)."""
 
     def __init__(
         self,
         feed: str = "citibike",
         style: str = "hero",
         title: str = "",
-        max_stations: int = 6,
+        max_stations: int | None = None,
     ) -> None:
         self.feed = feed
         self.style = style.lower()
         self.title = title
-        self.max_stations = max(1, int(max_stations))
+        self.max_stations = (
+            max(1, min(12, int(max_stations))) if max_stations is not None else None
+        )
 
     def referenced_feeds(self) -> set[str]:
         return {self.feed}
@@ -2205,9 +2271,10 @@ class MicromobilityWidget(Widget):
             )
             return
 
-        stations = list(snap.stations[: self.max_stations])
-        cols = 2
-        rows = (len(stations) + cols - 1) // cols
+        limit = self.max_stations if self.max_stations is not None else 12
+        stations = list(snap.stations[:limit])
+        row_counts = _dock_grid_rows(len(stations))
+        rows = len(row_counts)
         gap_x, gap_y = 12, 10
         stale_h = 22 if obs.status == STATUS_STALE else 0
         if stale_h:
@@ -2226,158 +2293,721 @@ class MicromobilityWidget(Widget):
             )
 
         grid_y0 = rect.y0 + stale_h
-        card_w = (rect.w - (cols - 1) * gap_x) // cols
-        card_h = max(62, (rect.y1 - grid_y0 - (rows - 1) * gap_y) // rows)
+        avail_h = max(48, rect.y1 - grid_y0)
+        row_h = max(52, (avail_h - (rows - 1) * gap_y) // rows)
 
-        font_name = get_font(14, bold=True)
-        font_walk = get_font(11, bold=True)
-        font_big = get_font(28 if card_h >= 94 else 22, bold=True)
-        font_mid = get_font(20, bold=True)
-        font_lbl = get_font(9, bold=True)
-        font_sub = get_font(12, bold=False)
+        idx = 0
+        for r_idx, cols in enumerate(row_counts):
+            y0 = grid_y0 + r_idx * (row_h + gap_y)
+            y1 = rect.y1 if r_idx == rows - 1 else min(rect.y1, y0 + row_h)
+            card_w = (rect.w - (cols - 1) * gap_x) // cols
+            for c_idx in range(cols):
+                st = stations[idx]
+                idx += 1
+                x0 = rect.x0 + c_idx * (card_w + gap_x)
+                x1 = rect.x1 if c_idx == cols - 1 else x0 + card_w
+                self._render_dock_card(draw, Rect(x0, y0, x1, y1), st)
 
-        for idx, st in enumerate(stations):
-            r_idx, c_idx = divmod(idx, cols)
-            x0 = rect.x0 + c_idx * (card_w + gap_x)
-            x1 = rect.x1 if c_idx == cols - 1 else x0 + card_w
-            y0 = grid_y0 + r_idx * (card_h + gap_y)
-            y1 = min(rect.y1, y0 + card_h)
-            has_ebikes = st.ebikes > 0 and not st.is_offline
+    def _draw_card_header_band(
+        self,
+        draw: Any,
+        rect: Rect,
+        st: Any,
+        *,
+        header_h: int,
+        walk_full: bool = True,
+    ) -> int:
+        """Draws a shaded header strip inside a framed Hero/Feature dock card."""
+        has_ebikes = st.ebikes > 0 and not st.is_offline
+        draw.rounded_rectangle(
+            [rect.x0, rect.y0, rect.x1, rect.y1],
+            radius=10,
+            fill="#f6f6f6" if st.is_offline else "white",
+            outline="black" if has_ebikes else "#888888",
+            width=2 if has_ebikes else 1,
+        )
+        draw.rounded_rectangle(
+            [rect.x0 + 1, rect.y0 + 1, rect.x1 - 1, rect.y0 + header_h],
+            radius=9,
+            fill="#f4f4f4",
+        )
+        draw.rectangle(
+            [rect.x0 + 1, rect.y0 + header_h - 8, rect.x1 - 1, rect.y0 + header_h],
+            fill="#f4f4f4",
+        )
+        draw.line(
+            [(rect.x0, rect.y0 + header_h), (rect.x1, rect.y0 + header_h)],
+            fill="black" if has_ebikes else "#888888",
+            width=1,
+        )
+        font_walk = get_font(11 if rect.w >= 280 else 10, bold=True)
+        if st.is_offline:
+            walk_lbl = "OFFLINE"
+        elif walk_full and rect.w >= 300:
+            walk_lbl = f"{st.walk_min} MIN WALK"
+        elif rect.w < 280:
+            walk_lbl = f"{st.walk_min}m"
+        else:
+            walk_lbl = f"{st.walk_min} MIN"
+        wb = draw.textbbox((0, 0), walk_lbl, font=font_walk)
+        pill_h = 22 if header_h >= 36 else 20
+        ww = int(round((wb[2] - wb[0]) + (14 if rect.w >= 280 else 10)))
+        wx0 = rect.x1 - 12 - ww
+        wy0 = rect.y0 + (header_h - pill_h) // 2
+        draw.rounded_rectangle(
+            [wx0, wy0, rect.x1 - 12, wy0 + pill_h],
+            radius=4,
+            fill="black" if has_ebikes else "#e4e4e4",
+        )
+        draw_centered_text(
+            draw,
+            wx0,
+            wy0,
+            rect.x1 - 12,
+            wy0 + pill_h,
+            walk_lbl,
+            font_walk,
+            fill="white" if has_ebikes else "#444444",
+        )
+        font_name = get_font(
+            15 if (header_h >= 38 and rect.w >= 280) else (14 if rect.w >= 280 else 12),
+            bold=True,
+        )
+        name_fit = ellipsize_to_width(
+            draw, st.name.upper(), font_name, (wx0 - rect.x0) - 20
+        )
+        nb = draw.textbbox((0, 0), name_fit, font=font_name)
+        draw.text(
+            (rect.x0 + 12, rect.y0 + (header_h - (nb[3] - nb[1])) / 2.0 - nb[1]),
+            name_fit,
+            fill="black" if not st.is_offline else "#666666",
+            font=font_name,
+        )
+        return rect.y0 + header_h
 
-            draw.rounded_rectangle(
-                [x0, y0, x1, y1],
-                radius=8,
-                fill="#f6f6f6" if st.is_offline else "white",
-                outline="black" if has_ebikes else "#888888",
-                width=2 if has_ebikes else 1,
-            )
-            walk_lbl = "OFFLINE" if st.is_offline else f"{st.walk_min} MIN"
-            wb = draw.textbbox((0, 0), walk_lbl, font=font_walk)
-            ww = int(round((wb[2] - wb[0]) + 14))
-            wx0 = x1 - 10 - ww
-            wy0, wy1 = y0 + 8, y0 + 26
-            draw.rounded_rectangle(
-                [wx0, wy0, x1 - 10, wy1],
-                radius=4,
-                fill="black" if has_ebikes else "#e8e8e8",
-            )
+    def _render_dock_card(self, draw: Any, rect: Rect, st: Any) -> None:
+        """Selects a visual card tier dynamically based on allocated (w, h)."""
+        if rect.h >= 240:
+            self._render_dock_hero(draw, rect, st)
+        elif rect.h >= 150:
+            self._render_dock_feature(draw, rect, st)
+        elif rect.h >= 96:
+            self._render_dock_standard(draw, rect, st)
+        else:
+            self._render_dock_compact(draw, rect, st)
+
+    def _render_dock_hero(self, draw: Any, rect: Rect, st: Any) -> None:
+        """Tier 1 (card_h >= 240): Full-height Showcase / Tall Hero dock card (1-3 docks)."""
+        header_h = 40 if rect.w >= 300 else 36
+        body_y0 = self._draw_card_header_band(draw, rect, st, header_h=header_h)
+        if st.is_offline:
+            msg = "STATUS UNKNOWN" if st.is_unknown else "STATION OFFLINE"
             draw_centered_text(
                 draw,
-                wx0,
-                wy0,
-                x1 - 10,
-                wy1,
-                walk_lbl,
-                font_walk,
-                fill="white" if has_ebikes else "#444444",
+                rect.x0 + 14,
+                body_y0 + 10,
+                rect.x1 - 14,
+                rect.y1 - 10,
+                msg,
+                get_font(15, bold=True),
+                fill="#555555",
             )
+            return
 
-            name_fit = ellipsize_to_width(draw, st.name, font_name, (wx0 - x0) - 18)
-            nb = draw.textbbox((0, 0), name_fit, font=font_name)
+        has_ebikes = st.ebikes > 0
+        eb_fill = "black" if has_ebikes else "#888888"
+        total_cap = max(1, st.ebikes + st.classic_bikes + st.docks)
+        pct_bikes = int(round(100.0 * (st.ebikes + st.classic_bikes) / total_cap))
+        pad = 16
+        st_lbl, st_bg, st_fg = _dock_status_pill(st)
+
+        if rect.w >= 500:
+            # Single-dock full-width showcase (N = 1)
+            hero_y = body_y0 + 18
+            bw = draw_vector_bolt(
+                draw, rect.x0 + pad, hero_y + 10, height=48.0, fill=eb_fill
+            )
+            font_hero = get_font(74, bold=True)
+            eb_str = str(st.ebikes)
+            ebb = draw.textbbox((0, 0), eb_str, font=font_hero)
+            ex = rect.x0 + pad + bw + 12
+            ey = hero_y - ebb[1]
+            draw.text((ex, ey), eb_str, fill=eb_fill, font=font_hero)
+            font_unit = get_font(20, bold=True)
+            ub = draw.textbbox((0, 0), "E-BIKES", font=font_unit)
             draw.text(
-                (x0 + 12, wy0 + (18 - (nb[3] - nb[1])) / 2.0 - nb[1]),
-                name_fit,
-                fill="black" if not st.is_offline else "#666666",
-                font=font_name,
+                (ex + (ebb[2] - ebb[0]) + 10, ey + ebb[3] - ub[3] - 4),
+                "E-BIKES",
+                fill="#333333",
+                font=font_unit,
             )
 
-            if st.is_offline:
-                msg = "Status unknown" if st.is_unknown else "Station offline"
-                draw.text((x0 + 12, y0 + 40), msg, fill="#666666", font=font_sub)
-            elif card_h >= 94:
-                # 3-column KPI strip + capacity fill bar for tall PW5 cards
-                kpi_top = y0 + 36
-                bar_y0 = y1 - 14
-                inner_w = (x1 - x0) - 24
-                col1_w = int(inner_w * 0.42)
-                col2_w = int(inner_w * 0.29)
-                c1_x = x0 + 12
-                c2_x = c1_x + col1_w
-                c3_x = c2_x + col2_w
+            # Right-side status pill + walk distance
+            font_p = get_font(12, bold=True)
+            pb = draw.textbbox((0, 0), st_lbl, font=font_p)
+            pw = max(116, int(round((pb[2] - pb[0]) + 22)))
+            px0 = rect.x1 - pad - pw
+            draw.rounded_rectangle(
+                [px0, hero_y + 6, rect.x1 - pad, hero_y + 34],
+                radius=6,
+                fill=st_bg,
+                outline="black",
+                width=1,
+            )
+            draw_centered_text(
+                draw, px0, hero_y + 6, rect.x1 - pad, hero_y + 34, st_lbl, font_p, st_fg
+            )
+            dist_txt = (
+                f"~{st.distance_m} m  •  {st.walk_min} min walk"
+                if st.distance_m
+                else f"{st.walk_min} min walk"
+            )
+            db = draw.textbbox((0, 0), dist_txt, font=get_font(13, bold=True))
+            draw.text(
+                (rect.x1 - pad - (db[2] - db[0]), hero_y + 44),
+                dist_txt,
+                fill="#444444",
+                font=get_font(13, bold=True),
+            )
 
-                # Col 1: Vector bolt + E-Bikes count
-                eb_fill = "black" if has_ebikes else "#888888"
-                bw_bolt = draw_vector_bolt(
-                    draw, c1_x, kpi_top + 4, height=22.0, fill=eb_fill
+            # 3 bordered telemetry tiles
+            tile_y0 = hero_y + 92
+            tile_h = min(92, max(62, (rect.y1 - 54) - tile_y0))
+            tgap = 12
+            tw = (rect.w - pad * 2 - tgap * 2) // 3
+            for i, (lbl, val, sub) in enumerate(
+                (
+                    ("E-BIKES", str(st.ebikes), "Electric assist"),
+                    ("CLASSIC BIKES", str(st.classic_bikes), "Standard pedal"),
+                    ("OPEN DOCKS", str(st.docks), f"of {total_cap} total"),
                 )
-                eb_str = str(st.ebikes)
-                ebb = draw.textbbox((0, 0), eb_str, font=font_big)
-                draw.text(
-                    (c1_x + bw_bolt + 6, kpi_top - ebb[1] + 2),
-                    eb_str,
-                    fill=eb_fill,
-                    font=font_big,
-                )
-                draw.text(
-                    (c1_x, kpi_top + 34), "E-BIKES", fill="#666666", font=font_lbl
-                )
-
-                # Vertical hairlines & Col 2 (Classic) + Col 3 (Docks)
-                for cx, val, lbl in (
-                    (c2_x, str(st.classic_bikes), "CLASSIC"),
-                    (c3_x, str(st.docks), "DOCKS"),
-                ):
-                    draw.line(
-                        [(cx - 6, kpi_top + 2), (cx - 6, kpi_top + 44)],
-                        fill="#e4e4e4",
-                        width=1,
-                    )
-                    vb = draw.textbbox((0, 0), val, font=font_mid)
-                    draw.text(
-                        (cx + 2, kpi_top + 8 - vb[1]),
-                        val,
-                        fill="#222222",
-                        font=font_mid,
-                    )
-                    draw.text(
-                        (cx + 2, kpi_top + 34), lbl, fill="#666666", font=font_lbl
-                    )
-
-                # Bottom capacity fill bar (black=e-bikes, gray=classic, white=open docks)
-                bx0, bx1 = x0 + 12, x1 - 12
-                total_cap = max(1, st.ebikes + st.classic_bikes + st.docks)
-                bar_w = bx1 - bx0
+            ):
+                tx0 = rect.x0 + pad + i * (tw + tgap)
+                tx1 = rect.x1 - pad if i == 2 else tx0 + tw
                 draw.rounded_rectangle(
-                    [bx0, bar_y0, bx1, bar_y0 + 6],
-                    radius=3,
-                    fill="white",
-                    outline="#bbbbbb",
+                    [tx0, tile_y0, tx1, tile_y0 + tile_h],
+                    radius=8,
+                    fill="#f8f8f8",
+                    outline="#cccccc",
                     width=1,
                 )
-                eb_w = int(round(bar_w * (st.ebikes / total_cap)))
-                cl_w = int(round(bar_w * (st.classic_bikes / total_cap)))
-                if eb_w > 0:
-                    draw.rounded_rectangle(
-                        [bx0, bar_y0, min(bx1, bx0 + eb_w), bar_y0 + 6],
-                        radius=3,
-                        fill="black",
+                draw.text(
+                    (tx0 + 12, tile_y0 + 10),
+                    lbl,
+                    fill="#666666",
+                    font=get_font(10, bold=True),
+                )
+                draw.text(
+                    (tx0 + 12, tile_y0 + 26),
+                    val,
+                    fill="black",
+                    font=get_font(28, bold=True),
+                )
+                if tile_h >= 78:
+                    draw.text(
+                        (tx0 + 12, tile_y0 + tile_h - 20),
+                        sub,
+                        fill="#555555",
+                        font=get_font(11),
                     )
-                if cl_w > 0:
-                    cl_x0 = min(bx1, bx0 + eb_w)
-                    cl_x1 = min(bx1, cl_x0 + cl_w)
-                    if cl_x1 > cl_x0:
-                        draw.rectangle(
-                            [cl_x0, bar_y0 + 1, cl_x1, bar_y0 + 5], fill="#999999"
-                        )
-            else:
-                eb_fill = "black" if has_ebikes else "#888888"
-                bw_bolt = draw_vector_bolt(
-                    draw, x0 + 12, y0 + 36, height=18.0, fill=eb_fill
-                )
-                eb_txt = str(st.ebikes)
+
+            # Bottom labeled capacity bar
+            bar_y0 = rect.y1 - 24
+            cap_txt = f"DOCK UTILIZATION  •  {pct_bikes}% BIKES ({st.ebikes + st.classic_bikes}/{total_cap})"
+            draw.text(
+                (rect.x0 + pad, bar_y0 - 16),
+                cap_txt,
+                fill="#555555",
+                font=get_font(10, bold=True),
+            )
+            _draw_dock_capacity_bar(draw, rect.x0 + pad, bar_y0, rect.x1 - pad, 10, st)
+            return
+
+        # Tall Hero (N = 2 or 3 cards side-by-side)
+        is_wide = rect.w >= 300
+        hero_y = body_y0 + (18 if rect.h >= 300 else 12)
+        bolt_h = 40.0 if is_wide else 30.0
+        font_hero = get_font(62 if is_wide else 48, bold=True)
+        eb_str = str(st.ebikes)
+        ebb = draw.textbbox((0, 0), eb_str, font=font_hero)
+        bw = draw_vector_bolt(
+            draw, rect.x0 + pad, hero_y + 8, height=bolt_h, fill=eb_fill
+        )
+        ex = rect.x0 + pad + bw + 8
+        ey = hero_y - ebb[1]
+        draw.text((ex, ey), eb_str, fill=eb_fill, font=font_hero)
+        font_unit = get_font(15 if is_wide else 12, bold=True)
+        ub = draw.textbbox((0, 0), "E-BIKES", font=font_unit)
+        draw.text(
+            (ex + (ebb[2] - ebb[0]) + 6, ey + ebb[3] - ub[3] - 3),
+            "E-BIKES",
+            fill="#333333",
+            font=font_unit,
+        )
+
+        # Status pill below hero number
+        pill_y = hero_y + (ebb[3] - ebb[1]) + 14
+        font_p = get_font(11, bold=True)
+        pb = draw.textbbox((0, 0), st_lbl, font=font_p)
+        pw = min(rect.w - pad * 2, max(96, int(round((pb[2] - pb[0]) + 18))))
+        draw.rounded_rectangle(
+            [rect.x0 + pad, pill_y, rect.x0 + pad + pw, pill_y + 24],
+            radius=5,
+            fill=st_bg,
+            outline="black",
+            width=1,
+        )
+        draw_centered_text(
+            draw,
+            rect.x0 + pad,
+            pill_y,
+            rect.x0 + pad + pw,
+            pill_y + 24,
+            st_lbl,
+            font_p,
+            st_fg,
+        )
+
+        # 2 bordered Classic / Open Docks tiles
+        bar_y0 = rect.y1 - (34 if rect.h >= 320 else 20)
+        tile_y0 = pill_y + 38
+        tile_h = min(104, max(62, (bar_y0 - 28) - tile_y0))
+        tgap = 10
+        tw = (rect.w - pad * 2 - tgap) // 2
+        font_sub_v = get_font(30 if is_wide else 24, bold=True)
+        font_sub_l = get_font(10 if is_wide else 9, bold=True)
+        for i, (val, lbl, sub) in enumerate(
+            (
+                (str(st.classic_bikes), "CLASSIC", "Pedal bikes"),
+                (str(st.docks), "OPEN DOCKS", f"of {total_cap} total"),
+            )
+        ):
+            tx0 = rect.x0 + pad + i * (tw + tgap)
+            tx1 = rect.x1 - pad if i == 1 else tx0 + tw
+            draw.rounded_rectangle(
+                [tx0, tile_y0, tx1, tile_y0 + tile_h],
+                radius=8,
+                fill="#f8f8f8",
+                outline="#cccccc",
+                width=1,
+            )
+            draw.text(
+                (tx0 + 10, tile_y0 + 10),
+                ellipsize_to_width(draw, lbl, font_sub_l, tw - 16),
+                fill="#666666",
+                font=font_sub_l,
+            )
+            vb = draw.textbbox((0, 0), val, font=font_sub_v)
+            draw.text(
+                (tx0 + 10, tile_y0 + 28 - vb[1]), val, fill="black", font=font_sub_v
+            )
+            if tile_h >= 82:
                 draw.text(
-                    (x0 + 16 + bw_bolt, y0 + 32), eb_txt, fill=eb_fill, font=font_big
+                    (tx0 + 10, tile_y0 + tile_h - 20),
+                    ellipsize_to_width(draw, sub, get_font(10), tw - 16),
+                    fill="#666666",
+                    font=get_font(10),
                 )
-                eb_w = int(round(draw.textbbox((0, 0), eb_txt, font=font_big)[2]))
-                detail = f"e-bikes  •  {st.classic_bikes} classic  •  {st.docks} docks"
+
+        # Bottom labeled capacity bar + optional distance footer
+        cap_lbl = f"{pct_bikes}% bikes  •  {total_cap} docks"
+        draw.text(
+            (rect.x0 + pad, bar_y0 - 15),
+            ellipsize_to_width(
+                draw, cap_lbl, get_font(10, bold=True), rect.w - pad * 2
+            ),
+            fill="#555555",
+            font=get_font(10, bold=True),
+        )
+        _draw_dock_capacity_bar(draw, rect.x0 + pad, bar_y0, rect.x1 - pad, 8, st)
+        if rect.h >= 320 and st.distance_m:
+            draw.text(
+                (rect.x0 + pad, rect.y1 - 18),
+                f"~{st.distance_m} m walk",
+                fill="#777777",
+                font=get_font(10),
+            )
+
+    def _render_dock_feature(self, draw: Any, rect: Rect, st: Any) -> None:
+        """Tier 2 (150 <= card_h < 240): Feature Card (default 4-dock 2x2 PW5 layout)."""
+        body_y0 = self._draw_card_header_band(draw, rect, st, header_h=34)
+        if st.is_offline:
+            msg = "Status unknown" if st.is_unknown else "Station offline"
+            draw_centered_text(
+                draw,
+                rect.x0 + 12,
+                body_y0 + 8,
+                rect.x1 - 12,
+                rect.y1 - 8,
+                msg,
+                get_font(14, bold=True),
+                fill="#666666",
+            )
+            return
+
+        has_ebikes = st.ebikes > 0
+        eb_fill = "black" if has_ebikes else "#888888"
+        total_cap = max(1, st.ebikes + st.classic_bikes + st.docks)
+        pad = 14
+        bar_y0 = rect.y1 - 18
+        st_lbl, st_bg, st_fg = _dock_status_pill(st)
+
+        if rect.w >= 300:
+            # Wide Feature (e.g. default 4-dock 374x186 PW5 card)
+            split_x = rect.x0 + int(rect.w * 0.48)
+            kpi_top = body_y0 + 14
+
+            # Left: big vector bolt + 48pt e-bike hero + E-BIKES caption
+            eb_str = str(st.ebikes)
+            font_hero = get_font(48, bold=True)
+            ebb = draw.textbbox((0, 0), eb_str, font=font_hero)
+            bw = draw_vector_bolt(
+                draw, rect.x0 + pad, kpi_top + 6, height=34.0, fill=eb_fill
+            )
+            draw.text(
+                (rect.x0 + pad + bw + 8, kpi_top - ebb[1]),
+                eb_str,
+                fill=eb_fill,
+                font=font_hero,
+            )
+            draw.text(
+                (rect.x0 + pad, kpi_top + (ebb[3] - ebb[1]) + 10),
+                "E-BIKES",
+                fill="#555555",
+                font=get_font(11, bold=True),
+            )
+
+            # Vertical divider
+            draw.line(
+                [(split_x, kpi_top + 2), (split_x, bar_y0 - 24)],
+                fill="#e0e0e0",
+                width=1,
+            )
+
+            # Right: 2 bold metrics (CLASSIC | DOCKS) + status pill underneath
+            rx0 = split_x + 12
+            rw = (rect.x1 - pad) - rx0
+            half_rw = rw // 2
+            font_sub_v = get_font(24, bold=True)
+            font_sub_l = get_font(10, bold=True)
+            for i, (val, lbl) in enumerate(
+                ((str(st.classic_bikes), "CLASSIC"), (str(st.docks), "DOCKS"))
+            ):
+                cx = rx0 + i * half_rw
+                vb = draw.textbbox((0, 0), val, font=font_sub_v)
                 draw.text(
-                    (x0 + 24 + bw_bolt + eb_w, y0 + 38),
-                    ellipsize_to_width(
-                        draw, detail, font_sub, (x1 - x0) - int(bw_bolt) - eb_w - 32
-                    ),
-                    fill="#333333",
-                    font=font_sub,
+                    (cx, kpi_top - vb[1] + 2), val, fill="#111111", font=font_sub_v
                 )
+                draw.text((cx, kpi_top + 28), lbl, fill="#666666", font=font_sub_l)
+
+            pill_y0 = kpi_top + 48
+            pill_y1 = pill_y0 + 22
+            if pill_y1 <= bar_y0 - 20:
+                draw.rounded_rectangle(
+                    [rx0, pill_y0, rect.x1 - pad, pill_y1],
+                    radius=5,
+                    fill=st_bg,
+                    outline="black",
+                    width=1,
+                )
+                font_p = get_font(10, bold=True)
+                draw_centered_text(
+                    draw,
+                    rx0,
+                    pill_y0,
+                    rect.x1 - pad,
+                    pill_y1,
+                    ellipsize_to_width(draw, st_lbl, font_p, rw - 8),
+                    font_p,
+                    st_fg,
+                )
+
+            # Capacity caption + 8px 3-segment bar
+            font_cap = get_font(10, bold=True)
+            draw.text(
+                (rect.x0 + pad, bar_y0 - 15),
+                "DOCKS",
+                fill="#777777",
+                font=font_cap,
+            )
+            cap_right = (
+                f"{st.ebikes + st.classic_bikes}/{total_cap} bikes • {st.docks} open"
+            )
+            crb = draw.textbbox((0, 0), cap_right, font=font_cap)
+            draw.text(
+                (rect.x1 - pad - (crb[2] - crb[0]), bar_y0 - 15),
+                cap_right,
+                fill="#555555",
+                font=font_cap,
+            )
+            _draw_dock_capacity_bar(draw, rect.x0 + pad, bar_y0, rect.x1 - pad, 8, st)
+            return
+
+        # Narrow Feature (e.g. bottom 3 of 5-dock 245x186 PW5 card)
+        hero_y = body_y0 + 10
+        eb_str = str(st.ebikes)
+        font_hero = get_font(38, bold=True)
+        ebb = draw.textbbox((0, 0), eb_str, font=font_hero)
+        bw = draw_vector_bolt(
+            draw, rect.x0 + pad, hero_y + 4, height=26.0, fill=eb_fill
+        )
+        ex = rect.x0 + pad + bw + 6
+        ey = hero_y - ebb[1]
+        draw.text((ex, ey), eb_str, fill=eb_fill, font=font_hero)
+        font_u = get_font(11, bold=True)
+        ub = draw.textbbox((0, 0), "E-BIKES", font=font_u)
+        draw.text(
+            (ex + (ebb[2] - ebb[0]) + 6, ey + ebb[3] - ub[3] - 2),
+            "E-BIKES",
+            fill="#555555",
+            font=font_u,
+        )
+
+        div_y = hero_y + (ebb[3] - ebb[1]) + 14
+        draw.line(
+            [(rect.x0 + pad, div_y), (rect.x1 - pad, div_y)], fill="#e4e4e4", width=1
+        )
+        sub_y = div_y + 8
+        half_w = (rect.w - pad * 2) // 2
+        font_mv = get_font(19, bold=True)
+        font_ml = get_font(9, bold=True)
+        for i, (val, lbl) in enumerate(
+            ((str(st.classic_bikes), "CLASSIC"), (str(st.docks), "DOCKS"))
+        ):
+            sx = rect.x0 + pad + i * half_w
+            if i == 1:
+                draw.line(
+                    [(sx - 4, sub_y), (sx - 4, sub_y + 32)], fill="#e4e4e4", width=1
+                )
+            vb = draw.textbbox((0, 0), val, font=font_mv)
+            draw.text(
+                (sx + (4 if i == 1 else 0), sub_y - vb[1]),
+                val,
+                fill="#222222",
+                font=font_mv,
+            )
+            draw.text(
+                (sx + (4 if i == 1 else 0), sub_y + 22),
+                lbl,
+                fill="#666666",
+                font=font_ml,
+            )
+        np_y0 = sub_y + 38
+        np_y1 = np_y0 + 18
+        if np_y1 <= rect.y1 - 20:
+            draw.rounded_rectangle(
+                [rect.x0 + pad, np_y0, rect.x1 - pad, np_y1],
+                radius=4,
+                fill=st_bg,
+                outline="black",
+                width=1,
+            )
+            font_np = get_font(9, bold=True)
+            draw_centered_text(
+                draw,
+                rect.x0 + pad,
+                np_y0,
+                rect.x1 - pad,
+                np_y1,
+                ellipsize_to_width(draw, st_lbl, font_np, rect.w - pad * 2 - 8),
+                font_np,
+                st_fg,
+            )
+        _draw_dock_capacity_bar(draw, rect.x0 + pad, rect.y1 - 15, rect.x1 - pad, 7, st)
+
+    def _render_dock_standard(self, draw: Any, rect: Rect, st: Any) -> None:
+        """Tier 3 (96 <= card_h < 150): Standard 3-column KPI card (6-9 docks PW5, 4 docks 480p)."""
+        has_ebikes = st.ebikes > 0 and not st.is_offline
+        is_wide = rect.w >= 300
+        draw.rounded_rectangle(
+            [rect.x0, rect.y0, rect.x1, rect.y1],
+            radius=8,
+            fill="#f6f6f6" if st.is_offline else "white",
+            outline="black" if has_ebikes else "#888888",
+            width=2 if has_ebikes else 1,
+        )
+        font_walk = get_font(11 if is_wide else 10, bold=True)
+        walk_lbl = (
+            "OFFLINE"
+            if st.is_offline
+            else (f"{st.walk_min} MIN" if is_wide else f"{st.walk_min}m")
+        )
+        wb = draw.textbbox((0, 0), walk_lbl, font=font_walk)
+        ww = int(round((wb[2] - wb[0]) + (14 if is_wide else 10)))
+        wx0 = rect.x1 - 10 - ww
+        wy0, wy1 = rect.y0 + 8, rect.y0 + 26
+        draw.rounded_rectangle(
+            [wx0, wy0, rect.x1 - 10, wy1],
+            radius=4,
+            fill="black" if has_ebikes else "#e8e8e8",
+        )
+        draw_centered_text(
+            draw,
+            wx0,
+            wy0,
+            rect.x1 - 10,
+            wy1,
+            walk_lbl,
+            font_walk,
+            fill="white" if has_ebikes else "#444444",
+        )
+        font_name = get_font(14 if is_wide else 13, bold=True)
+        name_fit = ellipsize_to_width(draw, st.name, font_name, (wx0 - rect.x0) - 16)
+        nb = draw.textbbox((0, 0), name_fit, font=font_name)
+        draw.text(
+            (rect.x0 + 12, wy0 + (18 - (nb[3] - nb[1])) / 2.0 - nb[1]),
+            name_fit,
+            fill="black" if not st.is_offline else "#666666",
+            font=font_name,
+        )
+
+        if st.is_offline:
+            msg = "Status unknown" if st.is_unknown else "Station offline"
+            draw.text(
+                (rect.x0 + 12, rect.y0 + 40), msg, fill="#666666", font=get_font(12)
+            )
+            return
+
+        kpi_top = rect.y0 + 36
+        bar_y0 = rect.y1 - 14
+        inner_w = rect.w - 24
+        col1_w = int(inner_w * 0.42)
+        col2_w = int(inner_w * 0.29)
+        c1_x = rect.x0 + 12
+        c2_x = c1_x + col1_w
+        c3_x = c2_x + col2_w
+
+        eb_fill = "black" if has_ebikes else "#888888"
+        font_big = get_font(28 if is_wide else 22, bold=True)
+        font_mid = get_font(20 if is_wide else 16, bold=True)
+        font_lbl = get_font(9 if is_wide else 8, bold=True)
+
+        bw_bolt = draw_vector_bolt(
+            draw, c1_x, kpi_top + 4, height=22.0 if is_wide else 17.0, fill=eb_fill
+        )
+        eb_str = str(st.ebikes)
+        ebb = draw.textbbox((0, 0), eb_str, font=font_big)
+        draw.text(
+            (c1_x + bw_bolt + 5, kpi_top - ebb[1] + 2),
+            eb_str,
+            fill=eb_fill,
+            font=font_big,
+        )
+        lbl_y = kpi_top + (34 if is_wide else 28)
+        draw.text((c1_x, lbl_y), "E-BIKES", fill="#666666", font=font_lbl)
+
+        for cx, val, lbl in (
+            (c2_x, str(st.classic_bikes), "CLASSIC"),
+            (c3_x, str(st.docks), "DOCKS"),
+        ):
+            draw.line(
+                [(cx - 5, kpi_top + 2), (cx - 5, lbl_y + 10)],
+                fill="#e4e4e4",
+                width=1,
+            )
+            vb = draw.textbbox((0, 0), val, font=font_mid)
+            draw.text(
+                (cx + 2, kpi_top + (8 if is_wide else 6) - vb[1]),
+                val,
+                fill="#222222",
+                font=font_mid,
+            )
+            draw.text((cx + 2, lbl_y), lbl, fill="#666666", font=font_lbl)
+
+        _draw_dock_capacity_bar(draw, rect.x0 + 12, bar_y0, rect.x1 - 12, 6, st)
+
+    def _render_dock_compact(self, draw: Any, rect: Rect, st: Any) -> None:
+        """Tier 4 (card_h < 96): Compact density strip card (10-12 docks PW5, 6-12 docks 480p)."""
+        has_ebikes = st.ebikes > 0 and not st.is_offline
+        is_wide = rect.w >= 300
+        draw.rounded_rectangle(
+            [rect.x0, rect.y0, rect.x1, rect.y1],
+            radius=7,
+            fill="#f6f6f6" if st.is_offline else "white",
+            outline="black" if has_ebikes else "#888888",
+            width=2 if has_ebikes else 1,
+        )
+        font_walk = get_font(10 if is_wide else 9, bold=True)
+        walk_lbl = (
+            "OFF"
+            if (st.is_offline and not is_wide)
+            else (
+                "OFFLINE"
+                if st.is_offline
+                else (f"{st.walk_min} MIN" if is_wide else f"{st.walk_min}m")
+            )
+        )
+        wb = draw.textbbox((0, 0), walk_lbl, font=font_walk)
+        ww = int(round((wb[2] - wb[0]) + (12 if is_wide else 8)))
+        wx0 = rect.x1 - 8 - ww
+        wy0, wy1 = rect.y0 + 6, rect.y0 + 22
+        draw.rounded_rectangle(
+            [wx0, wy0, rect.x1 - 8, wy1],
+            radius=4,
+            fill="black" if has_ebikes else "#e8e8e8",
+        )
+        draw_centered_text(
+            draw,
+            wx0,
+            wy0,
+            rect.x1 - 8,
+            wy1,
+            walk_lbl,
+            font_walk,
+            fill="white" if has_ebikes else "#444444",
+        )
+        font_name = get_font(13 if is_wide else 11, bold=True)
+        name_fit = ellipsize_to_width(draw, st.name, font_name, (wx0 - rect.x0) - 14)
+        nb = draw.textbbox((0, 0), name_fit, font=font_name)
+        draw.text(
+            (rect.x0 + 10, wy0 + (16 - (nb[3] - nb[1])) / 2.0 - nb[1]),
+            name_fit,
+            fill="black" if not st.is_offline else "#666666",
+            font=font_name,
+        )
+
+        row_y = rect.y0 + (30 if rect.h >= 70 else 26)
+        if st.is_offline:
+            msg = "Unknown" if st.is_unknown else "Offline"
+            draw.text((rect.x0 + 10, row_y + 4), msg, fill="#666666", font=get_font(11))
+            return
+
+        eb_fill = "black" if has_ebikes else "#888888"
+        font_big = get_font(22 if is_wide else 18, bold=True)
+        font_sub = get_font(12 if is_wide else 10, bold=False)
+        bw_bolt = draw_vector_bolt(
+            draw,
+            rect.x0 + 10,
+            row_y + 4,
+            height=17.0 if is_wide else 13.0,
+            fill=eb_fill,
+        )
+        eb_txt = str(st.ebikes)
+        ebb = draw.textbbox((0, 0), eb_txt, font=font_big)
+        draw.text(
+            (rect.x0 + 14 + bw_bolt, row_y - ebb[1] + 2),
+            eb_txt,
+            fill=eb_fill,
+            font=font_big,
+        )
+        eb_w = int(round(ebb[2] - ebb[0]))
+        detail = (
+            f"e-bikes  •  {st.classic_bikes} classic  •  {st.docks} docks"
+            if is_wide
+            else f"• {st.classic_bikes} bike • {st.docks} dock"
+        )
+        sub_x = rect.x0 + 20 + bw_bolt + eb_w
+        db = draw.textbbox((0, 0), detail, font=font_sub)
+        draw.text(
+            (sub_x, row_y + ((ebb[3] - ebb[1]) - (db[3] - db[1])) / 2.0 - db[1] + 2),
+            ellipsize_to_width(draw, detail, font_sub, int((rect.x1 - 8) - sub_x)),
+            fill="#333333",
+            font=font_sub,
+        )
+        if rect.h >= 72:
+            _draw_dock_capacity_bar(
+                draw, rect.x0 + 10, rect.y1 - 10, rect.x1 - 10, 4, st
+            )
 
     def _render_bar(
         self,

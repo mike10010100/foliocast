@@ -26,7 +26,7 @@
       "type": "gbfs",
       "network": "Bluebikes",
       "gbfs_url": "https://gbfs.lyft.com/gbfs/2.3/bos/gbfs.json",
-      "max_stations": 6,
+      "max_stations": 4,
       "max_walk_minutes": 15
     },
     "weather": {

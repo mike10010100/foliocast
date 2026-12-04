@@ -91,7 +91,7 @@ All built-in and custom views share one unified rect-bound declarative DSL (`ser
 - **`transit_bus`**: Live bus countdown hero with compact nearby micromobility strip.
 - **`transit_rail`**: Full train departure board with train numbers, track badges, destinations, and live status (`BOARDING`, `DELAYED`, `ON TIME`, `CANCELLED`).
 - **`transit_path`**: Directional PATH rapid-transit board (`To New York` / `To New Jersey`) using the rapid-transit/subway layout with nearby bikeshare strip.
-- **`micromobility`**: E-bike-prioritized nearby bikeshare grid with compact transit strip.
+- **`micromobility`**: E-bike-prioritized nearby bikeshare grid (configurable `1`–`12` docks via `max_stations` in `feeds.json`, default `4`) with size-adaptive dock card layouts and compact transit strip.
 - **`weather`**: Current conditions, feels-like/humidity/wind telemetry, precipitation radar gauge, and 4-day forecast (imperial or metric via `site.json`).
 - **Custom Dashboards (`config/dashboards/*.json`)**: Compose `vstack`, `hstack`, `box`, `header`, `transit_departures`, `micromobility`, `weather_hero`, `precip_card`, `weather_forecast`, `metric_card`, `entity_list`, `text_notice`, and `button_bar` widgets bound to any configured feed. Demand-driven fetching queries only feeds referenced by the rendered dashboard.
 
