@@ -5,7 +5,23 @@ from __future__ import annotations
 import html
 import json
 import secrets
+import urllib.parse
 from typing import Any
+
+FAVICON_SVG = (
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
+    "<rect width='32' height='32' rx='8' fill='#14161a'/>"
+    "<rect x='4.5' y='5.5' width='23' height='21' rx='3' fill='#f4f3ee'/>"
+    "<rect x='7' y='8' width='13.5' height='3.5' rx='1' fill='#14161a'/>"
+    "<circle cx='23.3' cy='9.8' r='1.8' fill='#f59e0b'/>"
+    "<rect x='7' y='13.5' width='8.5' height='10.5' rx='1.4' fill='#14161a'/>"
+    "<rect x='17.5' y='13.5' width='7.5' height='4.2' rx='1' fill='#525864'/>"
+    "<rect x='17.5' y='19.8' width='7.5' height='4.2' rx='1' fill='#9ca3af'/>"
+    "</svg>"
+)
+FAVICON_DATA_URI = "data:image/svg+xml," + urllib.parse.quote(
+    FAVICON_SVG, safe=" /:=',.-"
+)
 
 
 def render_web_ui(
@@ -67,6 +83,7 @@ def render_web_ui(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FolioCast v{html.escape(version)}</title>
+<link rel="icon" type="image/svg+xml" href="{FAVICON_DATA_URI}">
 <style>
   body {{ font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 20px; background: #f6f7f8; color: #111; }}
   .wrap {{ max-width: 1080px; margin: 0 auto; }}

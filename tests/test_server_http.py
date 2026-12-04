@@ -6,9 +6,11 @@ import os
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
+import web_ui
 from device_registry import get_device_registry
 
 import server
@@ -73,7 +75,18 @@ class TestServerHTTPV2(IsolatedConfigMixin, unittest.TestCase):
         html = body.decode("utf-8")
         self.assertIn("FolioCast", html)
         self.assertIn("X-FolioCast-Token", html)
+        self.assertIn(
+            f'<link rel="icon" type="image/svg+xml" href="{web_ui.FAVICON_DATA_URI}">',
+            html,
+        )
+        decoded_svg = urllib.parse.unquote(
+            web_ui.FAVICON_DATA_URI.removeprefix("data:image/svg+xml,")
+        )
+        self.assertEqual(decoded_svg, web_ui.FAVICON_SVG)
+        self.assertTrue(decoded_svg.startswith("<svg "))
+        self.assertTrue(decoded_svg.endswith("</svg>"))
         self.assertIn("Content-Security-Policy", hdrs)
+        self.assertIn("img-src 'self' data:", hdrs["Content-Security-Policy"])
 
         st_h, _, body_h = http_get(self.port, "/healthz")
         self.assertEqual(st_h, 200)
