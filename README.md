@@ -1,20 +1,113 @@
-# FolioCast (General-Purpose E-Ink Dashboard & Kindle Paperwhite Client)
+<div align="center">
 
-**FolioCast** is a self-hosted, low-power e-ink dashboard engine and native Go client built for jailbroken Amazon Kindle devices (**Kindle Paperwhite 5 / PW5**) and modern web browsers.
+# FolioCast
 
-FolioCast separates **where you are** (`config/site.json`), **what data feeds you poll** (`config/feeds.json`), **when phases switch** (`config/schedule.json`), and **how dashboards lay out widgets** (`config/dashboards/*.json`). It works for **arbitrary transit agencies, cities, and smart-home setups worldwide**:
+**Self-hosted e-ink dashboard engine & native Go client for jailbroken Amazon Kindle Paperwhite displays and modern web browsers.**
 
-- **Worldwide Generic Providers**:
-  - **GTFS Static + GTFS-Realtime (`gtfs`)**: Any transit agency worldwide — supports static+RT hybrid, realtime-only multi-feed protobufs (`trip_updates_urls`, e.g. NYC MTA Subway `A/C/E` + `1/2/3`), `parent_station` child-platform expansion, multi-platform directional cards (`ids`), and `${ENV_VAR}` interpolation in headers and URLs.
-  - **GBFS v2/v3 Micromobility (`gbfs`)**: Any bikeshare network publishing `gbfs.json` or station status/information feeds, with automatic proximity selection and e-bike priority sorting.
-  - **Open-Meteo Weather (`open_meteo`)**: Imperial (`°F`, `mph`) or metric (`°C`, `km/h`) conditions, precipitation radar gauge, and 4-day outlook keyed to `site.json` coordinates & IANA timezone (zero API keys).
-  - **Generic HTTP/JSON & Static Feeds (`http_json`, `static`, `system`)**: Bind arbitrary REST APIs (Home Assistant, IoT sensors, homelab metrics) to declarative KPI cards and entity lists.
-- **First-Party Example Providers & Config Packs ([`config/examples/`](config/examples/README.md))**:
-  - **NJ Transit Bus (`njt_bus`)**: Route 126 Hoboken corridor (GTFS-BUS + BUSDV2 + public GraphQL fallback).
-  - **NJ Transit Rail (`njt_rail`)**: DepartureVision train board (`transit_rail` view) with train numbers, track assignments, destinations, and live status badges.
-  - **PATH Rapid Transit (`path_rail`)**: Live keyless RidePATH arrivals (`transit_path` view) across all 13 PATH stations grouped by direction (`To New York` / `To New Jersey`).
-  - **Citi Bike NYC/NJ (`citibike_nyc`)**: Built on `GenericGBFSProvider` with bundled 2,519-station offline seed.
-  - Plus ready-to-copy packs for **NYC MTA Subway (`A/C/E` + `1/2/3` + PATH)**, **Hoboken 5-Tab (`BUS | RAIL | PATH | BIKES | WEATHER`)**, **Boston (MBTA + Bluebikes)**, **Zürich (metric SBB/VBZ + PubliBike)**, and **Home Assistant**.
+[![CI Verification Suite](https://github.com/mike10010100/foliocast/actions/workflows/ci.yml/badge.svg)](https://github.com/mike10010100/foliocast/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/mike10010100/foliocast?style=flat&color=111827)](https://github.com/mike10010100/foliocast/releases)
+[![License: MIT](https://img.shields.io/github/license/mike10010100/foliocast?style=flat&color=374151)](LICENSE)
+[![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?style=flat&logo=go&logoColor=white)](client-go/)
+[![Python 3.14](https://img.shields.io/badge/Python-3.14-3776AB?style=flat&logo=python&logoColor=white)](server/)
+[![Target: Kindle PW5](https://img.shields.io/badge/Target-Kindle_PW5_300_PPI-1f2937?style=flat)](docs/hardware_kindle.md)
+
+[Views Gallery](#dashboard-views) • [Quick Start](#quick-start--2-minutes) • [Kindle Setup](#kindle-paperwhite-5-setup) • [Configuration](#configuration-site-feeds-and-schedule) • [Architecture](#architecture-overview) • [Security](#security--cryptographic-trust) • [Docs](#technical-documentation-index)
+
+<br />
+
+<img src="docs/images/hero-pw5.png" alt="FolioCast live bus departures rendered natively on a Kindle Paperwhite 5" width="760" />
+
+*Native 1648×1236 (300 PPI) Paperwhite 5 render — live bus countdowns, walk-time urgency badges, nearby e-bikes, frontlight & refresh controls, and 5-tab touch navigation.*
+
+</div>
+
+---
+
+## Why FolioCast?
+
+FolioCast separates **where you are** (`config/site.json`), **what data feeds you poll** (`config/feeds.json`), **when power phases switch** (`config/schedule.json`), and **how dashboards compose widgets** (`config/dashboards/*.json`) — turning an idle e-reader into a quiet, glare-free wall display for **any transit agency, city, or smart home worldwide**.
+
+| Capability | What It Does |
+| :--- | :--- |
+| **Worldwide Agnostic Providers** | Generic **GTFS Static + GTFS-RT** (single/multi-feed protobufs, `parent_station` expansion, `${ENV_VAR}` secrets), **GBFS v2/v3** bikeshare, keyless **Open-Meteo** weather (`°F`/`°C`), arbitrary **HTTP/JSON** (Home Assistant, IoT, homelab), plus first-party NJ Transit, PATH, and Citi Bike providers. |
+| **Native 300 PPI Declarative UI** | Unified rect-bound DSL (`server/dashboard_dsl.py`) rendered directly at native Paperwhite 5 panel resolution via `ScaledDraw` — zero bitmap upscaling, crisp grayscale typography, honest stale/error states via typed `Observation[T]` envelopes, and size-adaptive dock cards (`1`–`12` stations). |
+| **Ultra-Low-Power RTC Sleep** | Two-layer schedule governor (`peak`, `offpeak`, `overnight`) drives kernel RTC `suspend-to-RAM`, adaptive frontlight warmth, and `ETag` / `304 Not Modified` zero-flash polling from a **zero-dependency static ARMv7 Go client**. |
+| **Cryptographically Verified OTA** | Compile-time pinned **Ed25519** root of trust signs both over-the-air Kindle binary releases (`foliocast-ota-v2`) and per-request HTTP dashboard responses (`foliocast-resp-v2`) with anti-replay nonces and a POST-only control plane. |
+
+---
+
+## Dashboard Views
+
+All built-in and custom dashboards share the same declarative layout tree and scale cleanly between Paperwhite 5 (`1648×1236`) and standard web viewports (`800×480`).
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/view-rail.png" alt="NJ Transit Rail DepartureVision board on Kindle Paperwhite 5" width="100%" /><br />
+      <strong>Commuter Rail (<code>transit_rail</code>)</strong><br />
+      <sub>Live DepartureVision board with line pills, train numbers, tracks, and <code>BOARDING</code> / <code>DELAYED</code> badges.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/view-bikes.png" alt="Micromobility 4-dock e-bike grid on Kindle Paperwhite 5" width="100%" /><br />
+      <strong>E-Bike &amp; Bikeshare (<code>micromobility</code>)</strong><br />
+      <sub>E-bike-prioritized nearby docks (configurable <code>1</code>–<code>12</code>, default <code>4</code>) with proportional capacity bars and transit strip.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/view-weather.png" alt="Local weather and 4-day forecast on Kindle Paperwhite 5" width="100%" /><br />
+      <strong>Weather &amp; Outlook (<code>weather</code>)</strong><br />
+      <sub>Keyless Open-Meteo conditions, feels-like/humidity/wind metrics, precipitation gauge, and 4-day forecast (<code>°F</code> or <code>°C</code>).</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/view-mta-subway.png" alt="NYC MTA Subway multi-feed GTFS-RT arrivals on Kindle Paperwhite 5" width="100%" /><br />
+      <strong>NYC MTA Subway (<code>mta_subway</code> pack)</strong><br />
+      <sub>Keyless multi-feed GTFS-RT merging <code>A/C/E</code> + <code>1/2/3</code> divisions into directional rapid-transit cards.</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><strong>Explore more views: PATH Rapid Transit, Adaptive 1–12 Dock Cards &amp; Home Assistant Smart Home</strong></summary>
+
+<br />
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/view-path.png" alt="PATH rapid transit board on Kindle Paperwhite 5" width="100%" /><br />
+      <strong>PATH Rapid Transit (<code>transit_path</code>)</strong><br />
+      <sub>Live keyless RidePATH arrivals across all 13 stations grouped by direction (<code>To New York</code> / <code>To New Jersey</code>).</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/view-home-assistant.png" alt="Home Assistant custom smart-home dashboard on Kindle Paperwhite 5" width="100%" /><br />
+      <strong>Smart Home DSL (<code>home_status</code> pack)</strong><br />
+      <sub>Non-transit custom JSON dashboard binding Home Assistant REST endpoints to <code>metric_card</code> and <code>entity_list</code> widgets.</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/images/dock-tiers.png" alt="Dynamic e-bike dock card tiers across 2, 4, 6, and 12 stations" width="100%" /><br />
+  <strong>Size-Adaptive Dock Cards (1–12 Stations)</strong> — <em>Change <code>max_stations</code> in <code>config/feeds.json</code> and cards automatically switch between Hero Showcase, Feature, Standard KPI, and Compact Density layouts.</em>
+</p>
+
+</details>
+
+### Ready-to-Copy Configuration Packs ([`config/examples/`](config/examples/README.md))
+
+| Pack | City / Domain | Providers Demonstrated |
+| :--- | :--- | :--- |
+| **[`njt_bus_hoboken/`](config/examples/njt_bus_hoboken/)** | Hoboken, NJ (Bus + Bikes) | `njt_bus` (Route 126), `citibike_nyc`, `open_meteo` |
+| **[`njt_rail_hoboken/`](config/examples/njt_rail_hoboken/)** | Hoboken, NJ (Rail / Train) | `njt_rail` (DepartureVision), `citibike_nyc`, `open_meteo` |
+| **[`path_hoboken/`](config/examples/path_hoboken/)** | Hoboken, NJ (5-Tab + PATH) | `path_rail` (RidePATH), `njt_bus`, `njt_rail`, `citibike_nyc`, `open_meteo` |
+| **[`nyc_mta_subway/`](config/examples/nyc_mta_subway/)** | New York, NY (MTA Subway + PATH) | Keyless multi-feed RT-only `gtfs` (`A/C/E` + `1/2/3`), `path_rail`, `citibike_nyc` |
+| **[`generic_gtfs_boston/`](config/examples/generic_gtfs_boston/)** | Boston, MA (MBTA + Bluebikes) | Generic `gtfs` (Static+RT + `parent_station`), generic `gbfs`, custom dashboard |
+| **[`zurich_metric/`](config/examples/zurich_metric/)** | Zürich, CH (Metric Europe) | Metric `site.json`, authenticated `gtfs`, `gbfs` (PubliBike) |
+| **[`home_assistant/`](config/examples/home_assistant/)** | Smart Home (Non-Transit) | `http_json` (`${HA_TOKEN}`), `metric_card`, `entity_list` |
+
+> [!TIP]
+> Custom dashboards in `config/dashboards/*.json` can compose `vstack`, `hstack`, `box`, `header`, `transit_departures`, `micromobility`, `weather_hero`, `precip_card`, `weather_forecast`, `metric_card`, `entity_list`, `text_notice`, and `button_bar` widgets bound to any configured feed. Demand-driven fetching queries only feeds referenced by the rendered view.
 
 ---
 
@@ -66,34 +159,6 @@ Once started, open these URLs in your web browser:
 - **Rendered Kindle PW5 E-Ink Image (Landscape)**: [`http://localhost:8000/dashboard.png?kindle=pw5&rotate=0`](http://localhost:8000/dashboard.png?kindle=pw5&rotate=0)
 - **Built-in Views**: [`transit_bus`](http://localhost:8000/dashboards/transit_bus.png?kindle=pw5&rotate=0), [`transit_rail`](http://localhost:8000/dashboards/transit_rail.png?kindle=pw5&rotate=0), [`transit_path`](http://localhost:8000/dashboards/transit_path.png?kindle=pw5&rotate=0), [`micromobility`](http://localhost:8000/dashboards/micromobility.png?kindle=pw5&rotate=0), [`weather`](http://localhost:8000/dashboards/weather.png?kindle=pw5&rotate=0)
 - **Health Check**: [`http://localhost:8000/healthz`](http://localhost:8000/healthz)
-
----
-
-## Dashboard Views & Declarative Engine
-
-All built-in and custom views share one unified rect-bound declarative DSL (`server/dashboard_dsl.py`, `server/dashboards.py`):
-
-```text
-+-------------------------------------------------------------------------+
-| [BUS]   HOBOKEN CITY HALL             87% [⚡] [☼] [↻]       8:15 AM    |
-|         Hoboken, NJ • Live Bus Departures                  Friday, Dec 4|
-+------------------------------------+------------------------------------+
-|  WASHINGTON & 9TH     [3 MIN WALK] |  CLINTON & 9TH        [3 MIN WALK] |
-|  4 MIN                [WALK NOW]   |  7 MIN                [GET READY]  |
-|  ● 12 MIN            8:27 AM  LIVE |  ○ 19 MIN            8:34 AM SCHED |
-+------------------------------------+------------------------------------+
-|  CITI BIKE NEARBY DOCKS: Clinton & 9th (3m) ⚡ 5 e-bikes • 9 docks ...  |
-+-------------------------------------------------------------------------+
-| [ ● BUS ]         [ RAIL ]          [ BIKES ]          [ WEATHER ]      |
-+-------------------------------------------------------------------------+
-```
-
-- **`transit_bus`**: Live bus countdown hero with compact nearby micromobility strip.
-- **`transit_rail`**: Full train departure board with train numbers, track badges, destinations, and live status (`BOARDING`, `DELAYED`, `ON TIME`, `CANCELLED`).
-- **`transit_path`**: Directional PATH rapid-transit board (`To New York` / `To New Jersey`) using the rapid-transit/subway layout with nearby bikeshare strip.
-- **`micromobility`**: E-bike-prioritized nearby bikeshare grid (configurable `1`–`12` docks via `max_stations` in `feeds.json`, default `4`) with size-adaptive dock card layouts and compact transit strip.
-- **`weather`**: Current conditions, feels-like/humidity/wind telemetry, precipitation radar gauge, and 4-day forecast (imperial or metric via `site.json`).
-- **Custom Dashboards (`config/dashboards/*.json`)**: Compose `vstack`, `hstack`, `box`, `header`, `transit_departures`, `micromobility`, `weather_hero`, `precip_card`, `weather_forecast`, `metric_card`, `entity_list`, `text_notice`, and `button_bar` widgets bound to any configured feed. Demand-driven fetching queries only feeds referenced by the rendered dashboard.
 
 ---
 
@@ -160,8 +225,6 @@ FolioCast v2 splits configuration cleanly into three hot-reloading JSON files un
 1. **`config/site.json`** (`version: 2`, template [`config/site.example.json`](config/site.example.json)): Pure geographic identity (`name`, `address`, `city`, `state`, `country`, `latitude`, `longitude`, `units`: `imperial`|`metric`, `timezone`: IANA zone). Overridable via `FOLIOCAST_SITE_*` env vars or `POST /api/site`.
 2. **`config/feeds.json`** (`version: 2`, template [`config/feeds.example.json`](config/feeds.example.json)): Feed registry mapping arbitrary IDs to `gtfs`, `gbfs`, `open_meteo`, `njt_bus`, `njt_rail`, `path_rail`, `citibike_nyc`, `http_json`, `static`, or `system` providers. Editable live via `/api/feeds`.
 3. **`config/schedule.json`** (`version: 2`, template [`config/schedule.example.json`](config/schedule.example.json)): Two-layer power and phase governor (`peak`, `offpeak`, `overnight` by default) controlling poll intervals, frontlight lighting, kernel suspend, button views (`views`), and wake views (`interaction_view`). Editable live via `/schedule`.
-
-See **[`config/examples/`](config/examples/README.md)** for ready-to-use packs covering Hoboken Bus, Hoboken Rail, Boston (MBTA + Bluebikes), Zürich (metric SBB/VBZ + PubliBike), and Home Assistant.
 
 ---
 
@@ -249,6 +312,8 @@ make coverage     # Enforce coverage gates (Go >= 93%, Python >= 92% branch)
 make fuzz         # Run 6 Go native fuzz targets (smoke test)
 make mutate-py    # Run targeted mutmut mutation testing on server/identity.py
 ```
+
+*(To regenerate the anonymized README screenshots after UI changes, run `python3 scripts/generate_readme_screenshots.py`.)*
 
 ---
 
