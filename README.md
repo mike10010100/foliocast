@@ -230,37 +230,9 @@ FolioCast v2 splits configuration cleanly into three hot-reloading JSON files un
 
 ## Architecture Overview
 
-```mermaid
-flowchart TD
-    subgraph Cloud["External Data Feeds"]
-        direction LR
-        GTFS["Generic GTFS Static + RT & NJT Bus / Rail"]
-        GBFS["Generic GBFS v2/v3 & Citi Bike"]
-        METEO["Open-Meteo Weather API"]
-        JSON["Arbitrary HTTP/JSON & Home Assistant"]
-    end
-
-    subgraph Host["Host Python Server (server/)"]
-        Config["Site, Feeds & Schedule Stores (site_config.py, feeds.py, state_machine.py)"]
-        Providers["FeedManager & Providers (server/providers/*.py -> Observation envelopes)"]
-        Canvas["Declarative DSL & Native Canvas (dashboards.py, dashboard_dsl.py, canvas.py)"]
-        HttpServer["HTTP, Web UI, Discovery & OTA (server.py :8000, discovery.py :8001/mDNS)"]
-        Config --> Providers --> Canvas --> HttpServer
-    end
-
-    subgraph Kindle["Kindle Paperwhite 5 (client-go/ & launcher/)"]
-        Client["foliocast-arm Native Go Client (foliocast-resp-v2, Policy v2 & OTA)"]
-        Pipeline["E-Ink Framebuffer, Touch Gestures & RTC Power Subsystems"]
-        Hardware["Kindle Hardware (/dev/fb0, /dev/input/*, /sys/class/rtc/rtc0)"]
-        Client --> Pipeline --> Hardware
-    end
-
-    GTFS --> Providers
-    GBFS --> Providers
-    METEO --> Providers
-    JSON --> Providers
-    HttpServer ==>|"X-FolioCast-* Polling (ETag 304) & Signed OTA"| Client
-```
+<p align="center">
+  <img src="docs/images/architecture-overview.png" alt="FolioCast v2 system architecture and data flow across external feeds, Python host server, and Kindle Paperwhite 5 Go client" width="100%" />
+</p>
 
 - **Typed `Observation[T]` Envelopes**: Every provider returns `(data, status, as_of, source, is_live, is_mock, error)` so widgets render honest stale/empty/error states instead of masking outages as zeros.
 - **Native Resolution Rasterization**: Renders directly at the Kindle PW5's native 1648×1236 panel resolution via `ScaledDraw` rather than upscaling low-resolution bitmaps.
@@ -313,7 +285,7 @@ make fuzz         # Run 6 Go native fuzz targets (smoke test)
 make mutate-py    # Run targeted mutmut mutation testing on server/identity.py
 ```
 
-*(To regenerate the anonymized README screenshots after UI changes, run `python3 scripts/generate_readme_screenshots.py`.)*
+*(To regenerate the anonymized screenshots or architecture diagrams after changes, run `python3 scripts/generate_readme_screenshots.py` and `python3 scripts/generate_docs_diagrams.py`.)*
 
 ---
 

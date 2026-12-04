@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.2] - 2026-12-04
+
+### Documentation
+
+- **Publication-Grade Architecture, Security & Touch-Zone Diagrams + Docs Polish (`README.md`, `docs/*.md`, `docs/images/*.png`, `scripts/generate_docs_diagrams.py`)**:
+  - Replaced cluttered Mermaid flowcharts in `README.md`, `docs/architecture.md` (fixing the stale `28 Modules` topology count → `29 Modules`), and `docs/security.md` with 2× supersampled high-DPI architectural diagrams (`architecture-overview.png`, `security-trust-chain.png`) matching FolioCast's matte-slate + warm e-paper palette across GitHub Light and Dark modes.
+  - Added an annotated Kindle Paperwhite 5 touch-zone & hardware control visual map (`kindle-touch-zones.png`) to `docs/hardware_kindle.md` and tightened the remaining Mermaid state and sequence diagrams (`docs/architecture.md`, `docs/hardware_kindle.md`) with concise human-readable labels.
+  - Added unified cross-doc navigation headers and GitHub alert callouts across all 6 documentation guides (`docs/README.md`, `docs/architecture.md`, `docs/hardware_kindle.md`, `docs/api.md`, `docs/security.md`, `docs/development.md`), plus reproducible diagram generation via `scripts/generate_docs_diagrams.py`.
+
+---
+
 ## [2.3.1] - 2026-12-04
 
 ### Documentation

@@ -1,6 +1,13 @@
+**[← Home](../README.md)** · [Docs Hub](README.md) · [Architecture](architecture.md) · [Kindle Hardware](hardware_kindle.md) · [HTTP API](api.md) · [Security](security.md) · **Development**
+
+---
+
 # Developer Guide & Quality Verification
 
 This guide outlines developer workflows, toolchain management, static analysis, test suites, fuzzing/mutation gates, release builds, and CI/CD pipelines for **FolioCast v2**.
+
+> [!TIP]
+> Run `mise install && make check` to execute the exact formatting, static analysis, Mermaid validation, race-tested Go/Python/Shell suites, vulnerability audits, and coverage gates enforced in CI.
 
 ---
 

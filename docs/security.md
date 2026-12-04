@@ -1,3 +1,7 @@
+**[← Home](../README.md)** · [Docs Hub](README.md) · [Architecture](architecture.md) · [Kindle Hardware](hardware_kindle.md) · [HTTP API](api.md) · **Security** · [Development](development.md)
+
+---
+
 # Security Specification & Cryptographic Model
 
 **FolioCast v2** implements an end-to-end cryptographic trust architecture (`foliocast-*-v2`) to protect embedded Kindle devices and the host server from rogue firmware injection, LAN spoofing, unauthorized control operations, timing side-channels, and container privilege escalation.
@@ -8,26 +12,12 @@
 
 All device trust is anchored in a single **Ed25519 Root Release Key** held exclusively on the operator's build host (never committed to git, never baked into container images, and never present on the runtime server).
 
-```mermaid
-flowchart TD
-    RootKey["Release Private Key (secrets/ota_ed25519.key)"]
-    PubKey["Public Release Key (Base64 embedded in foliocast-arm at compile time)"]
+<p align="center">
+  <img src="images/security-trust-chain.png" alt="FolioCast v2 end-to-end Ed25519 cryptographic trust chain across build host, runtime server, and Kindle client" width="100%" />
+</p>
 
-    Manifest["Signed Release Manifest (foliocast-arm.manifest.json)"]
-    ServerCert["Server Identity Certificate (server_identity.cert.json)"]
-    ServerKey["Server Identity Key (server_identity.key, mode 0400/0600)"]
-
-    Responses["Signed Server Responses (X-FolioCast-Auth / X-FolioCast-Cert)"]
-
-    RootKey -->|"make build / Docker BuildKit secret"| PubKey
-    RootKey -->|Signs| Manifest
-    RootKey -->|Mints| ServerCert
-    ServerKey -->|"Signs Response + Nonce"| Responses
-
-    PubKey -->|Verifies Manifest| Manifest
-    PubKey -->|Verifies Server Cert| ServerCert
-    ServerCert -->|Verifies Response Signature| Responses
-```
+> [!CAUTION]
+> Back up `secrets/ota_ed25519.key` securely offline. Because the corresponding public key is pinned inside `foliocast-arm` at compile time, losing the root key requires re-flashing Kindles over USB once with a newly signed binary.
 
 ### 1.1 Root Release Key
 - **Algorithm**: Ed25519 (PKCS#8 PEM private key).

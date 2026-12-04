@@ -1,3 +1,7 @@
+**[← Home](../README.md)** · [Docs Hub](README.md) · [Architecture](architecture.md) · **Kindle Hardware** · [HTTP API](api.md) · [Security](security.md) · [Development](development.md)
+
+---
+
 # Hardware & Kindle Paperwhite Guide
 
 This guide covers deployment, hardware interfacing, touch controls, frontlight/power management, and troubleshooting for **FolioCast v2** on jailbroken Amazon Kindle devices, focusing on the **Kindle Paperwhite 5 (PW5, 11th Generation)**.
@@ -61,18 +65,19 @@ What the installer does automatically:
 
 ```mermaid
 sequenceDiagram
-    participant K as Launcher (FolioCast.sh)
+    autonumber
+    participant K as FolioCast.sh
     participant W as Kindle Wi-Fi
     participant S as FolioCast Server
-    participant B as foliocast-arm Binary
+    participant B as foliocast-arm
 
-    K->>W: Wait for network route / interface (up to 15s)
-    K->>S: Cascading LAN Discovery (foliocast.local mDNS -> Gateway & ARP -> /24 Sweep)
-    S-->>K: 200 OK (Verified service=foliocast via /identity or /healthz)
-    K->>S: Fetch /foliocast-arm.manifest (foliocast-ota-v2)
-    K->>S: Download /foliocast-arm (verify ELF magic, size >= 1000B, SHA-256)
-    K->>K: Save /mnt/us/documents/foliocast_backup & foliocast_server.txt
-    K->>B: exec /tmp/foliocast-arm -server http://... -launcher FolioCast.sh
+    K->>W: Wait for LAN route (<= 15s)
+    K->>S: Discover (mDNS -> Gateway/ARP -> /24)
+    S-->>K: 200 OK (/identity service=foliocast)
+    K->>S: GET /foliocast-arm.manifest (ota-v2)
+    K->>S: GET /foliocast-arm (verify ELF + SHA-256)
+    K->>K: Save backup & server URL to /documents
+    K->>B: exec /tmp/foliocast-arm
 ```
 
 Once running, `foliocast-arm` embeds `FolioCast.sh` via `//go:embed` (`client-go/launcher.go`) and atomically self-updates the launcher script on disk whenever an OTA binary ships a newer launcher.
@@ -80,6 +85,10 @@ Once running, `foliocast-arm` embeds `FolioCast.sh` via `//go:embed` (`client-go
 ---
 
 ## 4. Touch Gestures & Button Zones
+
+<p align="center">
+  <img src="images/kindle-touch-zones.png" alt="Annotated Kindle Paperwhite 5 touch zones and hardware controls in 800x600 design space" width="100%" />
+</p>
 
 The Go client reads raw Linux evdev input streams across `/dev/input/event*` (`client-go/input.go`, `client-go/events.go`) and transforms raw portrait coordinates into the renderer's 800px landscape design space (`client-go/kindle.go`, `client-go/gesture.go`).
 
@@ -176,6 +185,10 @@ If mDNS, gateway/ARP probing, UDP discovery, and `/24` subnet sweeps fail (e.g. 
 This is intentional. The client sends `If-None-Match` with the last rendered `ETag`. When dashboard pixels haven't changed, the server returns `304 Not Modified` and the client skips `eips` while still applying lighting, policy, command, and OTA headers.
 
 ### How do I exit FolioCast and return to Kindle Home?
+
+> [!IMPORTANT]
+> In dedicated low-power mode (`sleep-suspend`, the Docker default), pressing the physical power button wakes an interactive session rather than exiting. Use the Web UI **Stop Kindle Tracker** button (`POST /stop`) to exit cleanly back to Kindle Home.
+
 - **In `sleep` / `sleep-suspend` mode (Docker default)**: Open the Web UI (`http://<server>:8000`), enter `FOLIOCAST_CONTROL_TOKEN`, and click **Stop Kindle Tracker** (or send `POST /stop` with `X-FolioCast-Token`). On the next poll (press the power button if suspended), the server replies `205 Reset Content` and FolioCast cleanly restarts `lab126_gui`. *(Click **Resume** before relaunching FolioCast.)*
 - **In `resident` mode**: Press the physical **power button** once to exit cleanly back to Kindle Home.
 - **Emergency recovery**: Hold the physical power button for ~15 seconds to force a hardware reboot.
