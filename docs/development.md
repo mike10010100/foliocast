@@ -40,7 +40,7 @@ The unified [`Makefile`](../Makefile) orchestrates verification, signing, builds
 | `make mutate-py` | Runs targeted mutation testing against `server/identity.py` via `tests/test_security_spec.py`. | `mutmut run` |
 | `make lint` | Runs static analysis across Go, Python, Shell, and Markdown Mermaid diagrams. | `lint-go`, `lint-py`, `check-sh`, `check-mermaid` |
 | `make lint-go` | Runs `go vet` and `golangci-lint` (v2). | `go vet`, `golangci-lint run ./...` |
-| `make lint-py` | Runs Mypy type checking across all 28 server modules and Ruff lint checks. | `mypy server`, `ruff check server tests scripts` |
+| `make lint-py` | Runs Mypy type checking across all 29 server modules and Ruff lint checks. | `mypy server`, `ruff check server tests scripts` |
 | `make check-sh` | Runs Bash/POSIX syntax checks and ShellCheck on all scripts, launcher, and shell tests. | `bash -n`, `sh -n`, `shellcheck` |
 | `make check-mermaid` | Validates Mermaid diagram syntax across all tracked Markdown files. | `scripts/check_mermaid.py` |
 | `make fmt` | Formats Go and Python codebases in-place. | `gofmt -s -w`, `ruff format` |
@@ -68,7 +68,7 @@ The unified [`Makefile`](../Makefile) orchestrates verification, signing, builds
 - **Configuration**: Consolidated in [`pyproject.toml`](../pyproject.toml) (and [`.coveragerc`](../.coveragerc)).
 - **Formatting**: `ruff format` (88-character line length across `server/`, `tests/`, `scripts/`).
 - **Linting**: `ruff check` enforces Pyflakes (`F`), Pycodestyle (`E`/`W`), isort (`I`), flake8-bugbear (`B`), pyupgrade (`UP`), flake8-comprehensions (`C4`), and flake8-bandit security rules (`S`).
-- **Static Typing**: `mypy server` (`python_version = "3.14"`, `check_untyped_defs = true`) checks all **28** server modules.
+- **Static Typing**: `mypy server` (`python_version = "3.14"`, `check_untyped_defs = true`) checks all **29** server modules.
 
 ### 3.3 Shell & Docker Tooling
 - **Bootstrap Launcher (`client-go/launcher/FolioCast.sh`)**: Strict POSIX `/bin/sh` (`set -eu`, checked by `sh -n` and `shellcheck -s sh`).
@@ -84,7 +84,7 @@ The unified [`Makefile`](../Makefile) orchestrates verification, signing, builds
 - **Native Fuzzing (`make fuzz`)**: Exercises 6 fuzz targets in CI (`FuzzParseInputEvents`, `FuzzParsePolicy`, `FuzzVerifyManifest`, `FuzzVerifyCert`, `FuzzParseSemver`, `FuzzVerifyResponse`).
 
 ### 4.2 Python Branch Coverage Gate (`92%`) & Mutation Testing
-- Evaluated via `coverage.py` (`branch = true`, `--fail-under=92`) across all **28** server modules.
+- Evaluated via `coverage.py` (`branch = true`, `--fail-under=92`) across all **29** server modules.
 - **Config Isolation**: `tests/__init__.py` redirects `CACHE_DIR`, `SITE_CONFIG`, `FEEDS_CONFIG`, `SCHEDULE_CONFIG`, and `DASHBOARDS_DIR` into isolated temporary directories (`IsolatedConfigMixin`) so tests never read or modify host configs.
 - **Security Mutation Testing (`make mutate-py`)**: Runs `mutmut` against `server/identity.py` using `tests/test_security_spec.py` (enforced in CI).
 - **Mermaid Validation**: `tests/test_docs_mermaid.py` and `scripts/check_mermaid.py` enforce valid Mermaid syntax across all tracked Markdown files.

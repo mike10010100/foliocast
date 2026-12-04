@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.2.1] - 2026-12-04
+
+### Documentation
+
+- **Documentation Accuracy Sync (`docs/architecture.md`, `docs/development.md`, `docs/security.md`, `AGENTS.md`)**:
+  - Updated the schedule `views` table in `docs/architecture.md` from the legacy 3-view limit/default to up to 5 views (default 4), added header Refresh (`↻`), rapid-transit/subway cards (`mode: "subway"`), RT-only multi-feed GTFS capabilities, and the `nyc_mta_subway` / `path_hoboken` example packs.
+  - Updated server module counts (`28` → `29`) across `docs/architecture.md`, `docs/development.md`, and `AGENTS.md`, and documented `path_rail` URL validation and `?key=` / `?api_key=` query-param redaction in `docs/security.md`.
+
+---
+
 ## [2.2.0] - 2026-12-04
 
 ### Added

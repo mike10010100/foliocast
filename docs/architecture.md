@@ -77,7 +77,7 @@ flowchart TD
 
 ## 2. Server Architecture (`server/`)
 
-The server comprises **28 Python modules** running on **Python 3.14** (matching `.mise.toml`, `Dockerfile`, and CI; compatible with Python 3.11+).
+The server comprises **29 Python modules** running on **Python 3.14** (matching `.mise.toml`, `Dockerfile`, and CI; compatible with Python 3.11+).
 
 ### 2.1 Site Configuration, Feed Registry & Typed Observations
 
@@ -92,7 +92,7 @@ FolioCast v2 cleanly separates physical location from data sources and standardi
   - Every provider returns `Observation(data, status, as_of, source, is_live, is_mock, error)` where `status` is `ok`, `stale`, `empty`, or `error`.
   - Domain dataclasses (`TransitSnapshot`, `TransitStop`, `TransitStopSchedule`, `Departure`, `MicromobilitySnapshot`, `MicromobilityStation`, `WeatherData`, `WeatherForecastDay`) decouple widgets from provider specifics and eliminate silent zero-value error masking.
 - **Pluggable Providers (`server/providers/`)**:
-  - **`gtfs` (`gtfs_generic.py`)**: Generic GTFS Static zip + GTFS-Realtime protobuf (`TripUpdates`, `VehiclePositions`) provider for any transit agency worldwide, with DST-safe service-day parsing, custom auth headers (`${ENV_VAR}`), and configurable stops/routes.
+  - **`gtfs` (`gtfs_generic.py`)**: Generic GTFS Static zip + GTFS-Realtime protobuf (`TripUpdates`, `VehiclePositions`) provider for any transit agency worldwide, supporting static+RT hybrid and realtime-only modes, multi-feed `trip_updates_urls` / `vehicle_positions_urls`, `parent_station` child-platform expansion, multi-platform stop grouping (`ids`), `headsigns` terminal maps, DST-safe service-day parsing, and `${ENV_VAR}` interpolation in headers and URLs.
   - **`gbfs` (`gbfs_generic.py`)**: Generic GBFS v2/v3 bikeshare provider supporting `gbfs.json` auto-discovery or direct `station_information_url` / `station_status_url`, bounded disk caching, proximity station selection, and e-bike priority sorting.
   - **`open_meteo` (`weather_openmeteo.py`)**: Worldwide weather and 4-day forecast synced to `SiteConfig` coordinates, `units` (`imperial`/`metric`), and `timezone`, with 15-minute TTL caching and vector icons (`server/weather_icons.py`).
   - **`http_json`, `static`, `system` (`http_json.py`)**: Arbitrary REST JSON endpoints (with `${ENV_VAR}` header interpolation, TTL cache, stale fallback, and dot/bracket path extraction), static key-value maps, and live clock/battery/phase telemetry.
@@ -113,8 +113,8 @@ All built-in views and custom JSON dashboards render through one shared rect-bou
 - **Native Resolution Canvas (`server/canvas.py`, `server/kindle_image.py`)**: Renders directly at native panel resolution (default 1648×1236 landscape for PW5 via `ScaledDraw`, rotated 90° counter-clockwise for the portrait framebuffer). Enforces strict text ellipsization (`ellipsize_to_width`), honest `ON TIME` vs `SCHEDULED` badges, and readable off-peak clock formatting.
 - **Layout Nodes (`server/dashboard_dsl.py`)**: `VStack`, `HStack`, and `Box` (`card`) with explicit axis-specific sizing (`width`, `height`, `flex`, `padding`, `padding_x`, `padding_y`, `gap`). Every widget renders strictly inside its allocated `Rect`.
 - **Widget Library**:
-  - `header`: Badge, `{site.name}` / `{site.region}` template interpolation, live clock/date, brightness icon, and battery gauge.
-  - `transit_departures` (`style: "hero" | "bar"`): Renders any `TransitSnapshot` (bus stops or rail boards with tracks/train IDs) and renders honest stale/error/empty cards when upstream feeds degrade.
+  - `header`: Badge, `{site.name}` / `{site.region}` template interpolation, live clock/date, fixed-coordinate brightness (`☼`) and refresh (`↻`) buttons, and battery gauge.
+  - `transit_departures` (`style: "hero" | "bar"`): Renders any `TransitSnapshot` — dual-stop bus countdown cards, commuter-rail departure boards with tracks/train IDs, or directional rapid-transit/subway cards (`mode: "subway"`) with circular subway bullets and line pills — and renders honest stale/error/empty cards when upstream feeds degrade.
   - `micromobility` (`style: "hero" | "bar"`): Renders any `MicromobilitySnapshot` grid or strip with e-bike counts, docks, and walk time.
   - `weather_hero`, `precip_card`, `weather_forecast`: Metric/imperial weather hero, precipitation probability bar, and 4-day outlook.
   - `metric_card`, `entity_list`, `text_notice`: General-purpose KPI tiles, entity state pills, and notice banners for Home Assistant / IoT / custom feeds.
@@ -125,7 +125,7 @@ All built-in views and custom JSON dashboards render through one shared rect-bou
   - `transit_path` (Directional PATH rapid-transit board + nearby bikeshare strip)
   - `micromobility` (E-bike-prioritized bikeshare grid + compact transit strip)
   - `weather` (Current conditions + precip radar + 4-day forecast)
-- **Custom Dashboards (`config/dashboards/*.json`)**: Hot-reloaded on disk modification; deleted JSON files are automatically pruned on reload. See [`config/examples/`](../config/examples/README.md) for Boston, Zürich, and Home Assistant examples.
+- **Custom Dashboards (`config/dashboards/*.json`)**: Hot-reloaded on disk modification; deleted JSON files are automatically pruned on reload. See [`config/examples/`](../config/examples/README.md) for Hoboken Bus/Rail/PATH, NYC MTA Subway, Boston, Zürich, and Home Assistant examples.
 
 ### 2.3 Schedule State Machine (`server/state_machine.py`)
 
@@ -151,7 +151,7 @@ Each phase defines presentation, cadence, lighting, telemetry, suspend, and view
 | `realtime` | Allow GTFS-RT live feeds (else static schedule only) | `true` | `true` | `false` |
 | `suspend` | Client may deep-suspend to RAM between polls | `false` | `true` | `true` |
 | `view` | Default dashboard ID for this phase (overridable per window) | *(window-driven)* | *(unset)* | `weather` |
-| `views` | Up to 3 dashboard IDs displayed in bottom button bar & policy | `["transit_bus", "micromobility", "weather"]` | `["transit_bus", "micromobility", "weather"]` | `["transit_bus", "micromobility", "weather"]` |
+| `views` | Up to 5 dashboard IDs displayed in bottom button bar & policy | `["transit_bus", "transit_rail", "micromobility", "weather"]` | `["transit_bus", "transit_rail", "micromobility", "weather"]` | `["transit_bus", "transit_rail", "micromobility", "weather"]` |
 | `interaction_view` | Dashboard ID forced when woken into an interactive session | *(unset)* | *(unset)* | `transit_bus` |
 
 **Signed Policy Header (`v=2`, max 512 bytes)**:
