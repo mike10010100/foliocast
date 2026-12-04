@@ -115,7 +115,7 @@ All built-in views and custom JSON dashboards render through one shared rect-bou
 - **Widget Library**:
   - `header`: Badge, `{site.name}` / `{site.region}` template interpolation, live clock/date, fixed-coordinate brightness (`☼`) and refresh (`↻`) buttons, and battery gauge.
   - `transit_departures` (`style: "hero" | "bar"`): Renders any `TransitSnapshot` — dual-stop bus countdown cards, commuter-rail departure boards with tracks/train IDs, or directional rapid-transit/subway cards (`mode: "subway"`) with circular subway bullets and line pills — and renders honest stale/error/empty cards when upstream feeds degrade.
-  - `micromobility` (`style: "hero" | "bar"`): Renders any `MicromobilitySnapshot` grid or strip with e-bike counts, docks, and walk time.
+  - `micromobility` (`style: "hero" | "bar"`): Renders any `MicromobilitySnapshot` using a row-balanced grid (configurable `1`–`12` docks via feed `max_stations`, default `4`) with 4 size-adaptive card tiers (Hero Showcase, Feature, Standard KPI, Compact Density) or a compact 3-station footer strip.
   - `weather_hero`, `precip_card`, `weather_forecast`: Metric/imperial weather hero, precipitation probability bar, and 4-day outlook.
   - `metric_card`, `entity_list`, `text_notice`: General-purpose KPI tiles, entity state pills, and notice banners for Home Assistant / IoT / custom feeds.
   - `button_bar`: Interactive bottom navigation bar aligned 1:1 with dynamic policy touch zones on Kindle and button tabs on Web UI.

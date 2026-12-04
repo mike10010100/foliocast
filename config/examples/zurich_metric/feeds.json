@@ -27,7 +27,7 @@
       "type": "gbfs",
       "network": "PubliBike Zürich",
       "gbfs_url": "https://api.publibike.ch/v1/public/gbfs/gbfs.json",
-      "max_stations": 6,
+      "max_stations": 4,
       "max_walk_minutes": 15
     },
     "weather": {

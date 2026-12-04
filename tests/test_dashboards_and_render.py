@@ -510,6 +510,129 @@ class TestDashboardDSLAndWidgets(IsolatedConfigMixin, unittest.TestCase):
             draw_w, dashboard_dsl.Rect(20, 80, 780, 320), ctx_sub
         )
 
+        # Size-adaptive MicromobilityWidget grid solver, status pills, and all 4 visual tiers
+        self.assertEqual(dashboard_dsl._dock_grid_rows(0), [])
+        self.assertEqual(dashboard_dsl._dock_grid_rows(1), [1])
+        self.assertEqual(dashboard_dsl._dock_grid_rows(3), [3])
+        self.assertEqual(dashboard_dsl._dock_grid_rows(4), [2, 2])
+        self.assertEqual(dashboard_dsl._dock_grid_rows(5), [2, 3])
+        self.assertEqual(dashboard_dsl._dock_grid_rows(6), [2, 2, 2])
+        self.assertEqual(dashboard_dsl._dock_grid_rows(9), [3, 3, 3])
+        self.assertEqual(dashboard_dsl._dock_grid_rows(12), [3, 3, 3, 3])
+
+        self.assertEqual(
+            dashboard_dsl._dock_status_pill(
+                observations.MicromobilityStation(
+                    id="a", name="A", full_name="A", is_offline=True
+                )
+            )[0],
+            "OFFLINE",
+        )
+        self.assertEqual(
+            dashboard_dsl._dock_status_pill(
+                observations.MicromobilityStation(
+                    id="b", name="B", full_name="B", ebikes=4
+                )
+            )[0],
+            "E-BIKES READY",
+        )
+        self.assertEqual(
+            dashboard_dsl._dock_status_pill(
+                observations.MicromobilityStation(
+                    id="c", name="C", full_name="C", ebikes=1
+                )
+            )[0],
+            "LOW E-BIKES",
+        )
+        self.assertEqual(
+            dashboard_dsl._dock_status_pill(
+                observations.MicromobilityStation(
+                    id="d", name="D", full_name="D", classic_bikes=5
+                )
+            )[0],
+            "CLASSIC ONLY",
+        )
+        self.assertEqual(
+            dashboard_dsl._dock_status_pill(
+                observations.MicromobilityStation(
+                    id="e", name="E", full_name="E", docks=8
+                )
+            )[0],
+            "DOCKS ONLY",
+        )
+        self.assertEqual(
+            dashboard_dsl._dock_status_pill(
+                observations.MicromobilityStation(id="f", name="F", full_name="F")
+            )[0],
+            "EMPTY",
+        )
+
+        # Render 1, 2, 3, 4, 5, 6, 9, 12 docks (exercising Hero, Feature, Standard, Compact + offline)
+        sample_docks = tuple(
+            observations.MicromobilityStation(
+                id=f"s{i}",
+                name=f"Station {i} & Ave",
+                full_name=f"Station {i} & Ave",
+                ebikes=0 if i % 4 == 3 else (5 - (i % 4)),
+                classic_bikes=6 + i,
+                total_bikes=10 + i,
+                docks=8,
+                walk_min=2 + (i % 6),
+                distance_m=180 + i * 50,
+                is_offline=(i == 11),
+                is_unknown=(i == 11),
+            )
+            for i in range(12)
+        )
+        for n_docks, rect_box in (
+            (1, dashboard_dsl.Rect(20, 80, 780, 460)),
+            (2, dashboard_dsl.Rect(20, 80, 780, 460)),
+            (3, dashboard_dsl.Rect(20, 80, 780, 460)),
+            (4, dashboard_dsl.Rect(20, 80, 780, 460)),
+            (5, dashboard_dsl.Rect(20, 80, 780, 460)),
+            (6, dashboard_dsl.Rect(20, 80, 780, 460)),
+            (9, dashboard_dsl.Rect(20, 80, 780, 460)),
+            (12, dashboard_dsl.Rect(20, 80, 780, 460)),
+            (6, dashboard_dsl.Rect(20, 80, 780, 340)),
+        ):
+            snap_n = observations.MicromobilitySnapshot(
+                network="Citi Bike", stations=sample_docks[:n_docks]
+            )
+            ctx_n = self._make_ctx(
+                obs={
+                    "citibike": observations.Observation(
+                        data=snap_n, status=observations.STATUS_OK
+                    )
+                }
+            )
+            dashboard_dsl.MicromobilityWidget(
+                feed="citibike", style="hero", max_stations=None
+            ).render(draw_w, rect_box, ctx_n)
+
+        # Offline dock in each size tier
+        off_dock = observations.MicromobilityStation(
+            id="off", name="Offline Dock", full_name="Offline Dock", is_offline=True
+        )
+        off_ctx = self._make_ctx(
+            obs={
+                "citibike": observations.Observation(
+                    data=observations.MicromobilitySnapshot(
+                        network="Citi Bike", stations=(off_dock,)
+                    ),
+                    status=observations.STATUS_OK,
+                )
+            }
+        )
+        for r_off in (
+            dashboard_dsl.Rect(20, 80, 780, 380),
+            dashboard_dsl.Rect(20, 80, 400, 260),
+            dashboard_dsl.Rect(20, 80, 400, 195),
+            dashboard_dsl.Rect(20, 80, 260, 150),
+        ):
+            dashboard_dsl.MicromobilityWidget(feed="citibike", style="hero").render(
+                draw_w, r_off, off_ctx
+            )
+
         # Non-Hoboken European metric site (Zürich) with 100% precipitation containment check
         zu = site_config.parse_site_config(
             {

@@ -58,10 +58,21 @@ class TestFeedsConfigAndManager(IsolatedConfigMixin, unittest.TestCase):
                 "feeds": {"x": {"type": "gtfs", "trip_updates_urls": ["file:///bad"]}},
             },
             {"version": 2, "feeds": {"x": {"type": "path_rail", "url": "ftp://bad"}}},
+            {"version": 2, "feeds": {"x": {"type": "citibike_nyc", "max_stations": 0}}},
+            {
+                "version": 2,
+                "feeds": {"x": {"type": "citibike_nyc", "max_stations": 13}},
+            },
+            {
+                "version": 2,
+                "feeds": {"x": {"type": "citibike_nyc", "max_stations": True}},
+            },
             {"version": 2, "feeds": {"x": {"type": "gbfs"}}},
         ):
             with self.assertRaises(feeds.FeedConfigError, msg=f"bad={bad!r}"):
                 feeds.validate_feeds_config(bad)  # type: ignore[arg-type]
+
+        self.assertEqual(cfg["feeds"]["citibike"]["max_stations"], 4)
 
     def test_sanitize_feed_spec_masks_secrets(self):
         spec = {
