@@ -92,7 +92,7 @@ from schedule import (
     set_schedule_override,
 )
 from version import VERSION
-from weather import WeatherTracker, get_mock_weather_data
+from weather import WEATHER_TRACKER, get_mock_weather_data
 
 __all__ = [
     "PORT",
@@ -698,17 +698,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return ""
 
     def _resolve_resp_format(self) -> str:
-        req_fmt = self.headers.get("X-Tracker-Resp-Format", "").strip()
-        if req_fmt in (RESP_FORMAT_V1, RESP_FORMAT_V2):
-            return req_fmt
         client_ver = self.headers.get("X-Tracker-Client-Version", "").strip()
         if client_ver:
             try:
                 parts = [int(p) for p in client_ver.split(".")[:3]]
-                if len(parts) == 3 and parts < [1, 36, 0]:
-                    return RESP_FORMAT_V1
+                if len(parts) == 3:
+                    if parts < [1, 36, 0]:
+                        return RESP_FORMAT_V1
+                    # Modern clients (>= 1.36.0) must always receive v2 so an
+                    # unauthenticated X-Tracker-Resp-Format header cannot force
+                    # a downgrade to v1 (which omits x-tracker-policy).
+                    return RESP_FORMAT_V2
             except (ValueError, IndexError):
                 pass
+        req_fmt = self.headers.get("X-Tracker-Resp-Format", "").strip()
+        if req_fmt in (RESP_FORMAT_V1, RESP_FORMAT_V2):
+            return req_fmt
         return RESP_FORMAT_V2
 
     def do_HEAD(self):
@@ -1239,7 +1244,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not check_control_auth(self):
                 self._send_forbidden()
                 return
-            device_dicts = [d.to_dict() for d in registry.list_devices()]
+            poll_interval = get_target_poll_interval()
+            device_dicts = [
+                d.to_dict(poll_interval=poll_interval) for d in registry.list_devices()
+            ]
             payload = json.dumps({"devices": device_dicts}, indent=2).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1302,7 +1310,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     weather_data = (
                         get_mock_weather_data()
                         if use_mock
-                        else WeatherTracker().get_weather()
+                        else WEATHER_TRACKER.get_weather()
                     )
                     weather_dict = weather_data.to_dict() if weather_data else {}
                 except Exception:
@@ -1311,7 +1319,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 custom_data: dict[str, Any] = {}
                 if spec.data_sources_config:
                     for s_name, s_cfg in spec.data_sources_config.items():
-                        src = GLOBAL_DATA_SOURCES.create_source(s_cfg)
+                        src = GLOBAL_DATA_SOURCES.get_or_create_source(s_cfg)
                         if src:
                             try:
                                 custom_data[s_name] = src.get_data(is_mock=use_mock)
@@ -1686,7 +1694,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             diag_header = ""
             mode_header = ""
             action_header = ""
-            if is_kindle or bool(self.headers.get("X-Tracker-Client-ID")):
+            if self._is_client_device(params):
                 with _diag_lock:
                     action_header = registry.pop_action(client_id)
                     if client_id == "default":
@@ -1718,13 +1726,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             common_headers: list[tuple[str, str]] = [
                 ("ETag", etag),
                 ("X-Kindle-Poll-Interval", str(poll_interval)),
+                ("X-Kindle-Brightness", str(brightness)),
+                ("X-Kindle-Warmth", str(warmth)),
                 ("X-Tracker-Presentation", presentation),
                 ("X-Tracker-Server", f"http://{local_ip}:{PORT}"),
                 ("X-Resolved-View", resolve_view(render_view)),
                 ("X-Tracker-View", view_param),
-                ("X-Tracker-Policy", get_policy_header(sched)),
                 ("X-Tracker-Resp-Format", resp_fmt),
             ]
+            if resp_fmt == RESP_FORMAT_V2:
+                common_headers.append(("X-Tracker-Policy", get_policy_header(sched)))
 
             valid_m = get_valid_manifest()
             if valid_m is not None:
@@ -1763,8 +1774,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 ]
                 + common_headers
                 + [
-                    ("X-Kindle-Brightness", str(brightness)),
-                    ("X-Kindle-Warmth", str(warmth)),
                     ("Cache-Control", "no-cache, no-store, must-revalidate"),
                 ]
             )

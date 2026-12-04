@@ -185,23 +185,29 @@ build:
 	fi; \
 	echo "==> Cross-compiling static ARM binary for Kindle (v$(VERSION))..."; \
 	(cd client-go && CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build \
-		-ldflags="-s -w -X main.Version=$(VERSION) -X main.OTAPublicKey=$$PUB" -o ../tracker-arm.new .); \
+		-ldflags="-s -w -X main.Version=$(VERSION) -X main.OTAPublicKey=$$PUB" -o ../foliocast-arm.new .); \
 	if [ -n "$$PUB" ]; then \
 		echo "==> Signing release manifest..."; \
 		$(OTASIGN) sign -key "$(abspath $(OTA_SIGNING_KEY))" -version "$(VERSION)" \
-			-in "$(CURDIR)/tracker-arm.new" -out "$(CURDIR)/tracker-arm.manifest.json.new"; \
+			-in "$(CURDIR)/foliocast-arm.new" -out "$(CURDIR)/foliocast-arm.manifest.json.new"; \
 		if [ ! -s server_identity.key ] || [ ! -s server_identity.cert.json ]; then \
 			echo "==> Minting server identity certificate..."; \
 			$(OTASIGN) server-cert -key "$(abspath $(OTA_SIGNING_KEY))" \
 				-out-key "$(CURDIR)/server_identity.key" -out-cert "$(CURDIR)/server_identity.cert.json"; \
 		fi; \
+		cp -f foliocast-arm.new tracker-arm.new; \
+		cp -f foliocast-arm.manifest.json.new tracker-arm.manifest.json.new; \
+		mv -f foliocast-arm.new foliocast-arm; \
+		mv -f foliocast-arm.manifest.json.new foliocast-arm.manifest.json; \
 		mv -f tracker-arm.new tracker-arm; \
 		mv -f tracker-arm.manifest.json.new tracker-arm.manifest.json; \
 	else \
+		cp -f foliocast-arm.new tracker-arm.new; \
+		mv -f foliocast-arm.new foliocast-arm; \
 		mv -f tracker-arm.new tracker-arm; \
-		rm -f tracker-arm.manifest.json; \
+		rm -f foliocast-arm.manifest.json tracker-arm.manifest.json; \
 	fi; \
-	echo "==> Build complete: tracker-arm ($$(ls -lh tracker-arm | awk '{print $$5}'))"
+	echo "==> Build complete: foliocast-arm + tracker-arm ($$(ls -lh foliocast-arm | awk '{print $$5}'))"
 
 verify-release:
 	@$(OTASIGN) verify -pub "$$($(OTASIGN) pubkey -key "$(abspath $(OTA_SIGNING_KEY))")" \

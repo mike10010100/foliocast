@@ -598,6 +598,67 @@ class TestStationSelectionAndAutoDiscovery(unittest.TestCase):
         self.assertEqual(clean_station_name("Washington St & "), "Washington")
         self.assertEqual(clean_station_name(" & "), "")
 
+    def test_memory_cache_expires_after_ttl(self) -> None:
+        temp_dir = tempfile.mkdtemp()
+        try:
+            cache_file = os.path.join(temp_dir, "cache.json")
+            seed_file = os.path.join(temp_dir, "seed.json")
+            cat = CitiBikeCatalog(
+                cache_path=cache_file,
+                seed_path=seed_file,
+                ttl_seconds=60,
+                log=lambda _m: None,
+            )
+            payload_1 = {
+                "data": {
+                    "stations": [
+                        {
+                            "station_id": "s1",
+                            "name": "First & 1st",
+                            "lat": 40.7371,
+                            "lon": -74.0305,
+                            "capacity": 10,
+                        }
+                    ]
+                }
+            }
+            payload_2 = {
+                "data": {
+                    "stations": [
+                        {
+                            "station_id": "s2",
+                            "name": "Second & 2nd",
+                            "lat": 40.7371,
+                            "lon": -74.0305,
+                            "capacity": 15,
+                        }
+                    ]
+                }
+            }
+            resp1 = MagicMock()
+            resp1.__enter__.return_value.read.return_value = json.dumps(
+                payload_1
+            ).encode()
+            resp2 = MagicMock()
+            resp2.__enter__.return_value.read.return_value = json.dumps(
+                payload_2
+            ).encode()
+            with patch("urllib.request.urlopen", side_effect=[resp1, resp2]) as mock_u:
+                st1 = cat.get_stations()
+                self.assertEqual(st1[0]["station_id"], "s1")
+                # Within TTL: memory hit (no second fetch)
+                st1_again = cat.get_stations()
+                self.assertEqual(st1_again[0]["station_id"], "s1")
+                self.assertEqual(mock_u.call_count, 1)
+                # Expire memory + disk cache: must re-fetch live
+                cat._cached_at = time.time() - 120
+                os.utime(cache_file, (time.time() - 120, time.time() - 120))
+                st2 = cat.get_stations()
+                self.assertEqual(st2[0]["station_id"], "s2")
+                self.assertEqual(mock_u.call_count, 2)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
     def test_select_closest_stations_edge_cases(self) -> None:
         user_lat, user_lon = 40.7371, -74.0305
         # Missing lat/lon

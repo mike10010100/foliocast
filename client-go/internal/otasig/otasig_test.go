@@ -227,6 +227,34 @@ func TestVerifyResponse_V1Fallback(t *testing.T) {
 	if err := VerifyResponse(spub, nonce, path, status, bodySHA, h, sigV2); err != nil {
 		t.Errorf("VerifyResponse failed on valid v2 signature: %v", err)
 	}
+
+	// Regression: refuse v1 downgrade whenever X-Tracker-Policy is present.
+	// A MITM injecting/tampering X-Tracker-Policy onto a v1-signed response must fail.
+	hDowngraded := MapHeaders{}
+	for k, v := range h {
+		hDowngraded[k] = v
+	}
+	hDowngraded["x-tracker-policy"] = "v=1;phase=peak;suspend=0;session=1800;sl=24,24"
+	if err := VerifyResponse(spub, nonce, path, status, bodySHA, hDowngraded, sigV1); err == nil {
+		t.Fatal("VerifyResponse accepted v1 signature when X-Tracker-Policy was present (policy downgrade)")
+	}
+}
+
+func TestVerifyCert_RejectsNegativeIssuedAt(t *testing.T) {
+	rkey := releaseKey()
+	rpub := PublicKeyOf(rkey)
+	spub := PublicKeyOf(serverKey())
+	c, err := SignCert(rkey, spub, -1)
+	if err != nil {
+		t.Fatalf("SignCert: %v", err)
+	}
+	raw, err := c.MarshalCompact()
+	if err != nil {
+		t.Fatalf("MarshalCompact: %v", err)
+	}
+	if _, _, err := VerifyCert(rpub, raw); err == nil {
+		t.Fatal("VerifyCert must reject negative issued_at")
+	}
 }
 
 func TestVerifyResponse_Tamper(t *testing.T) {

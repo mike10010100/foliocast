@@ -131,8 +131,9 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 
 		policy := tc.currentPolicy()
 		if !allowSuspend || !policy.Suspend || interval < minSuspendInterval {
-			tc.logRemote(fmt.Sprintf("Sleep mode: staying awake for %s (allow=%v, suspend=%v).", interval.Round(time.Second), allowSuspend, policy.Suspend))
-			if !tc.sleepWallClock(ctx, interval) {
+			waitInterval := policy.clampToBoundary(time.Now(), interval)
+			tc.logRemote(fmt.Sprintf("Sleep mode: staying awake for %s (allow=%v, suspend=%v).", waitInterval.Round(time.Second), allowSuspend, policy.Suspend))
+			if !tc.sleepWallClock(ctx, waitInterval) {
 				tc.cleanup()
 				return
 			}

@@ -491,7 +491,7 @@ class DashboardRegistry:
             # Resolve any custom data sources declared on the dashboard
             if spec.data_sources_config:
                 for s_name, s_cfg in spec.data_sources_config.items():
-                    src = GLOBAL_DATA_SOURCES.create_source(s_cfg)
+                    src = GLOBAL_DATA_SOURCES.get_or_create_source(s_cfg)
                     if src:
                         ctx.custom_data[s_name] = src.get_data(is_mock=ctx.is_mock)
 

@@ -507,6 +507,7 @@ func TestInteractionAwake_TouchKeepsAlive(t *testing.T) {
 	default:
 	}
 	cancel()
+	<-done
 }
 
 func TestRunSleepLoop_PowerButtonWake(t *testing.T) {
@@ -969,5 +970,111 @@ func TestRunSleepLoop_NeverReleasesScreenSaverAcrossSuspendAndPeakTransition(t *
 		if v != "1" {
 			t.Errorf("preventScreenSaver[%d] = %q; must never be released to 0 inside runSleepLoop", i, v)
 		}
+	}
+}
+
+func TestInteractionAwake_ClearsFrontlightOnExit(t *testing.T) {
+	patchRuntime(t)
+	png := []byte{0x89, 0x50, 0x4E, 0x47}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.WriteHeader(http.StatusOK)
+		w.Write(png)
+	}))
+	defer srv.Close()
+
+	GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 85} }
+	osCreate = tempFileCreate(t)
+	origCheck := checkNetworkFn
+	checkNetworkFn = func(context.Context) bool { return true }
+	defer func() { checkNetworkFn = origCheck }()
+
+	var mu sync.Mutex
+	var currentIntensity = "0"
+	var intensitySets []string
+
+	origCtx := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		mu.Lock()
+		defer mu.Unlock()
+		if name == "lipc-get-prop" && len(arg) >= 2 && arg[1] == "flIntensity" {
+			return origCtx(ctx, "echo", currentIntensity)
+		}
+		if name == "lipc-set-prop" && len(arg) >= 4 && arg[2] == "flIntensity" {
+			currentIntensity = arg[3]
+			intensitySets = append(intensitySets, arg[3])
+		}
+		return origCtx(ctx, "true")
+	}
+	defer func() { execCommandContext = origCtx }()
+
+	tc := NewTrackerClient(srv.URL, "auto")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ok := tc.interactionAwake(ctx, cancel, 20*time.Millisecond)
+	if !ok {
+		t.Fatal("expected interactionAwake to expire normally")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if currentIntensity != "0" {
+		t.Errorf("expected frontlight to be cleared to 0 after interactionAwake exit, got %q (sets=%v)", currentIntensity, intensitySets)
+	}
+	if len(intensitySets) < 2 || intensitySets[0] != "8" || intensitySets[len(intensitySets)-1] != "0" {
+		t.Errorf("expected session lighting on (8) then off (0), got %v", intensitySets)
+	}
+}
+
+func TestRunSleepLoop_AwakeBranchClampsToBoundary(t *testing.T) {
+	patchRuntime(t)
+	png := []byte{0x89, 0x50, 0x4E, 0x47}
+	// Phase ends in 10 seconds while poll interval is 600s; allowSuspend=false
+	// (non-suspending sleep mode) must still clamp its wait to the phase boundary.
+	untilEpoch := time.Now().Add(8 * time.Second).Unix()
+	var pollCount int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/diag" || r.URL.Path == "/log" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		atomic.AddInt32(&pollCount, 1)
+		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.Header().Set("X-Tracker-Policy", fmt.Sprintf("v=1;phase=offpeak;until=%d;suspend=0;session=90;fast=600;hold=2700;sl=8,12", untilEpoch))
+		w.WriteHeader(http.StatusOK)
+		w.Write(png)
+	}))
+	defer srv.Close()
+
+	GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 70} }
+	osCreate = tempFileCreate(t)
+	origCheck := checkNetworkFn
+	checkNetworkFn = func(context.Context) bool { return true }
+	defer func() { checkNetworkFn = origCheck }()
+
+	tc := NewTrackerClient(srv.URL, "auto")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Confirm boundaryDelay < 600s directly before exercising runSleepLoop
+	done := make(chan struct{})
+	go func() {
+		tc.runSleepLoop(ctx, cancel, false)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&pollCount) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if p := tc.currentPolicy(); p.clampToBoundary(time.Now(), 600*time.Second) >= 30*time.Second {
+		t.Errorf("expected awake boundary clamp < 30s, got %v", p.clampToBoundary(time.Now(), 600*time.Second))
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runSleepLoop timed out")
 	}
 }

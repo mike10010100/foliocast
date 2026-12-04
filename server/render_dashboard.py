@@ -32,7 +32,7 @@ from dashboards import REGISTRY
 from evening_view import render_evening_view
 from morning_view import render_morning_view
 from PIL import Image, ImageDraw, ImageFont
-from weather import WeatherTracker, get_mock_weather_data
+from weather import WEATHER_TRACKER, get_mock_weather_data
 
 __all__ = [
     "DEFAULT_STOPS",
@@ -226,15 +226,12 @@ def render_dashboard(
                     if location_config
                     else "Hoboken, NJ"
                 )
-                lat = location_config.latitude if location_config else None
-                lon = location_config.longitude if location_config else None
-                weather_data = (
-                    get_mock_weather_data(location_name=loc_name)
-                    if is_mock
-                    else WeatherTracker(
-                        latitude=lat, longitude=lon, location_name=loc_name
-                    ).get_weather()
-                )
+                if is_mock:
+                    weather_data = get_mock_weather_data(location_name=loc_name)
+                else:
+                    if location_config is not None:
+                        WEATHER_TRACKER.update_from_config(location_config)
+                    weather_data = WEATHER_TRACKER.get_weather()
             except Exception:
                 weather_data = get_mock_weather_data() if is_mock else None
 

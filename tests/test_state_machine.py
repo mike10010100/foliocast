@@ -772,6 +772,34 @@ class TestLoadAndStore(unittest.TestCase):
                     store.path, os.path.join(cache_fallback_dir, "schedule.json")
                 )
 
+    def test_removing_overridden_phase_clears_stale_override_without_crash(self):
+        store, _ = quiet_store(self.path)
+        doc_with_custom = {
+            "version": 1,
+            "default_phase": "offpeak",
+            "phases": {
+                "custom_phase": {
+                    "poll_interval": 120,
+                    "presentation": "interactive",
+                }
+            },
+            "windows": [],
+        }
+        store.save_config(doc_with_custom)
+        store.set_override(force_phase="custom_phase")
+        self.assertEqual(store.resolve().phase, "custom_phase")
+
+        # Save a schedule without custom_phase: resolve() must not crash with KeyError
+        doc_without_custom = {
+            "version": 1,
+            "default_phase": "offpeak",
+            "phases": {},
+            "windows": [],
+        }
+        store.save_config(doc_without_custom)
+        resolved = store.resolve()
+        self.assertEqual(resolved.phase, "offpeak")
+
 
 class TestExampleConfig(unittest.TestCase):
     def test_example_file_is_valid_and_matches_defaults(self):

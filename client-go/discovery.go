@@ -35,10 +35,12 @@ var (
 )
 
 const (
-	DefaultDiscoveryPort = 8001
-	DefaultServerPort    = 8000
-	ServerConfigFile     = "/mnt/us/documents/tracker_server.txt"
-	FallbackConfigFile   = "/tmp/tracker_server.txt"
+	DefaultDiscoveryPort     = 8001
+	DefaultServerPort        = 8000
+	ServerConfigFile         = "/mnt/us/documents/foliocast_server.txt"
+	LegacyServerConfigFile   = "/mnt/us/documents/tracker_server.txt"
+	FallbackConfigFile       = "/tmp/foliocast_server.txt"
+	LegacyFallbackConfigFile = "/tmp/tracker_server.txt"
 )
 
 // ServerOffer holds information received from a discovery offer

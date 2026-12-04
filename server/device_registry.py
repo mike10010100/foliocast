@@ -76,8 +76,9 @@ class DeviceRecord:
         cutoff = max(120.0, 2.5 * float(poll_interval))
         return (time.time() - self.last_seen) < cutoff
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, poll_interval: float = 60.0) -> dict[str, Any]:
         """Serializes device record to dictionary for API and Web UI."""
+        online = self.is_online(poll_interval=poll_interval)
         return {
             "client_id": self.client_id,
             "remote_ip": self.remote_ip,
@@ -94,9 +95,9 @@ class DeviceRecord:
             "recent_logs": list(self.recent_logs),
             "last_diagnostics_text": self.last_diagnostics_text,
             "last_diagnostics_time": self.last_diagnostics_time,
-            "is_online": self.is_online(),
-            "online": self.is_online(),
-            "status": "online" if self.is_online() else "offline",
+            "is_online": online,
+            "online": online,
+            "status": "online" if online else "offline",
         }
 
 

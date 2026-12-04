@@ -331,6 +331,9 @@ func VerifyCert(releasePub ed25519.PublicKey, data []byte) (ed25519.PublicKey, C
 	if c.Format != CertFormat {
 		return nil, Cert{}, fmt.Errorf("%w: %q", ErrFormat, c.Format)
 	}
+	if c.IssuedAt < 0 {
+		return nil, Cert{}, fmt.Errorf("%w: negative issued_at %d", ErrFormat, c.IssuedAt)
+	}
 	serverPub, err := ParsePublicKey(c.PublicKey)
 	if err != nil {
 		return nil, Cert{}, err
@@ -434,8 +437,10 @@ func SignResponse(serverPriv ed25519.PrivateKey, nonce, path string, status int,
 }
 
 // VerifyResponse verifies an X-Tracker-Auth signature over a response.
-// It verifies against the modern v2 format first, and gracefully falls back to v1
-// for backward compatibility with older servers.
+// It verifies against the modern v2 format first. It falls back to v1 ONLY when
+// X-Tracker-Policy is absent (genuine pre-v1.36 servers); responses carrying
+// X-Tracker-Policy MUST verify under v2 so a MITM cannot downgrade to v1 and
+// tamper with unauthenticated policy directives.
 func VerifyResponse(serverPub ed25519.PublicKey, nonce, path string, status int, bodySHA256Hex string, headers HeaderGetter, sigB64 string) error {
 	if !ValidNonce(nonce) {
 		return ErrNonce
@@ -445,10 +450,15 @@ func VerifyResponse(serverPub ed25519.PublicKey, nonce, path string, status int,
 	if err != nil {
 		return err
 	}
-	if err := verify(serverPub, msgV2, sigB64); err == nil {
+	errV2 := verify(serverPub, msgV2, sigB64)
+	if errV2 == nil {
 		return nil
 	}
-	// Fall back to v1 format for backward compatibility
+	// Refuse v1 downgrade whenever X-Tracker-Policy is present in the response
+	if headers != nil && headers.Get("X-Tracker-Policy") != "" {
+		return errV2
+	}
+	// Fall back to v1 format for backward compatibility with pre-v1.36 servers
 	msgV1, err := ResponseMessageFor(ResponseFormatV1, nonce, path, status, bodySHA256Hex, headers)
 	if err != nil {
 		return err

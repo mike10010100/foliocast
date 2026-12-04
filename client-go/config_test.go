@@ -239,8 +239,23 @@ func TestResolveViewMode(t *testing.T) {
 			want: "morning",
 		},
 		{
-			name: "Unknown value falls back to auto",
-			args: []string{"/tmp/tracker", "-view=unknown"},
+			name: "Weather and custom dashboard IDs preserved",
+			args: []string{"/tmp/foliocast-arm", "-view=weather"},
+			want: "weather",
+		},
+		{
+			name: "Custom dashboard ID with hyphen and underscore",
+			args: []string{"/tmp/foliocast-arm", "--view", "home_assistant-1"},
+			want: "home_assistant-1",
+		},
+		{
+			name: "Invalid view characters fall back to auto",
+			args: []string{"/tmp/foliocast-arm", "-view=../evil"},
+			want: "auto",
+		},
+		{
+			name: "Empty view falls back to auto",
+			args: []string{"/tmp/foliocast-arm", "-view="},
 			want: "auto",
 		},
 	}
