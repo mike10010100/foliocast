@@ -235,7 +235,7 @@ func TestDiscoverViaUDP_LocalhostFallbackToRemoteIP(t *testing.T) {
 
 func TestVerifyServer_RealHTTP(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/identity" || r.URL.Path == "/tracker-arm" {
+		if r.URL.Path == "/identity" || r.URL.Path == "/foliocast-arm" {
 			w.WriteHeader(http.StatusOK)
 			return
 		}

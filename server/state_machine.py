@@ -1,55 +1,44 @@
+"""Configurable schedule state machine for FolioCast v2.
+
+Divides the day into named phases (`peak`, `offpeak`, `overnight` by default)
+selected by ordered time windows, emits signed `X-FolioCast-Policy` headers
+(`v=2`), and hot-reloads `config/schedule.json` with atomic save and read-only
+fallback to `<CACHE_DIR>/schedule.json`.
 """
-Configurable schedule state machine (layer 1 of the schedule/interaction model).
 
-The day is divided into named *phases* (by default ``peak``, ``offpeak`` and
-``overnight``). Ordered time *windows* select the active phase; outside every
-window ``default_phase`` applies. Each phase carries the behaviour that used to
-be spread across ``schedule.py`` if-chains: poll interval, presentation, status
-strip text, frontlight, realtime feeds and whether the client may suspend.
-
-Configuration precedence (lowest to highest):
-
-1. Built-in defaults (identical to the historical hardcoded schedule).
-2. ``schedule.json`` (path from ``$SCHEDULE_CONFIG``), deep-merged by phase.
-3. Legacy env vars (``PEAK_AM_START`` ... ``OFFPEAK_INTERVAL``), kept for
-   backward compatibility. Empty values are treated as unset.
-
-Validation is strict and fails safe: an invalid file is rejected as a whole and
-the last good configuration (or the built-in defaults) stays in effect.
-
-The client-side interaction overlay (idle -> session -> hold) is parameterised
-by the ``interaction`` section and shipped to clients via the signed
-``X-Tracker-Policy`` header.
-"""
+from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import threading
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from typing import Any
 
-CONFIG_VERSION = 1
-DEFAULT_CONFIG_PATH = "/app/config/schedule.json"
+from paths import resolve_cache_dir, resolve_schedule_config_path
+
+CONFIG_VERSION = 2
+POLICY_VERSION = 2
 MAX_CONFIG_BYTES = 64 * 1024
+MAX_POLICY_LEN = 512
 
 DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 PRESENTATIONS = ("interactive", "idle", "dormant")
-VIEWS: tuple[str, ...] = (
-    "morning",
-    "evening",
+BUILTIN_VIEWS: tuple[str, ...] = (
+    "transit_bus",
+    "transit_rail",
+    "micromobility",
     "weather",
-    "bus_focus",
-    "citibike_focus",
-    "split",
-    "minimal",
+)
+DEFAULT_BUTTON_VIEWS: tuple[str, ...] = (
+    "transit_bus",
+    "micromobility",
+    "weather",
 )
 
-# Poll intervals advertised to clients: a 0 or negative value would make
-# clients spin, a huge one would freeze the board.
 MIN_POLL_INTERVAL = 30
 MAX_POLL_INTERVAL = 7200
 LIGHT_MAX = 24
@@ -57,19 +46,14 @@ MAX_PHASES = 16
 MAX_WINDOWS = 64
 MAX_NOTE_LEN = 120
 
-# Interaction overlay bounds (seconds).
 SESSION_TIMEOUT_RANGE = (10, 1800)
 FAST_POLL_HOLD_RANGE = (0, 7200)
 HOLD_RANGE = (0, 14400)
-
-# How far ahead the next phase transition is searched for.
 TRANSITION_HORIZON_DAYS = 8
-
-POLICY_VERSION = 1
 
 _PHASE_NAME_RE = re.compile(r"\A[a-z][a-z0-9_-]{0,23}\Z")
 _TIME_RE = re.compile(r"\A([01]\d|2[0-4]):([0-5]\d)\Z")
-_VIEW_NAME_RE = re.compile(r"\A[a-z0-9_-]{1,32}\Z")
+_VIEW_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,31}\Z")
 
 
 class ConfigError(ValueError):
@@ -91,34 +75,28 @@ class PhaseConfig:
     lighting: Lighting = field(default_factory=Lighting)
     realtime: bool = True
     suspend: bool = True
-    view: Optional[str] = None
-    views: tuple[str, ...] = ()
-    interaction_view: Optional[str] = None
+    view: str | None = None
+    views: tuple[str, ...] = DEFAULT_BUTTON_VIEWS
+    interaction_view: str | None = None
 
 
 @dataclass(frozen=True)
 class Window:
-    """
-    A time window selecting ``phase``. Times are minutes since midnight; a
-    window with ``start > end`` wraps past midnight and belongs to the day it
-    starts on. ``days`` holds ``datetime.weekday()`` values.
-    """
+    """Time window selecting `phase`. Wraps past midnight when start > end."""
 
     phase: str
     start: int
     end: int
     days: frozenset[int] = frozenset(range(7))
-    view: Optional[str] = None
+    view: str | None = None
     views: tuple[str, ...] = ()
-    interaction_view: Optional[str] = None
+    interaction_view: str | None = None
 
     def matches(self, dt: datetime) -> bool:
         minute = dt.hour * 60 + dt.minute
         weekday = dt.weekday()
         if self.start < self.end:
             return weekday in self.days and self.start <= minute < self.end
-        # Wrapping window: the evening part belongs to today, the early-morning
-        # part to the day before.
         if weekday in self.days and minute >= self.start:
             return True
         return (weekday - 1) % 7 in self.days and minute < self.end
@@ -142,7 +120,6 @@ class ScheduleConfig:
     force_fast_poll: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        """JSON-serialisable view, in the same shape as schedule.json."""
         out_phases: dict[str, Any] = {}
         for name, p in self.phases.items():
             pd: dict[str, Any] = {
@@ -183,8 +160,6 @@ class ScheduleConfig:
 
 @dataclass(frozen=True)
 class ResolvedState:
-    """The effective schedule state at an instant."""
-
     phase: str
     poll_interval: int
     presentation: str
@@ -192,10 +167,10 @@ class ResolvedState:
     lighting: Lighting
     realtime: bool
     suspend: bool
-    view: Optional[str]
-    until: Optional[datetime]
-    views: tuple[str, ...] = ()
-    interaction_view: Optional[str] = None
+    view: str | None
+    until: datetime | None
+    views: tuple[str, ...] = DEFAULT_BUTTON_VIEWS
+    interaction_view: str | None = None
 
 
 def _fmt_minutes(minutes: int) -> str:
@@ -218,10 +193,6 @@ def _window_to_dict(w: Window) -> dict[str, Any]:
     return out
 
 
-# ---------------------------------------------------------------------------
-# Built-in defaults (the historical hardcoded schedule)
-# ---------------------------------------------------------------------------
-
 WEEKDAYS = frozenset(range(5))
 ALL_DAYS = frozenset(range(7))
 
@@ -235,6 +206,7 @@ def _default_phases() -> dict[str, PhaseConfig]:
             lighting=Lighting(8, 12),
             realtime=True,
             suspend=False,
+            views=DEFAULT_BUTTON_VIEWS,
         ),
         "offpeak": PhaseConfig(
             name="offpeak",
@@ -243,6 +215,7 @@ def _default_phases() -> dict[str, PhaseConfig]:
             status_note="PRESS POWER BUTTON TO INTERACT",
             realtime=True,
             suspend=True,
+            views=DEFAULT_BUTTON_VIEWS,
         ),
         "overnight": PhaseConfig(
             name="overnight",
@@ -251,15 +224,32 @@ def _default_phases() -> dict[str, PhaseConfig]:
             status_note="SLEEPING — back at {until} · press power to interact",
             realtime=False,
             suspend=True,
+            view="weather",
+            views=DEFAULT_BUTTON_VIEWS,
+            interaction_view="transit_bus",
         ),
     }
 
 
 def _default_windows() -> tuple[Window, ...]:
     return (
-        Window("peak", 450, 570, WEEKDAYS, "morning"),  # 07:30-09:30
-        Window("peak", 990, 1140, WEEKDAYS, "evening"),  # 16:30-19:00
-        Window("overnight", 1320, 360, ALL_DAYS),  # 22:00-06:00
+        Window(
+            "peak",
+            450,
+            570,
+            WEEKDAYS,
+            view="micromobility",
+            views=("micromobility", "transit_bus", "weather"),
+        ),  # 07:30-09:30
+        Window(
+            "peak",
+            990,
+            1140,
+            WEEKDAYS,
+            view="transit_bus",
+            views=("transit_bus", "micromobility", "weather"),
+        ),  # 16:30-19:00
+        Window("overnight", 1320, 360, ALL_DAYS, view="weather"),  # 22:00-06:00
     )
 
 
@@ -269,11 +259,6 @@ def default_config() -> ScheduleConfig:
         windows=_default_windows(),
         default_phase="offpeak",
     )
-
-
-# ---------------------------------------------------------------------------
-# Validation helpers
-# ---------------------------------------------------------------------------
 
 
 def _check_keys(obj: Mapping[str, Any], allowed: tuple[str, ...], where: str) -> None:
@@ -341,23 +326,21 @@ def _parse_lighting(value: Any, base: Lighting, where: str) -> Lighting:
     )
 
 
-def _is_known_view(view: str) -> bool:
-    if view in VIEWS:
-        return True
+def _known_views() -> set[str]:
+    views = set(BUILTIN_VIEWS)
     try:
         from dashboards import REGISTRY
 
-        if REGISTRY.get(view) is not None:
-            return True
+        views.update(REGISTRY.list_ids())
     except Exception:
         pass
-    return False
+    return views
 
 
 def _as_view_name(value: Any, where: str) -> str:
     if not isinstance(value, str) or not _VIEW_NAME_RE.match(value):
-        raise ConfigError(f"{where}: view name must match [a-z0-9_-]{{1,32}}")
-    if not _is_known_view(value):
+        raise ConfigError(f"{where}: view name must match [a-z0-9][a-z0-9_-]{{0,31}}")
+    if value not in _known_views():
         raise ConfigError(f"{where}: unknown view {value!r}")
     return value
 
@@ -365,12 +348,9 @@ def _as_view_name(value: Any, where: str) -> str:
 def _as_view_list(value: Any, where: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not value:
         raise ConfigError(f"{where}: expected a non-empty list of view names")
-    if len(value) > 8:
-        raise ConfigError(f"{where}: at most 8 views are allowed")
-    views = []
-    for i, v in enumerate(value):
-        views.append(_as_view_name(v, f"{where}[{i}]"))
-    return tuple(views)
+    if len(value) > 3:
+        raise ConfigError(f"{where}: at most 3 button views are allowed")
+    return tuple(_as_view_name(v, f"{where}[{i}]") for i, v in enumerate(value))
 
 
 _PHASE_KEYS = (
@@ -386,7 +366,7 @@ _PHASE_KEYS = (
 )
 
 
-def _parse_phase(name: str, value: Any, base: Optional[PhaseConfig]) -> PhaseConfig:
+def _parse_phase(name: str, value: Any, base: PhaseConfig | None) -> PhaseConfig:
     where = f"phases.{name}"
     if not _PHASE_NAME_RE.match(name):
         raise ConfigError(f"{where}: phase names must match [a-z][a-z0-9_-]{{0,23}}")
@@ -403,7 +383,6 @@ def _parse_phase(name: str, value: Any, base: Optional[PhaseConfig]) -> PhaseCon
         if "interaction_view" in obj
         else p.interaction_view
     )
-
     return PhaseConfig(
         name=name,
         poll_interval=_as_int(
@@ -436,10 +415,10 @@ def _parse_phase(name: str, value: Any, base: Optional[PhaseConfig]) -> PhaseCon
 def _parse_days(value: Any, where: str) -> frozenset[int]:
     if not isinstance(value, list) or not value:
         raise ConfigError(f"{where}: expected a non-empty list of day names")
-    days = set()
-    for i, d in enumerate(value):
-        days.add(DAY_NAMES.index(_as_choice(d, DAY_NAMES, f"{where}[{i}]")))
-    return frozenset(days)
+    return frozenset(
+        DAY_NAMES.index(_as_choice(d, DAY_NAMES, f"{where}[{i}]"))
+        for i, d in enumerate(value)
+    )
 
 
 def _parse_window(index: int, value: Any) -> Window:
@@ -504,13 +483,8 @@ def _parse_interaction(value: Any, base: InteractionConfig) -> InteractionConfig
     )
 
 
-def parse_config(data: Any, base: Optional[ScheduleConfig] = None) -> ScheduleConfig:
-    """
-    Validates a decoded schedule.json document and merges it onto ``base``
-    (default: the built-in config). Phases merge by name and key, ``windows``
-    replaces the base windows wholesale and ``interaction`` merges by key.
-    Raises ConfigError on any problem.
-    """
+def parse_config(data: Any, base: ScheduleConfig | None = None) -> ScheduleConfig:
+    """Validates a v2 schedule document. Explicit 'phases' replaces phases cleanly."""
     base = base or default_config()
     obj = _as_dict(data, "config")
     _check_keys(
@@ -520,21 +494,27 @@ def parse_config(data: Any, base: Optional[ScheduleConfig] = None) -> ScheduleCo
     if version != CONFIG_VERSION or isinstance(version, bool):
         raise ConfigError(f"config.version: only version {CONFIG_VERSION} is supported")
 
-    phases: dict[str, PhaseConfig] = dict(base.phases)
     if "phases" in obj:
-        for name, spec in _as_dict(obj["phases"], "phases").items():
-            phases[name] = _parse_phase(name, spec, phases.get(name))
+        raw_phases = _as_dict(obj["phases"], "phases")
+        if not raw_phases:
+            raise ConfigError("phases: must define at least one phase")
+        phases: dict[str, PhaseConfig] = {
+            name: _parse_phase(name, spec, base.phases.get(name))
+            for name, spec in raw_phases.items()
+        }
+    else:
+        phases = dict(base.phases)
     if len(phases) > MAX_PHASES:
         raise ConfigError(f"phases: at most {MAX_PHASES} phases are allowed")
 
     windows = base.windows
     if "windows" in obj:
-        raw = obj["windows"]
-        if not isinstance(raw, list):
+        raw_w = obj["windows"]
+        if not isinstance(raw_w, list):
             raise ConfigError("windows: expected a list")
-        if len(raw) > MAX_WINDOWS:
+        if len(raw_w) > MAX_WINDOWS:
             raise ConfigError(f"windows: at most {MAX_WINDOWS} windows are allowed")
-        windows = tuple(_parse_window(i, w) for i, w in enumerate(raw))
+        windows = tuple(_parse_window(i, w) for i, w in enumerate(raw_w))
 
     default_phase = obj.get("default_phase", base.default_phase)
     if not isinstance(default_phase, str) or default_phase not in phases:
@@ -548,179 +528,64 @@ def parse_config(data: Any, base: Optional[ScheduleConfig] = None) -> ScheduleCo
         if "interaction" in obj
         else base.interaction
     )
-    return replace(
+    cfg = replace(
         base,
         phases=phases,
         windows=windows,
         default_phase=default_phase,
         interaction=interaction,
     )
+    # Validate policy header fits within MAX_POLICY_LEN for every defined phase/window
+    for pname, p in cfg.phases.items():
+        sample = ResolvedState(
+            phase=pname,
+            poll_interval=p.poll_interval,
+            presentation=p.presentation,
+            status_note=p.status_note,
+            lighting=p.lighting,
+            realtime=p.realtime,
+            suspend=p.suspend,
+            view=p.view,
+            until=datetime(2099, 1, 1, 0, 0),
+            views=p.views,
+        )
+        if len(format_policy_header(sample, cfg)) > MAX_POLICY_LEN:
+            raise ConfigError(
+                f"phases.{pname}: serialized policy header exceeds {MAX_POLICY_LEN} bytes"
+            )
+    return cfg
 
-
-# ---------------------------------------------------------------------------
-# Legacy env-var compatibility
-# ---------------------------------------------------------------------------
 
 _TRUTHY = ("1", "true", "yes", "on")
 
 
-def _env(env: Mapping[str, str], name: str) -> str:
-    return str(env.get(name, "") or "").strip()
-
-
-def _env_hour(env: Mapping[str, str], name: str) -> Optional[float]:
-    raw = _env(env, name)
-    if not raw:
-        return None
-    try:
-        value = float(raw)
-    except ValueError:
-        return None
-    if math.isnan(value) or math.isinf(value):
-        return None
-    return value
-
-
-def _hour_to_minute(hour: float) -> int:
-    """
-    Converts a decimal hour to the first whole minute at or after it, so that
-    ``hour <= h + m/60`` (the historical comparison) is equivalent to
-    ``minute >= result``.
-    """
-    return max(0, min(1440, math.ceil(round(hour * 60, 6))))
-
-
-def _env_interval(env: Mapping[str, str], name: str) -> Optional[int]:
-    value = _env_hour(env, name)
-    if value is None:
-        return None
-    return max(MIN_POLL_INTERVAL, min(MAX_POLL_INTERVAL, int(value)))
-
-
-def _legacy_overnight_window(start_h: float, end_h: float) -> Optional[Window]:
-    """
-    Translates the historical overnight predicate exactly: ordered windows
-    (start <= end) matched ``start <= hour < end``; otherwise the window
-    wrapped and matched ``hour >= start or hour < end``. Returns None when the
-    predicate can never be true.
-    """
-    s, e = _hour_to_minute(start_h), _hour_to_minute(end_h)
-    if start_h <= end_h:
-        return Window("overnight", s, e, ALL_DAYS) if s < e else None
-    if s <= e:
-        return Window("overnight", 0, 1440, ALL_DAYS)
-    if s >= 1440 and e <= 0:
-        return None
-    return Window("overnight", s, e, ALL_DAYS)
-
-
-_WINDOW_ENV = (
-    "PEAK_AM_START",
-    "PEAK_AM_END",
-    "PEAK_PM_START",
-    "PEAK_PM_END",
-    "PEAK_WEEKENDS",
-    "OVERNIGHT_START",
-    "OVERNIGHT_END",
-)
-
-
 def apply_env_overrides(
-    cfg: ScheduleConfig, env: Mapping[str, str], custom_windows: bool
+    cfg: ScheduleConfig, env: Mapping[str, str]
 ) -> tuple[ScheduleConfig, list[str]]:
-    """
-    Applies the legacy env vars on top of ``cfg``. Window env vars only apply
-    to the built-in windows; when the config file defines its own windows they
-    are ignored with a warning. Returns (config, warnings).
-    """
     warnings: list[str] = []
-    window_env_set = [n for n in _WINDOW_ENV if _env(env, n)]
-    windows = cfg.windows
-    if window_env_set and custom_windows:
-        warnings.append(
-            "ignoring "
-            + ", ".join(window_env_set)
-            + " because schedule.json defines its own windows"
-        )
-    elif window_env_set:
-        weekends = _env(env, "PEAK_WEEKENDS").lower() in _TRUTHY
-        peak_days = ALL_DAYS if weekends else WEEKDAYS
-
-        def hour(name: str, default: float) -> float:
-            value = _env_hour(env, name)
-            return default if value is None else value
-
-        built: list[Window] = []
-        for start_name, end_name, d_start, d_end, view in (
-            ("PEAK_AM_START", "PEAK_AM_END", 7.5, 9.5, "morning"),
-            ("PEAK_PM_START", "PEAK_PM_END", 16.5, 19.0, "evening"),
-        ):
-            start = _hour_to_minute(hour(start_name, d_start))
-            end = _hour_to_minute(hour(end_name, d_end))
-            # Historically a peak window with start >= end never matched.
-            if start < end:
-                built.append(Window("peak", start, end, peak_days, view))
-            else:
-                warnings.append(f"{start_name}/{end_name} window is empty; skipped")
-        overnight = _legacy_overnight_window(
-            hour("OVERNIGHT_START", 22.0), hour("OVERNIGHT_END", 6.0)
-        )
-        if overnight is not None:
-            built.append(overnight)
-        else:
-            warnings.append("OVERNIGHT_START/OVERNIGHT_END window is empty; skipped")
-        windows = tuple(built)
-
-    phases = dict(cfg.phases)
-    for env_name, phase_name in (
-        ("OFFPEAK_INTERVAL", "offpeak"),
-        ("OVERNIGHT_INTERVAL", "overnight"),
-    ):
-        interval = _env_interval(env, env_name)
-        if interval is None:
-            continue
-        if phase_name in phases:
-            phases[phase_name] = replace(phases[phase_name], poll_interval=interval)
-        else:
-            warnings.append(f"ignoring {env_name}: no {phase_name!r} phase defined")
-
-    force_phase = _env(env, "FORCE_PHASE")
-    if force_phase and force_phase not in phases:
+    force_phase = str(env.get("FORCE_PHASE", "") or "").strip()
+    if force_phase and force_phase not in cfg.phases:
         warnings.append(f"ignoring FORCE_PHASE={force_phase!r}: undefined phase")
         force_phase = ""
-
+    force_fast_poll = (
+        str(env.get("FORCE_FAST_POLL", "") or "").strip().lower() in _TRUTHY
+    )
     return (
-        replace(
-            cfg,
-            phases=phases,
-            windows=windows,
-            force_phase=force_phase,
-            force_fast_poll=_env(env, "FORCE_FAST_POLL").lower() in _TRUTHY,
-        ),
+        replace(cfg, force_phase=force_phase, force_fast_poll=force_fast_poll),
         warnings,
     )
 
 
-# ---------------------------------------------------------------------------
-# Resolution
-# ---------------------------------------------------------------------------
-
-
-def _match(cfg: ScheduleConfig, dt: datetime) -> tuple[str, Optional[str]]:
-    """Returns (phase name, window view) for ``dt``, ignoring overrides."""
-    if cfg.force_phase:
-        p = cfg.phases.get(cfg.force_phase)
-        return cfg.force_phase, (p.view if p else None)
+def _match(cfg: ScheduleConfig, dt: datetime) -> tuple[str, Window | None]:
+    if cfg.force_phase and cfg.force_phase in cfg.phases:
+        return cfg.force_phase, None
     for w in cfg.windows:
         if w.matches(dt):
-            phase = cfg.phases.get(w.phase)
-            return w.phase, (w.view or (phase.view if phase else None))
-    default_p = cfg.phases.get(cfg.default_phase)
-    return cfg.default_phase, (default_p.view if default_p else None)
+            return w.phase, w
+    return cfg.default_phase, None
 
 
 def _candidate_times(cfg: ScheduleConfig, dt: datetime) -> list[datetime]:
-    """Every window boundary (and midnight) in the search horizon after dt."""
     midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0)
     offsets = {0}
     for w in cfg.windows:
@@ -736,11 +601,7 @@ def _candidate_times(cfg: ScheduleConfig, dt: datetime) -> list[datetime]:
     return sorted(out)
 
 
-def next_transition(cfg: ScheduleConfig, dt: datetime) -> Optional[datetime]:
-    """
-    Returns the first instant after ``dt`` at which the phase changes, or None
-    if it does not change within the search horizon (or is pinned).
-    """
+def next_transition(cfg: ScheduleConfig, dt: datetime) -> datetime | None:
     if cfg.force_phase:
         return None
     current, _ = _match(cfg, dt)
@@ -750,8 +611,7 @@ def next_transition(cfg: ScheduleConfig, dt: datetime) -> Optional[datetime]:
     return None
 
 
-def format_clock(dt: Optional[datetime]) -> str:
-    """Formats a time as e.g. '6:00 AM'; 'later' when unknown."""
+def format_clock(dt: datetime | None) -> str:
     if dt is None:
         return "later"
     hour12 = dt.hour % 12 or 12
@@ -759,49 +619,33 @@ def format_clock(dt: Optional[datetime]) -> str:
     return f"{hour12}:{dt.minute:02d} {suffix}"
 
 
-def render_note(template: str, until: Optional[datetime]) -> str:
+def render_note(template: str, until: datetime | None) -> str:
     return template.replace("{until}", format_clock(until))
 
 
 def resolve(
     cfg: ScheduleConfig,
-    dt: Optional[datetime] = None,
+    dt: datetime | None = None,
     interactive: bool = False,
 ) -> ResolvedState:
-    """
-    Resolves the effective schedule state at ``dt`` (default: now). Pure apart
-    from reading the clock when ``dt`` is None.
-    """
-    if dt is None:
-        dt = datetime.now()
-    name, view = _match(cfg, dt)
+    dt = dt or datetime.now()
+    name, matched_window = _match(cfg, dt)
     phase = cfg.phases[name]
     until = next_transition(cfg, dt)
-    presentation = phase.presentation
+    presentation = "interactive" if interactive else phase.presentation
     poll_interval = phase.poll_interval
     if cfg.force_fast_poll:
-        # Testing aid: always interactive with the fast cadence.
         presentation = "interactive"
         poll_interval = 60
 
-    # Determine matched window for views and interaction_view
-    matched_window = None
-    if not cfg.force_phase:
-        for w in cfg.windows:
-            if w.matches(dt):
-                matched_window = w
-                break
-
-    resolved_views: tuple[str, ...] = ()
-    resolved_inter: Optional[str] = None
-    if matched_window:
-        resolved_views = matched_window.views or phase.views
-        resolved_inter = matched_window.interaction_view or phase.interaction_view
-    else:
-        resolved_views = phase.views
-        resolved_inter = phase.interaction_view
-
-    effective_view = view
+    win_view = matched_window.view if matched_window else None
+    resolved_views = (
+        matched_window.views if matched_window and matched_window.views else phase.views
+    ) or DEFAULT_BUTTON_VIEWS
+    resolved_inter = (
+        matched_window.interaction_view if matched_window else None
+    ) or phase.interaction_view
+    effective_view = win_view or phase.view
     if (interactive or presentation == "interactive") and resolved_inter:
         effective_view = resolved_inter
 
@@ -824,11 +668,6 @@ def resolve(
 
 
 def phase_note(cfg: ScheduleConfig, presentation: str, dt: datetime) -> str:
-    """
-    Status-strip text for an arbitrary presentation: the current phase's note
-    when it matches, otherwise the note of the next phase with that
-    presentation, with ``{until}`` taken from that phase's next occurrence.
-    """
     if presentation == "interactive":
         return ""
     name, _ = _match(cfg, dt)
@@ -848,7 +687,6 @@ def phase_note(cfg: ScheduleConfig, presentation: str, dt: datetime) -> str:
 def upcoming_transitions(
     cfg: ScheduleConfig, dt: datetime, horizon: timedelta
 ) -> list[tuple[datetime, str]]:
-    """Lists (time, new phase) transitions in (dt, dt + horizon]."""
     out: list[tuple[datetime, str]] = []
     current, _ = _match(cfg, dt)
     end = dt + horizon
@@ -863,15 +701,8 @@ def upcoming_transitions(
 
 
 def format_policy_header(state: ResolvedState, cfg: ScheduleConfig) -> str:
-    """
-    Encodes the client policy as ``key=value`` pairs joined by ``;``. Every
-    value is ASCII drawn from validated config, so the header is always safe.
-    """
     ia = cfg.interaction
-    parts = [
-        f"v={POLICY_VERSION}",
-        f"phase={state.phase}",
-    ]
+    parts = [f"v={POLICY_VERSION}", f"phase={state.phase}"]
     if state.until is not None:
         parts.append(f"until={int(state.until.timestamp())}")
     parts.extend(
@@ -883,25 +714,15 @@ def format_policy_header(state: ResolvedState, cfg: ScheduleConfig) -> str:
             f"sl={ia.session_lighting.brightness},{ia.session_lighting.warmth}",
         ]
     )
-    if state.views:
-        parts.append(f"views={','.join(state.views)}")
+    views = state.views[:3] if state.views else DEFAULT_BUTTON_VIEWS
+    parts.append(f"views={','.join(views)}")
     return ";".join(parts)
 
 
-# ---------------------------------------------------------------------------
-# Loading & hot reload
-# ---------------------------------------------------------------------------
-
-
 def load_config(
-    path: Optional[str], env: Mapping[str, str]
+    path: str | None, env: Mapping[str, str]
 ) -> tuple[ScheduleConfig, list[str]]:
-    """
-    Loads ``path`` (if it exists) and applies env overrides. Raises
-    ConfigError if the file exists but is invalid. Returns (config, warnings).
-    """
     cfg = default_config()
-    custom_windows = False
     if path and os.path.exists(path):
         try:
             with open(path, "rb") as f:
@@ -915,50 +736,48 @@ def load_config(
         except (UnicodeDecodeError, ValueError) as e:
             raise ConfigError(f"{path} is not valid JSON: {e}") from e
         cfg = parse_config(data, cfg)
-        custom_windows = isinstance(data, dict) and "windows" in data
-    return apply_env_overrides(cfg, env, custom_windows)
+    return apply_env_overrides(cfg, env)
 
 
 class ConfigStore:
-    """
-    Thread-safe holder for the active schedule config. Re-reads the file when
-    its mtime (or existence) changes; an invalid file is reported and the last
-    good config stays in effect.
-    """
+    """Thread-safe hot-reloading schedule config store."""
 
     def __init__(
         self,
-        path: Optional[str] = None,
-        env: Optional[Mapping[str, str]] = None,
+        path: str | None = None,
+        env: Mapping[str, str] | None = None,
         log: Any = print,
     ) -> None:
         self.env: Mapping[str, str] = dict(os.environ if env is None else env)
         if path is None:
-            path = _env(self.env, "SCHEDULE_CONFIG") or DEFAULT_CONFIG_PATH
+            path = (
+                str(self.env.get("SCHEDULE_CONFIG", "") or "").strip()
+                or resolve_schedule_config_path()
+            )
         self.path = path
         self._log = log
-        self._lock = threading.Lock()
-        self._stamp: Any = object()  # forces the first load
-        self._config, _ = apply_env_overrides(default_config(), self.env, False)
+        self._lock = threading.RLock()
+        self._stamp: Any = object()
+        self._config, _ = apply_env_overrides(default_config(), self.env)
         self.source = "built-in defaults"
         self.error = ""
-        self._override_phase: Optional[str] = None
-        self._override_fast_poll: Optional[bool] = None
+        self._override_phase: str | None = None
+        self._override_fast_poll: bool | None = None
         self.get()
 
-    def _file_stamp(self) -> Optional[tuple[int, int]]:
+    def _file_stamp(self) -> tuple[int, int] | None:
         try:
             st = os.stat(self.path)
+            return (st.st_mtime_ns, st.st_size)
         except OSError:
             return None
-        return (st.st_mtime_ns, st.st_size)
 
     def _apply_runtime_overrides(self, cfg: ScheduleConfig) -> ScheduleConfig:
         phase = cfg.force_phase
         if self._override_phase is not None:
             if self._override_phase and self._override_phase not in cfg.phases:
                 self._log(
-                    f"[Schedule] clearing stale phase override {self._override_phase!r}: phase no longer defined."
+                    f"[Schedule] clearing stale phase override {self._override_phase!r}"
                 )
                 self._override_phase = None
                 phase = ""
@@ -966,9 +785,11 @@ class ConfigStore:
                 phase = self._override_phase
         if phase and phase not in cfg.phases:
             phase = ""
-        fast_poll = cfg.force_fast_poll
-        if self._override_fast_poll is not None:
-            fast_poll = self._override_fast_poll
+        fast_poll = (
+            self._override_fast_poll
+            if self._override_fast_poll is not None
+            else cfg.force_fast_poll
+        )
         if phase != cfg.force_phase or fast_poll != cfg.force_fast_poll:
             return replace(cfg, force_phase=phase, force_fast_poll=fast_poll)
         return cfg
@@ -992,105 +813,135 @@ class ConfigStore:
             self.source = self.path if stamp is not None else "built-in defaults"
             for w in warnings:
                 self._log(f"[Schedule] warning: {w}")
-            self._log(f"[Schedule] loaded schedule from {self.source}.")
             return self._apply_runtime_overrides(self._config)
 
     def set_override(
         self,
-        force_phase: Optional[str] = None,
-        force_fast_poll: Optional[bool] = None,
+        force_phase: str | None = None,
+        force_fast_poll: bool | None = None,
     ) -> ScheduleConfig:
         with self._lock:
+            cfg = self.get()
             if force_phase is not None:
-                clean_phase = force_phase.strip().lower()
-                if clean_phase in ("auto", "none", "clear", ""):
-                    clean_phase = ""
-                elif clean_phase not in self._config.phases:
-                    raise ConfigError(f"unknown phase {clean_phase!r}")
-                self._override_phase = clean_phase
+                clean = force_phase.strip().lower()
+                if clean in ("auto", "none", "clear", ""):
+                    clean = ""
+                elif clean not in cfg.phases:
+                    raise ConfigError(f"unknown phase {clean!r}")
+                self._override_phase = clean
             if force_fast_poll is not None:
                 self._override_fast_poll = bool(force_fast_poll)
-            self._config = self._apply_runtime_overrides(self._config)
-            self._log(
-                f"[Schedule] override updated: phase={self._override_phase!r}, fast_poll={self._override_fast_poll}"
-            )
-            return self._config
+            return self._apply_runtime_overrides(self._config)
 
     def clear_override(self) -> ScheduleConfig:
         with self._lock:
             self._override_phase = ""
             self._override_fast_poll = False
             self._config = replace(self._config, force_phase="", force_fast_poll=False)
-            self._log("[Schedule] overrides cleared.")
             return self._config
 
     def save_config(
-        self, data: dict[str, Any], target_path: Optional[str] = None
+        self, data: dict[str, Any], target_path: str | None = None
     ) -> tuple[ScheduleConfig, list[str]]:
         new_cfg = parse_config(data)
-        dict_data = new_cfg.to_dict()
-        raw = json.dumps(dict_data, indent=2).encode("utf-8") + b"\n"
-
+        raw = json.dumps(new_cfg.to_dict(), indent=2).encode("utf-8") + b"\n"
         target = target_path or self.path
-        written_path = target
+        written = target
 
-        def _atomic_write(dest: str) -> None:
-            parent = os.path.dirname(os.path.abspath(dest))
-            os.makedirs(parent, exist_ok=True)
-            tmp = dest + f".tmp.{os.getpid()}"
-            with open(tmp, "wb") as f:
-                f.write(raw)
-                f.flush()
-                try:
-                    os.fsync(f.fileno())
-                except OSError:
-                    pass
-            os.replace(tmp, dest)
+        def _atomic(dest: str) -> None:
+            os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+            tmp = f"{dest}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            try:
+                with open(tmp, "wb") as f:
+                    f.write(raw)
+                    f.flush()
+                os.replace(tmp, dest)
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
 
         try:
-            _atomic_write(target)
+            _atomic(target)
         except OSError as err:
-            try:
-                from paths import resolve_cache_dir
-
-                cache_dir = resolve_cache_dir()
-            except ImportError:
-                cache_dir = os.environ.get("CACHE_DIR", "/app/cache")
-            fallback = os.path.join(cache_dir, "schedule.json")
+            fallback = os.path.join(resolve_cache_dir(), "schedule.json")
             if os.path.abspath(fallback) == os.path.abspath(target):
                 raise ConfigError(
                     f"failed to write schedule to {target}: {err}"
                 ) from err
             try:
-                _atomic_write(fallback)
-                written_path = fallback
-                self._log(
-                    f"[Schedule] target {target} not writable ({err}); saved to {fallback}"
-                )
-            except OSError as fallback_err:
+                _atomic(fallback)
+                written = fallback
+            except OSError as ferr:
                 raise ConfigError(
-                    f"failed to write schedule to {target} ({err}) and fallback {fallback} ({fallback_err})"
-                ) from fallback_err
+                    f"failed to write schedule to {target} ({err}) and {fallback} ({ferr})"
+                ) from ferr
 
         with self._lock:
-            self.path = written_path
-            self.source = written_path
+            self.path = written
+            self.source = written
             self.error = ""
             self._stamp = self._file_stamp()
-            cfg, warnings = apply_env_overrides(
-                new_cfg, self.env, custom_windows=bool(new_cfg.windows)
-            )
-            self._config = self._apply_runtime_overrides(cfg)
-            for w in warnings:
-                self._log(f"[Schedule] warning: {w}")
-            self._log(
-                f"[Schedule] saved and applied schedule configuration to {self.source}."
-            )
-            return self._config, warnings
+            cfg, warnings = apply_env_overrides(new_cfg, self.env)
+            self._config = cfg
+            return self._apply_runtime_overrides(cfg), warnings
 
     def reset_to_default(self) -> tuple[ScheduleConfig, list[str]]:
         self.clear_override()
         return self.save_config(default_config().to_dict())
 
-    def resolve(self, dt: Optional[datetime] = None) -> ResolvedState:
-        return resolve(self.get(), dt)
+    def resolve(
+        self, dt: datetime | None = None, interactive: bool = False
+    ) -> ResolvedState:
+        return resolve(self.get(), dt, interactive=interactive)
+
+
+STORE = ConfigStore()
+
+
+def get_schedule_state(
+    dt: datetime | None = None, interactive: bool = False
+) -> ResolvedState:
+    return STORE.resolve(dt, interactive=interactive)
+
+
+def get_policy_header(
+    state: ResolvedState | None = None, dt: datetime | None = None
+) -> str:
+    cfg = STORE.get()
+    st = state if state is not None else resolve(cfg, dt)
+    return format_policy_header(st, cfg)
+
+
+def get_schedule_report(dt: datetime | None = None) -> dict[str, Any]:
+    now = dt or datetime.now()
+    cfg = STORE.get()
+    st = resolve(cfg, now)
+    upcoming = upcoming_transitions(cfg, now, timedelta(hours=24))
+    return {
+        "source": STORE.source,
+        "error": STORE.error,
+        "now": now.isoformat(timespec="seconds"),
+        "current": {
+            "phase": st.phase,
+            "poll_interval": st.poll_interval,
+            "presentation": st.presentation,
+            "status_note": st.status_note,
+            "lighting": {
+                "brightness": st.lighting.brightness,
+                "warmth": st.lighting.warmth,
+            },
+            "realtime": st.realtime,
+            "suspend": st.suspend,
+            "view": st.view,
+            "views": list(st.views),
+            "until": st.until.isoformat(timespec="seconds") if st.until else None,
+        },
+        "policy_header": format_policy_header(st, cfg),
+        "upcoming": [
+            {"at": t.isoformat(timespec="seconds"), "phase": ph} for t, ph in upcoming
+        ],
+        "config": cfg.to_dict(),
+    }

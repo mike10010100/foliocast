@@ -95,10 +95,10 @@ func TestVectors_Manifest(t *testing.T) {
 	if sha != v.Manifest.SHA256 {
 		t.Fatalf("sha256(hello) = %s, want %s", sha, v.Manifest.SHA256)
 	}
-	if got := string(ManifestMessage("1.2.3", sha, 5)); got != v.Manifest.Message {
+	if got := string(ManifestMessage(v.Manifest.Version, sha, 5)); got != v.Manifest.Message {
 		t.Fatalf("message =\n%q\nwant\n%q", got, v.Manifest.Message)
 	}
-	m, err := SignManifest(releaseKey(), "1.2.3", sha, 5)
+	m, err := SignManifest(releaseKey(), v.Manifest.Version, sha, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func TestVectors_Manifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify vector manifest: %v", err)
 	}
-	if got.Version != "1.2.3" || got.Size != 5 || got.SHA256 != sha {
+	if got.Version != v.Manifest.Version || got.Size != 5 || got.SHA256 != sha {
 		t.Errorf("unexpected parsed manifest %+v", got)
 	}
 }
@@ -185,58 +185,54 @@ func TestVectors_Response(t *testing.T) {
 	}
 }
 
-func TestVerifyResponse_V1Fallback(t *testing.T) {
+func TestVerifyResponse_StrictV2Only(t *testing.T) {
 	skey := serverKey()
 	spub := PublicKeyOf(skey)
 	nonce := "0102030405060708090a0b0c0d0e0f10"
 	path := "/dashboard.png"
 	status := 200
-	body := []byte("test-payload")
-	bodySHA := SHA256Hex(body)
+	bodySHA := SHA256Hex([]byte("test-payload"))
 
 	h := MapHeaders{
-		"etag":                   "\"12345\"",
-		"x-kindle-poll-interval": "60",
-		"x-tracker-presentation": "interactive",
-		"x-tracker-version":      "1.35.10",
-		"x-tracker-sha256":       "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd",
-		"x-resolved-view":        "evening",
-		"x-tracker-view":         "auto",
+		"etag":                      `"12345"`,
+		"x-foliocast-poll-interval": "60",
+		"x-foliocast-presentation":  "interactive",
+		"x-foliocast-version":       "2.0.0",
+		"x-foliocast-sha256":        "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd",
+		"x-foliocast-resolved-view": "transit_bus",
+		"x-foliocast-view":          "auto",
+		"x-foliocast-policy":        "v=2;phase=peak;suspend=0;session=90;views=transit_bus,micromobility,weather",
 	}
 
-	// Sign using v1 format
-	msgV1, err := ResponseMessageFor(ResponseFormatV1, nonce, path, status, bodySHA, h)
+	sig, err := SignResponse(skey, nonce, path, status, bodySHA, h)
 	if err != nil {
-		t.Fatalf("ResponseMessageFor v1 failed: %v", err)
+		t.Fatalf("SignResponse failed: %v", err)
 	}
-	sigV1 := sign(skey, msgV1)
-
-	// VerifyResponse must succeed by falling back to v1
-	if err := VerifyResponse(spub, nonce, path, status, bodySHA, h, sigV1); err != nil {
-		t.Errorf("VerifyResponse failed on valid v1 signature: %v", err)
-	}
-
-	// Sign using v2 format
-	msgV2, err := ResponseMessageFor(ResponseFormatV2, nonce, path, status, bodySHA, h)
-	if err != nil {
-		t.Fatalf("ResponseMessageFor v2 failed: %v", err)
-	}
-	sigV2 := sign(skey, msgV2)
-
-	// VerifyResponse must succeed on v2
-	if err := VerifyResponse(spub, nonce, path, status, bodySHA, h, sigV2); err != nil {
+	if err := VerifyResponse(spub, nonce, path, status, bodySHA, h, sig); err != nil {
 		t.Errorf("VerifyResponse failed on valid v2 signature: %v", err)
 	}
 
-	// Regression: refuse v1 downgrade whenever X-Tracker-Policy is present.
-	// A MITM injecting/tampering X-Tracker-Policy onto a v1-signed response must fail.
-	hDowngraded := MapHeaders{}
-	for k, v := range h {
-		hDowngraded[k] = v
+	// Legacy v1 message format must never verify under FolioCast v2.
+	legacyMsg := joinLines(
+		"transit-tracker-resp-v1",
+		"nonce="+nonce,
+		"path="+path,
+		"status=200",
+		"body-sha256="+bodySHA,
+	)
+	legacySig := sign(skey, legacyMsg)
+	if err := VerifyResponse(spub, nonce, path, status, bodySHA, h, legacySig); err == nil {
+		t.Fatal("VerifyResponse must reject legacy v1 signatures")
 	}
-	hDowngraded["x-tracker-policy"] = "v=1;phase=peak;suspend=0;session=1800;sl=24,24"
-	if err := VerifyResponse(spub, nonce, path, status, bodySHA, hDowngraded, sigV1); err == nil {
-		t.Fatal("VerifyResponse accepted v1 signature when X-Tracker-Policy was present (policy downgrade)")
+
+	// Policy tampering must break the signature.
+	hTampered := MapHeaders{}
+	for k, v := range h {
+		hTampered[k] = v
+	}
+	hTampered["x-foliocast-policy"] = "v=2;phase=peak;suspend=0;session=1800"
+	if err := VerifyResponse(spub, nonce, path, status, bodySHA, hTampered, sig); err == nil {
+		t.Fatal("VerifyResponse accepted tampered X-FolioCast-Policy")
 	}
 }
 
@@ -284,12 +280,12 @@ func TestVerifyResponse_Tamper(t *testing.T) {
 		{"body", func() error { return VerifyResponse(spub, n, p, s, SHA256Hex([]byte("PNG!")), base(), sig) }},
 		{"added mode header", func() error {
 			h := base()
-			h.Set("X-Tracker-Mode", "sleep")
+			h.Set("X-FolioCast-Mode", "sleep")
 			return VerifyResponse(spub, n, p, s, bodySHA, h, sig)
 		}},
 		{"changed interval", func() error {
 			h := base()
-			h.Set("X-Kindle-Poll-Interval", "1")
+			h.Set("X-FolioCast-Poll-Interval", "1")
 			return VerifyResponse(spub, n, p, s, bodySHA, h, sig)
 		}},
 		{"removed etag", func() error {
@@ -299,7 +295,7 @@ func TestVerifyResponse_Tamper(t *testing.T) {
 		}},
 		{"crlf header", func() error {
 			h := base()
-			h["X-Tracker-Action"] = []string{"x\r\nInjected: 1"}
+			h[http.CanonicalHeaderKey("X-FolioCast-Action")] = []string{"x\r\nInjected: 1"}
 			return VerifyResponse(spub, n, p, s, bodySHA, h, sig)
 		}},
 		{"wrong key", func() error {
@@ -325,7 +321,7 @@ func TestResponseMessage_NilHeadersAndCRLF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasSuffix(string(msg), "\nx-tracker-policy=") || strings.HasSuffix(string(msg), "\n") {
+	if !strings.HasSuffix(string(msg), "\nx-foliocast-policy=") || strings.HasSuffix(string(msg), "\n") {
 		t.Errorf("unexpected message tail: %q", msg)
 	}
 	if _, err := ResponseMessage("n", "/a\nb", 200, "", nil); !errors.Is(err, ErrHeader) {
@@ -386,7 +382,7 @@ func TestVerifyManifest_Tamper(t *testing.T) {
 		})
 	}
 	// Key order must not matter: reorder keys and still verify.
-	reordered := `{"signature":"` + v.Manifest.Signature + `","size":5,"sha256":"` + v.Manifest.SHA256 + `","version":"1.2.3","format":"transit-tracker-ota-v1"}`
+	reordered := `{"signature":"` + v.Manifest.Signature + `","size":5,"sha256":"` + v.Manifest.SHA256 + `","version":"` + v.Manifest.Version + `","format":"foliocast-ota-v2"}`
 	if _, err := VerifyManifest(pub, []byte(reordered)); err != nil {
 		t.Errorf("reordered manifest should verify: %v", err)
 	}
@@ -428,7 +424,7 @@ func TestVerifyCert_Tamper(t *testing.T) {
 	}
 	cases := map[string][]byte{
 		"issued_at":    mutate("issued_at", 1700000001),
-		"format":       mutate("format", "transit-tracker-ota-v1"),
+		"format":       mutate("format", "foliocast-ota-v2"),
 		"public key":   mutate("public_key", EncodePublicKey(PublicKeyOf(releaseKey()))),
 		"bad key b64":  mutate("public_key", "***"),
 		"short key":    mutate("public_key", base64.StdEncoding.EncodeToString([]byte("abc"))),

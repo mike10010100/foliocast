@@ -68,7 +68,7 @@ if [[ ! -s "${OTA_SIGNING_KEY_FILE}" ]]; then
     fi
 fi
 
-# Docker multi-stage compiles and signs foliocast-arm (with tracker-arm compat copy) automatically
+# Docker multi-stage compiles and signs foliocast-arm automatically
 export IMAGE_TAG
 DOCKER_BUILDKIT=1 "${COMPOSE_CMD[@]}" build foliocast
 

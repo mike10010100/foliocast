@@ -1,0 +1,22 @@
+{
+  "version": 2,
+  "feeds": {
+    "njt_bus": {
+      "type": "njt_bus",
+      "route": "126",
+      "title": "NJ Transit Bus 126",
+      "subtitle": "NYC Port Authority Corridor"
+    },
+    "citibike": {
+      "type": "citibike_nyc",
+      "max_stations": 6,
+      "max_walk_minutes": 15
+    },
+    "weather": {
+      "type": "open_meteo"
+    },
+    "system": {
+      "type": "system"
+    }
+  }
+}

@@ -1,14 +1,9 @@
 """
-OTA artifacts: the ``tracker-arm`` binary and its signed release manifest.
+OTA artifacts: the ``foliocast-arm`` binary and its signed v2 release manifest.
 
-The server never holds the release key, so it does not verify the manifest
-signature (the client does). It only checks that the manifest is well formed
-and describes *exactly* the binary it would serve (sha256 + size), so it never
-advertises an update for a different binary (security spec §1/§4).
-
-The binary is read once per (inode, mtime, size) and kept in memory; the hash
-is computed over those exact bytes and the download serves those same bytes, so
-there is no window between hashing and serving (TOCTOU).
+The server never holds the offline release key, so it does not verify the
+manifest signature (the client does). It validates structure and verifies that
+the manifest matches the exact binary bytes served (sha256 + size) without TOCTOU.
 """
 
 import base64
@@ -22,12 +17,9 @@ from typing import Any, NamedTuple, Optional
 
 from paths import artifact_candidates, find_artifact
 
-PRIMARY_BINARY_NAME = "foliocast-arm"
-PRIMARY_MANIFEST_NAME = "foliocast-arm.manifest.json"
-BINARY_NAME = "tracker-arm"
-MANIFEST_NAME = "tracker-arm.manifest.json"
-MANIFEST_FORMAT = "transit-tracker-ota-v1"
-# Matches the client's limits (§5): 32 MiB binary, 4 KiB manifest.
+BINARY_NAME = "foliocast-arm"
+MANIFEST_NAME = "foliocast-arm.manifest.json"
+MANIFEST_FORMAT = "foliocast-ota-v2"
 MAX_BINARY_SIZE = 32 * 1024 * 1024
 MAX_MANIFEST_SIZE = 4096
 
@@ -53,7 +45,7 @@ class BinaryBlob(NamedTuple):
 
 
 class ManifestInfo(NamedTuple):
-    raw: bytes  # served verbatim, as stored on disk
+    raw: bytes
     version: str
     sha256: str
     size: int
@@ -63,15 +55,8 @@ class ManifestError(ValueError):
     """Raised when a manifest is malformed."""
 
 
-# Search order for the binary (foliocast-arm primary, tracker-arm compat).
-BINARY_SEARCH_PATHS = artifact_candidates(PRIMARY_BINARY_NAME) + artifact_candidates(
-    BINARY_NAME
-)
-BINARY_PATH = (
-    find_artifact(PRIMARY_BINARY_NAME)
-    or find_artifact(BINARY_NAME)
-    or BINARY_SEARCH_PATHS[-1]
-)
+BINARY_SEARCH_PATHS = artifact_candidates(BINARY_NAME)
+BINARY_PATH = find_artifact(BINARY_NAME) or BINARY_SEARCH_PATHS[-1]
 
 _cache_lock = threading.Lock()
 _blob_cache: dict[str, Any] = {"key": None, "blob": None}
@@ -88,7 +73,6 @@ def sha256_file(path: str) -> str:
 
 
 def find_binary_path(binary_path: Optional[str] = None) -> Optional[str]:
-    """Resolves the binary to serve: an explicit path, else the search order."""
     if binary_path:
         return binary_path if os.path.isfile(binary_path) else None
     for path in BINARY_SEARCH_PATHS:
@@ -109,12 +93,6 @@ def clear_caches() -> None:
 
 
 def load_binary(binary_path: Optional[str] = None) -> Optional[BinaryBlob]:
-    """
-    Returns the binary's bytes and digest, cached by (inode, mtime, size).
-    The digest is computed under the lock over the very bytes that will be
-    served. Returns None when the binary is missing, oversized, or changed
-    while being read.
-    """
     path = find_binary_path(binary_path)
     if path is None:
         return None
@@ -137,7 +115,6 @@ def load_binary(binary_path: Optional[str] = None) -> Optional[BinaryBlob]:
         except OSError:
             return None
         if len(data) != fst.st_size:
-            # The file is being rewritten in place; try again on the next request.
             print(f"[OTA] {path} changed while being read; not serving it this time")
             return None
         blob = BinaryBlob(
@@ -148,11 +125,6 @@ def load_binary(binary_path: Optional[str] = None) -> Optional[BinaryBlob]:
 
 
 def get_binary_info(binary_path: Optional[str] = None) -> BinaryInfo:
-    """
-    Returns (exists, mtime, sha256, size) for the OTA binary, caching the
-    (expensive) SHA-256 digest by mtime and size so repeated dashboard
-    requests don't re-hash the 6MB binary every cycle.
-    """
     blob = load_binary(binary_path)
     if blob is None:
         return BinaryInfo(False, 0.0, "", 0)
@@ -160,7 +132,6 @@ def get_binary_info(binary_path: Optional[str] = None) -> BinaryInfo:
 
 
 def parse_manifest(raw: bytes) -> ManifestInfo:
-    """Parses and structurally validates a release manifest (§1)."""
     if len(raw) > MAX_MANIFEST_SIZE:
         raise ManifestError(f"manifest is larger than {MAX_MANIFEST_SIZE} bytes")
     try:
@@ -197,22 +168,10 @@ def parse_manifest(raw: bytes) -> ManifestInfo:
 
 
 def manifest_path_for(binary_path: str) -> str:
-    """The manifest always sits next to the binary it describes."""
-    base_dir = os.path.dirname(binary_path)
-    base_name = os.path.basename(binary_path)
-    if base_name == PRIMARY_BINARY_NAME:
-        cand = os.path.join(base_dir, PRIMARY_MANIFEST_NAME)
-        if os.path.isfile(cand):
-            return cand
-    return os.path.join(base_dir, MANIFEST_NAME)
+    return os.path.join(os.path.dirname(binary_path), MANIFEST_NAME)
 
 
 def get_valid_manifest(binary_path: Optional[str] = None) -> Optional[ManifestInfo]:
-    """
-    Returns the manifest only if it is well formed AND its sha256/size match
-    the binary that /tracker-arm currently serves. Otherwise None. The result
-    is cached by the manifest's and binary's (inode, mtime, size).
-    """
     blob = load_binary(binary_path)
     if blob is None:
         return None

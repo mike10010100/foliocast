@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "feeds": {
+    "njt_rail": {
+      "type": "njt_rail",
+      "stations": [
+        { "code": "HB", "name": "Hoboken Terminal" }
+      ],
+      "limit": 6,
+      "title": "NJ Transit Rail",
+      "subtitle": "Hoboken Terminal • DepartureVision"
+    },
+    "citibike": {
+      "type": "citibike_nyc",
+      "max_stations": 6,
+      "max_walk_minutes": 15
+    },
+    "weather": {
+      "type": "open_meteo"
+    },
+    "system": {
+      "type": "system"
+    }
+  }
+}

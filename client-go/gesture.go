@@ -5,18 +5,30 @@ import (
 	"time"
 )
 
-// DesignWidth mirrors the renderer's logical layout for Kindle Paperwhite 5
+// DesignWidth mirrors the renderer's logical 800px coordinate space.
 const DesignWidth = 800
 
-// GestureDetectorConfig specifies thresholds and timing windows for gesture recognition
-type GestureDetectorConfig struct {
-	BottomBarThresholdY     int32
-	ButtonBusesThresholdX   int32
-	ButtonBikesThresholdX   int32
-	ButtonWeatherThresholdX int32
-	ButtonLightThresholdX   int32 // Backward-compatible alias for ButtonWeatherThresholdX
+// DesignHeightForPanel computes the logical design height matching the server's
+// native aspect-ratio scaling (`round(800 * LandscapeH / LandscapeW)`).
+func DesignHeightForPanel(p PanelSize) int32 {
+	if p.LandscapeW <= 0 || p.LandscapeH <= 0 {
+		return 600
+	}
+	h := int32((float64(DesignWidth)*float64(p.LandscapeH))/float64(p.LandscapeW) + 0.5)
+	if h < 200 {
+		return 480
+	}
+	return h
+}
 
-	// Brightness toggle button zone (top-right, immediately left of time & date)
+// GestureDetectorConfig specifies thresholds and timing windows for gesture recognition.
+type GestureDetectorConfig struct {
+	BottomBarThresholdY int32
+	BarStartX           int32
+	BarEndX             int32
+	BarGap              int32
+
+	// Brightness toggle button zone (top-right, left of time & date)
 	BrightnessXMin int32
 	BrightnessXMax int32
 	BrightnessYMax int32
@@ -33,42 +45,45 @@ type GestureDetectorConfig struct {
 	SingleTapDelay    time.Duration
 	InactivityTimeout time.Duration
 
-	// Transform maps raw evdev coordinates to layout/design coordinates.
-	// Injected by TrackerClient based on the detected panel geometry.
+	// Transform maps raw evdev coordinates to logical design coordinates.
 	Transform func(rawX, rawY int32) (designX, designY int32)
+	// SlotCount returns the active bottom-bar button count (N views + 1 refresh).
+	SlotCount func() int
 }
 
-// DefaultGestureConfig constructs standard layout coordinates for Kindle Paperwhite 5
+// DefaultGestureConfig constructs layout thresholds for the given logical height
+// (600 for 4:3 PW5 panels, 480 for 5:3 panels).
 func DefaultGestureConfig() GestureDetectorConfig {
+	return GestureConfigForHeight(600)
+}
+
+// GestureConfigForHeight builds panel-accurate thresholds for a logical height.
+func GestureConfigForHeight(designH int32) GestureDetectorConfig {
+	if designH < 200 {
+		designH = 600
+	}
 	return GestureDetectorConfig{
-		DoubleTapWindow:   380 * time.Millisecond,
-		SingleTapDelay:    200 * time.Millisecond,
-		InactivityTimeout: 100 * time.Millisecond,
-		DebounceDuration:  80 * time.Millisecond,
-		// Bottom button bar (design y ~= 556..590 for a 600-tall layout). Four
-		// buttons: BUSES | CITI BIKE | WEATHER | REFRESH. Column boundaries mirror
-		// draw_bottom_button_bar (start_x=20, gap=10, col_w=182).
-		BottomBarThresholdY:     556,
-		ButtonBusesThresholdX:   202,
-		ButtonBikesThresholdX:   394,
-		ButtonWeatherThresholdX: 586,
-		ButtonLightThresholdX:   586,
-		// Top-right brightness toggle button (immediately left of time & date, ~610..640, y ~16..46).
-		// Dedicated touch zone sized generously for finger taps.
-		BrightnessXMin: 580,
-		BrightnessXMax: 660,
-		BrightnessYMax: 70,
-		// Corner zones in design space.
+		DoubleTapWindow:      380 * time.Millisecond,
+		SingleTapDelay:       200 * time.Millisecond,
+		InactivityTimeout:    100 * time.Millisecond,
+		DebounceDuration:     80 * time.Millisecond,
+		BottomBarThresholdY:  designH - 50,
+		BarStartX:            20,
+		BarEndX:              DesignWidth - 20,
+		BarGap:               10,
+		BrightnessXMin:       580,
+		BrightnessXMax:       660,
+		BrightnessYMax:       70,
 		TopRightThresholdX:   660,
 		TopRightThresholdY:   120,
 		TopLeftThresholdX:    160,
 		TopLeftThresholdY:    120,
 		BottomLeftThresholdX: 160,
-		BottomLeftThresholdY: 480,
+		BottomLeftThresholdY: designH - 120,
 	}
 }
 
-// GestureDetector handles tap recognition, gesture classification, and debouncing
+// GestureDetector handles tap recognition, dynamic slot hit-testing, and debouncing.
 type GestureDetector struct {
 	cfg             GestureDetectorConfig
 	curX            int32
@@ -88,20 +103,15 @@ type GestureDetector struct {
 	OnTopRightTap   func(x, y int32)
 	OnTopLeftTap    func(x, y int32)
 	OnBottomLeftTap func(x, y int32)
-	OnBusesTap      func(x, y int32)
-	OnBikesTap      func(x, y int32)
-	OnWeatherTap    func(x, y int32)
+	OnViewSlotTap   func(slotIdx int, x, y int32)
 	OnBrightnessTap func(x, y int32)
-	OnLightTap      func(x, y int32)
 	OnRefreshTap    func(x, y int32)
 	OnLog           func(msg string)
 }
 
-// NewGestureDetector creates an initialized GestureDetector
+// NewGestureDetector creates an initialized GestureDetector.
 func NewGestureDetector(cfg GestureDetectorConfig) *GestureDetector {
-	return &GestureDetector{
-		cfg: cfg,
-	}
+	return &GestureDetector{cfg: cfg}
 }
 
 func (gd *GestureDetector) log(msg string) {
@@ -110,12 +120,37 @@ func (gd *GestureDetector) log(msg string) {
 	}
 }
 
+// bottomBarSlot maps a design-space X coordinate onto [0, totalSlots-1], matching
+// server/canvas.py draw_bottom_button_bar 1:1.
+func (gd *GestureDetector) bottomBarSlot(x int32, totalSlots int) int {
+	if totalSlots <= 1 {
+		return 0
+	}
+	startX := gd.cfg.BarStartX
+	endX := gd.cfg.BarEndX
+	if endX <= startX {
+		startX, endX = 20, DesignWidth-20
+	}
+	gap := gd.cfg.BarGap
+	totalW := endX - startX
+	colW := (totalW - int32(totalSlots-1)*gap) / int32(totalSlots)
+	if colW <= 0 {
+		return 0
+	}
+	for i := 0; i < totalSlots-1; i++ {
+		boundary := startX + int32(i+1)*colW + int32(i)*gap + gap/2
+		if x < boundary {
+			return i
+		}
+	}
+	return totalSlots - 1
+}
+
 // TriggerTap processes a completed tap at the given timestamp.
-// Gesture callbacks run outside gd.mu to avoid blocking the event pump (finding L6).
+// Callbacks always execute outside gd.mu to avoid blocking the input pump.
 func (gd *GestureDetector) TriggerTap(now time.Time) {
 	gd.mu.Lock()
 
-	// Debounce rapid duplicate trigger within threshold
 	if !gd.lastTriggerTime.IsZero() && now.Sub(gd.lastTriggerTime) < gd.cfg.DebounceDuration {
 		gd.mu.Unlock()
 		return
@@ -123,62 +158,46 @@ func (gd *GestureDetector) TriggerTap(now time.Time) {
 	gd.lastTriggerTime = now
 
 	x, y := gd.curX, gd.curY
-	var cb func(x, y int32)
 
-	// 1. Bottom Button Bar (Interactive Tactile Buttons)
+	// 1. Dynamic Bottom Button Bar (N view slots + Refresh slot)
 	if gd.cfg.BottomBarThresholdY > 0 && y >= gd.cfg.BottomBarThresholdY {
 		if gd.singleTapTimer != nil {
 			gd.singleTapTimer.Stop()
 		}
 		gd.lastTapTime = time.Time{}
 
-		weatherThreshold := gd.cfg.ButtonWeatherThresholdX
-		if weatherThreshold == 0 {
-			weatherThreshold = gd.cfg.ButtonLightThresholdX
+		totalSlots := 4
+		if gd.cfg.SlotCount != nil {
+			if n := gd.cfg.SlotCount(); n >= 1 {
+				totalSlots = n
+			}
 		}
+		slot := gd.bottomBarSlot(x, totalSlots)
+		viewSlotCb := gd.OnViewSlotTap
+		refreshCb := gd.OnRefreshTap
+		fallbackCb := gd.OnBottomLeftTap
+		gd.mu.Unlock()
 
 		switch {
-		case x < gd.cfg.ButtonBusesThresholdX:
-			if gd.OnBusesTap != nil {
-				cb = gd.OnBusesTap
-			} else if gd.OnBottomLeftTap != nil {
-				cb = gd.OnBottomLeftTap
+		case slot == totalSlots-1:
+			if refreshCb != nil {
+				refreshCb(x, y)
 			}
-		case x < gd.cfg.ButtonBikesThresholdX:
-			if gd.OnBikesTap != nil {
-				cb = gd.OnBikesTap
-			} else if gd.OnBottomLeftTap != nil {
-				cb = gd.OnBottomLeftTap
-			}
-		case x < weatherThreshold:
-			if gd.OnWeatherTap != nil {
-				cb = gd.OnWeatherTap
-			} else if gd.OnLightTap != nil {
-				cb = gd.OnLightTap
-			}
-		default:
-			if gd.OnRefreshTap != nil {
-				cb = gd.OnRefreshTap
-			}
-		}
-		gd.mu.Unlock()
-		if cb != nil {
-			cb(x, y)
+		case viewSlotCb != nil:
+			viewSlotCb(slot, x, y)
+		case fallbackCb != nil:
+			fallbackCb(x, y)
 		}
 		return
 	}
 
-	// 2. Top-Right Brightness Toggle Button Tap (Immediately Left of Time & Date)
+	// 2. Top-Right Brightness Toggle Button
 	if gd.cfg.BrightnessXMin > 0 && x >= gd.cfg.BrightnessXMin && x <= gd.cfg.BrightnessXMax && y <= gd.cfg.BrightnessYMax {
 		if gd.singleTapTimer != nil {
 			gd.singleTapTimer.Stop()
 		}
 		gd.lastTapTime = time.Time{}
-		if gd.OnBrightnessTap != nil {
-			cb = gd.OnBrightnessTap
-		} else if gd.OnLightTap != nil {
-			cb = gd.OnLightTap
-		}
+		cb := gd.OnBrightnessTap
 		gd.mu.Unlock()
 		if cb != nil {
 			cb(x, y)
@@ -186,14 +205,13 @@ func (gd *GestureDetector) TriggerTap(now time.Time) {
 		return
 	}
 
-	// 3. Corner Touch Gestures (Dedicated Action Zones)
-	// Top-Right Corner Tap -> Refresh
+	// 3. Corner Touch Zones
 	if x > gd.cfg.TopRightThresholdX && y < gd.cfg.TopRightThresholdY {
 		if gd.singleTapTimer != nil {
 			gd.singleTapTimer.Stop()
 		}
 		gd.lastTapTime = time.Time{}
-		cb = gd.OnTopRightTap
+		cb := gd.OnTopRightTap
 		gd.mu.Unlock()
 		if cb != nil {
 			cb(x, y)
@@ -201,13 +219,12 @@ func (gd *GestureDetector) TriggerTap(now time.Time) {
 		return
 	}
 
-	// Top-Left Corner Tap -> Force Immediate Refresh
 	if x < gd.cfg.TopLeftThresholdX && y < gd.cfg.TopLeftThresholdY {
 		if gd.singleTapTimer != nil {
 			gd.singleTapTimer.Stop()
 		}
 		gd.lastTapTime = time.Time{}
-		cb = gd.OnTopLeftTap
+		cb := gd.OnTopLeftTap
 		gd.mu.Unlock()
 		if cb != nil {
 			cb(x, y)
@@ -215,13 +232,12 @@ func (gd *GestureDetector) TriggerTap(now time.Time) {
 		return
 	}
 
-	// Bottom-Left Corner Tap -> Cycle View Mode (Auto -> Morning -> Evening)
 	if x < gd.cfg.BottomLeftThresholdX && y > gd.cfg.BottomLeftThresholdY {
 		if gd.singleTapTimer != nil {
 			gd.singleTapTimer.Stop()
 		}
 		gd.lastTapTime = time.Time{}
-		cb = gd.OnBottomLeftTap
+		cb := gd.OnBottomLeftTap
 		gd.mu.Unlock()
 		if cb != nil {
 			cb(x, y)
@@ -229,15 +245,15 @@ func (gd *GestureDetector) TriggerTap(now time.Time) {
 		return
 	}
 
-	// Double-Tap Check
+	// 4. Double-Tap Check
 	if !gd.lastTapTime.IsZero() {
 		sinceLast := now.Sub(gd.lastTapTime)
 		if sinceLast < gd.cfg.DoubleTapWindow && sinceLast > gd.cfg.DebounceDuration/2 {
 			if gd.singleTapTimer != nil {
 				gd.singleTapTimer.Stop()
 			}
-			gd.lastTapTime = time.Time{} // Reset after double tap
-			cb = gd.OnDoubleTap
+			gd.lastTapTime = time.Time{}
+			cb := gd.OnDoubleTap
 			gd.mu.Unlock()
 			if cb != nil {
 				cb(x, y)
@@ -247,7 +263,7 @@ func (gd *GestureDetector) TriggerTap(now time.Time) {
 	}
 	gd.lastTapTime = now
 
-	// Normal Single Tap
+	// 5. Single Tap
 	if gd.singleTapTimer != nil {
 		gd.singleTapTimer.Stop()
 	}
@@ -260,15 +276,17 @@ func (gd *GestureDetector) TriggerTap(now time.Time) {
 	gd.mu.Unlock()
 }
 
-// ProcessEvent feeds an input event into the gesture recognizer.
-// Uses per-contact tapEmitted flag to prevent double taps on hold-then-release (finding M13).
+// ProcessEvent feeds an evdev input event into the gesture detector safely.
 func (gd *GestureDetector) ProcessEvent(ev RawEventMsg) {
-	// Coordinate extraction, mapped into design space so the zone thresholds
-	// match the rendered layout.
-	if rawX, rawY, updated := ExtractCoordinates(ev, gd.rawX, gd.rawY); updated {
+	gd.mu.Lock()
+	prevRawX, prevRawY := gd.rawX, gd.rawY
+	transform := gd.cfg.Transform
+	gd.mu.Unlock()
+
+	if rawX, rawY, updated := ExtractCoordinates(ev, prevRawX, prevRawY); updated {
 		dx, dy := rawX, rawY
-		if gd.cfg.Transform != nil {
-			dx, dy = gd.cfg.Transform(rawX, rawY)
+		if transform != nil {
+			dx, dy = transform(rawX, rawY)
 		}
 		gd.mu.Lock()
 		gd.rawX = rawX
@@ -284,16 +302,14 @@ func (gd *GestureDetector) ProcessEvent(ev RawEventMsg) {
 
 	isTouchDown := (ev.EvType == EV_KEY && (ev.EvCode == BTN_TOUCH || ev.EvCode == BTN_LEFT) && ev.EvValue == 1) ||
 		(ev.EvType == EV_ABS && ev.EvCode == ABS_MT_TRACKING_ID && ev.EvValue >= 0)
-
 	isTouchRelease := IsExplicitTouchRelease(ev)
 
 	gd.mu.Lock()
-	if isTouchDown {
+	if isTouchDown || (!isTouchRelease && !gd.touchActive) {
 		gd.tapEmitted = false
 	}
 	gd.touchActive = !isTouchRelease
 
-	// Reset inactivity fallback timer
 	if gd.inactivityTimer != nil {
 		gd.inactivityTimer.Stop()
 	}
@@ -314,7 +330,6 @@ func (gd *GestureDetector) ProcessEvent(ev RawEventMsg) {
 		return
 	}
 
-	// Explicit touch release
 	shouldTrigger := !gd.tapEmitted
 	gd.tapEmitted = true
 	gd.mu.Unlock()
@@ -324,11 +339,10 @@ func (gd *GestureDetector) ProcessEvent(ev RawEventMsg) {
 	}
 }
 
-// Stop cleanly cancels any pending timers
+// Stop cancels any pending gesture timers.
 func (gd *GestureDetector) Stop() {
 	gd.mu.Lock()
 	defer gd.mu.Unlock()
-
 	if gd.inactivityTimer != nil {
 		gd.inactivityTimer.Stop()
 	}

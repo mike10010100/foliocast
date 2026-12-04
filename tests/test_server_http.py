@@ -1,1372 +1,519 @@
-"""
-Integration tests that exercise the real HTTP handlers over a loopback socket.
-The server is bound to an ephemeral port; the dashboard route is served from
-mock data so no external network calls are made.
-"""
+"""Full HTTP integration, Web UI, CRUD, and concurrency tests for server.py & web_ui.py."""
 
-import copy
-import datetime
+import concurrent.futures
 import json
 import os
-import re
-import socket
+import tempfile
 import threading
-import time
 import unittest
-import urllib.error
-import urllib.request
 from http.server import ThreadingHTTPServer
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
+
+from device_registry import get_device_registry
 
 import server
 from server import DashboardHandler
+from tests import IsolatedConfigMixin, http_get, http_request
 
 
-def _http_get(port, path, headers=None):
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}", headers=headers or {}
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status, dict(resp.headers), resp.read()
-    except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers), e.read()
-
-
-def _http(method, port, path, headers=None, body=None):
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=body,
-        headers=headers or {},
-        method=method,
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status, dict(resp.headers), resp.read()
-    except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers), e.read()
-
-
-def _auth_headers(extra=None):
-    tok = getattr(server, "CONTROL_TOKEN", "test-token-1234") or "test-token-1234"
-    hdrs = {"X-Tracker-Token": tok}
-    if extra:
-        hdrs.update(extra)
-    return hdrs
-
-
-class ServerHTTPTestBase(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls._orig_token = server.CONTROL_TOKEN
-        server.CONTROL_TOKEN = "test-token-1234"
-        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), DashboardHandler)
-        cls.port = cls.httpd.server_address[1]
-        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
-        cls.thread.start()
-
-    @classmethod
-    def tearDownClass(cls):
-        server.CONTROL_TOKEN = cls._orig_token
-        cls.httpd.shutdown()
-        cls.httpd.server_close()
-        cls.thread.join(timeout=5)
-
+class TestServerHTTPV2(IsolatedConfigMixin, unittest.TestCase):
     def setUp(self):
         super().setUp()
-        server.CONTROL_TOKEN = "test-token-1234"
-
-
-class TestHealthAndRoot(ServerHTTPTestBase):
-    def test_healthz(self):
-        status, _headers, body = _http_get(self.port, "/healthz")
-        self.assertEqual(status, 200)
-        payload = json.loads(body)
-        self.assertEqual(payload["status"], "ok")
-        self.assertEqual(payload["version"], server.SERVER_VERSION)
-        self.assertIn("stopped", payload)
-
-    def test_root_html(self):
-        status, headers, body = _http_get(self.port, "/")
-        self.assertEqual(status, 200)
-        self.assertIn("text/html", headers.get("Content-Type", ""))
-        self.assertIn(b"Dashboard", body)
-
-    def test_root_html_does_not_leak_control_token(self):
-        original = server.CONTROL_TOKEN
-        server.CONTROL_TOKEN = "s3cret"
-        try:
-            status, headers, body = _http_get(self.port, "/")
-            self.assertEqual(status, 200)
-            self.assertNotIn(b"s3cret", body)
-            self.assertIn("Content-Security-Policy", headers)
-            self.assertIn("nonce-", headers["Content-Security-Policy"])
-        finally:
-            server.CONTROL_TOKEN = original
-
-    def test_unknown_path_404(self):
-        status, _headers, _body = _http_get(self.port, "/does-not-exist")
-        self.assertEqual(status, 404)
-
-    def test_head_request(self):
-        status, _headers, _body = _http(method="HEAD", port=self.port, path="/healthz")
-        self.assertEqual(status, 200)
-
-
-class TestDiagnosticsEndpoints(ServerHTTPTestBase):
-    def setUp(self):
-        super().setUp()
-        with server._diag_lock:
-            server._last_diagnostics["text"] = ""
-            server._last_diagnostics["time"] = 0.0
-            server._diag_requested = ""
+        self._orig_token = server.CONTROL_TOKEN
+        server.CONTROL_TOKEN = "http-test-tok"
+        server.invalidate_render_cache()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), DashboardHandler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
 
     def tearDown(self):
-        with server._diag_lock:
-            server._last_diagnostics["text"] = ""
-            server._diag_requested = ""
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+        server.CONTROL_TOKEN = self._orig_token
+        server.invalidate_render_cache()
         super().tearDown()
 
-    def test_get_diag_404_before_upload(self):
-        status, _headers, _body = _http_get(self.port, "/diag")
-        self.assertEqual(status, 403)
-        status, _headers, _body = _http_get(self.port, "/diag", headers=_auth_headers())
-        self.assertEqual(status, 404)
+    def _auth_hdrs(self, extra=None):
+        h = {"X-FolioCast-Token": "http-test-tok", "Content-Type": "application/json"}
+        if extra:
+            h.update(extra)
+        return h
 
-    def test_parse_diag_battery(self):
-        cases = [
-            ("battery_level=83 charging=true", 83, True),
-            ("battery_level=42 charging=false", 42, False),
-            ("no battery here", None, None),
-            ("battery_level=-1 charging=false", None, None),
-        ]
-        for text, exp_level, exp_charging in cases:
-            with self.subTest(text=text):
-                res = server.parse_diag_battery(text)
-                self.assertEqual(res, (exp_level, exp_charging))
-                self.assertEqual(res.level, exp_level)
-                self.assertEqual(res.charging, exp_charging)
-
-    def test_post_diag_extracts_and_exposes_battery(self):
-        body = (
-            b"--- Kindle Diagnostics ---\nbattery_level=87 charging=true\nfw=5.16.21\n"
+    def test_helpers_token_and_diag_parsers(self):
+        self.assertEqual(
+            server.parse_diag_battery("battery_level=72 charging=true"), (72, True)
         )
-        status, _headers, _body = _http(
-            method="POST", port=self.port, path="/diag", body=body
+        self.assertEqual(
+            server.parse_diag_battery("battery_level=45 charging=false"), (45, False)
         )
-        self.assertEqual(status, 200)
-        self.assertEqual(server._last_diagnostics["battery"], 87)
-        self.assertEqual(server._last_diagnostics["charging"], True)
-
-    def test_post_then_get_diag(self):
-        body = b"sample diagnostics payload"
-        _http(method="POST", port=self.port, path="/diag", body=body)
-        status, headers, text = _http_get(self.port, "/diag", headers=_auth_headers())
-        self.assertEqual(status, 200)
-        self.assertEqual(headers.get("Content-Type"), "text/plain; charset=utf-8")
-        self.assertIn(b"sample diagnostics payload", text)
-
-    def test_diag_request_flagged_and_consumed_by_dashboard(self):
-        status, _headers, _body = _http(
-            method="POST",
-            port=self.port,
-            path="/diag/request",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=b'{"level": "1"}',
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(server._diag_requested, "1")
-
-        status, headers, _body = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Mode": "resident"},
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(headers.get("X-Tracker-Diag"), "1")
-        self.assertEqual(server._diag_requested, "")
-
-        status, headers, _body = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Mode": "resident"},
-        )
-        self.assertNotIn("X-Tracker-Diag", headers)
-
-    def test_web_request_does_not_consume_diag_flag(self):
-        _http(
-            method="POST",
-            port=self.port,
-            path="/diag/request",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=b'{"level": "1"}',
-        )
-        self.assertEqual(server._diag_requested, "1")
-
-        # Neither standard browser preview nor PW5 full-res browser preview
-        # (?kindle=pw5&rotate=0, as embedded by Web UI) may pop queued commands.
-        status, headers, _body = _http_get(self.port, "/dashboard.png?mock=1")
-        self.assertEqual(status, 200)
-        self.assertNotIn("X-Tracker-Diag", headers)
-        self.assertEqual(server._diag_requested, "1")
-
-        status_pw5, headers_pw5, _body = _http_get(
-            self.port, "/dashboard.png?mock=1&kindle=pw5&rotate=0"
-        )
-        self.assertEqual(status_pw5, 200)
-        self.assertNotIn("X-Tracker-Diag", headers_pw5)
-        self.assertEqual(server._diag_requested, "1")
-
-    def test_diag_full_request_forwarded(self):
-        _http(
-            method="POST",
-            port=self.port,
-            path="/diag/request",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=b'{"level": "full"}',
-        )
-        self.assertEqual(server._diag_requested, "full")
-        _status, headers, _body = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Mode": "resident"},
-        )
-        self.assertEqual(headers.get("X-Tracker-Diag"), "full")
-        self.assertEqual(server._diag_requested, "")
-
-    def test_diag_flag_also_sent_on_304(self):
-        _status, headers, _body = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Mode": "resident"},
-        )
-        etag = headers.get("ETag")
-        self.assertTrue(etag)
-
-        _http(
-            method="POST",
-            port=self.port,
-            path="/diag/request",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=b'{"level": "1"}',
-        )
-        self.assertEqual(server._diag_requested, "1")
-
-        status, headers, _body = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"If-None-Match": etag, "X-Tracker-Mode": "resident"},
-        )
-        self.assertEqual(status, 304)
-        self.assertEqual(headers.get("X-Tracker-Diag"), "1")
-        self.assertIn("X-Kindle-Brightness", headers)
-        self.assertIn("X-Kindle-Warmth", headers)
-        self.assertEqual(server._diag_requested, "")
-
-
-class TestRunModeEndpoint(ServerHTTPTestBase):
-    def setUp(self):
-        super().setUp()
-        with server._diag_lock:
-            server._mode_requested = ""
-
-    def tearDown(self):
-        with server._diag_lock:
-            server._mode_requested = ""
-        super().tearDown()
-
-    def test_mode_get_reports_valid_and_pending(self):
-        status, headers, body = _http_get(self.port, "/mode", headers=_auth_headers())
-        self.assertEqual(status, 200)
-        self.assertEqual(headers.get("Content-Type"), "application/json")
-        data = json.loads(body)
-        self.assertEqual(data["pending"], "")
-        self.assertIn("resident", data["valid"])
-        self.assertIn("oneshot", data["valid"])
-        self.assertIn("sleep", data["valid"])
-        self.assertIn("sleep-suspend", data["valid"])
-
-    def test_mode_set_and_forwarded_on_kindle_poll(self):
-        status, _, _ = _http(
-            method="POST",
-            port=self.port,
-            path="/mode",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=b'{"set": "sleep"}',
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(server._mode_requested, "sleep")
-
-        _status, headers_web, _ = _http_get(self.port, "/dashboard.png?mock=1")
-        self.assertNotIn("X-Tracker-Mode", headers_web)
-
-        _status, headers_k, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Mode": "oneshot"},
-        )
-        self.assertEqual(headers_k.get("X-Tracker-Mode"), "sleep")
-
-    def test_mode_is_sticky_across_client_restarts(self):
-        _http(
-            method="POST",
-            port=self.port,
-            path="/mode",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=b'{"set": "sleep"}',
+        self.assertEqual(server.parse_diag_battery("no battery"), (None, None))
+        self.assertEqual(
+            server.parse_diag_versions(
+                "=== DIAGNOSTICS v2.0.0 ===\n  /etc/prettyversion.txt:\n    Kindle 5.16.2"
+            ),
+            ("2.0.0", "Kindle 5.16.2"),
         )
 
-        _s, h1, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Mode": "oneshot"},
-        )
-        self.assertEqual(h1.get("X-Tracker-Mode"), "sleep")
-
-        _s, h2, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Mode": "sleep"},
-        )
-        self.assertNotIn("X-Tracker-Mode", h2)
-
-        _s, h3, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Mode": "oneshot"},
-        )
-        self.assertEqual(h3.get("X-Tracker-Mode"), "sleep")
-        self.assertEqual(server._mode_requested, "sleep")
-
-    def test_mode_invalid_value_ignored(self):
-        status, _headers, body = _http(
-            method="POST",
-            port=self.port,
-            path="/mode",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=b'{"set": "bogus"}',
-        )
-        self.assertEqual(status, 200)
-        data = json.loads(body)
-        self.assertEqual(data["pending"], "")
-
-    def test_mode_accepts_sleep_suspend(self):
-        status, _, _ = _http(
-            method="POST",
-            port=self.port,
-            path="/mode",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=b'{"set": "sleep-suspend"}',
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(server._mode_requested, "sleep-suspend")
-
-    def test_action_queued_and_forwarded_to_kindle(self):
-        with server._diag_lock:
-            server._device_action = ""
-
-        status, _headers, body = _http(
-            method="POST",
-            port=self.port,
-            path="/action",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=b'{"do": "disable-ads"}',
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(server._device_action, "disable-ads")
-
-        _s, hw, _ = _http_get(self.port, "/dashboard.png?mock=1")
-        self.assertNotIn("X-Tracker-Action", hw)
-
-        # Browser PW5 preview must NOT pop queued device actions either.
-        _s, hw_pw5, _ = _http_get(
-            self.port, "/dashboard.png?mock=1&kindle=pw5&rotate=0"
-        )
-        self.assertNotIn("X-Tracker-Action", hw_pw5)
-        self.assertEqual(server._device_action, "disable-ads")
-
-        _s, hk, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Mode": "resident"},
-        )
-        self.assertEqual(hk.get("X-Tracker-Action"), "disable-ads")
-        self.assertEqual(server._device_action, "")
-
-        _s, hk2, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Mode": "resident"},
-        )
-        self.assertNotIn("X-Tracker-Action", hk2)
-
-    def test_mode_forwarded_on_304(self):
-        _s, h, _ = _http_get(self.port, "/dashboard.png?mock=1&kindle=pw5")
-        etag = h.get("ETag")
-
-        _http(
-            method="POST",
-            port=self.port,
-            path="/mode",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=b'{"set": "oneshot"}',
-        )
-
-        s304, h304, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"If-None-Match": etag, "X-Tracker-Mode": "sleep"},
-        )
-        self.assertEqual(s304, 304)
-        self.assertEqual(h304.get("X-Tracker-Mode"), "oneshot")
-
-
-class TestKeepAlive(ServerHTTPTestBase):
-    def test_multiple_requests_on_one_connection(self):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(5)
-        s.connect(("127.0.0.1", self.port))
-        try:
-            for _ in range(3):
-                req = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
-                s.sendall(req)
-
-                buf = b""
-                while b"\r\n\r\n" not in buf:
-                    chunk = s.recv(1024)
-                    self.assertTrue(chunk, "connection closed prematurely by server")
-                    buf += chunk
-                header_part, rest = buf.split(b"\r\n\r\n", 1)
-
-                content_length = 0
-                for line in header_part.decode().split("\r\n"):
-                    if line.lower().startswith("content-length:"):
-                        content_length = int(line.split(":", 1)[1].strip())
-
-                while len(rest) < content_length:
-                    rest += s.recv(1024)
-
-                payload = json.loads(rest[:content_length].decode())
-                self.assertEqual(payload["status"], "ok")
-        finally:
-            s.close()
-
-    def test_head_has_no_body_and_keeps_connection_usable(self):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(5)
-        s.connect(("127.0.0.1", self.port))
-        try:
-            req = b"HEAD /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
-            s.sendall(req)
-            buf = b""
-            while b"\r\n\r\n" not in buf:
-                chunk = s.recv(1024)
-                self.assertTrue(chunk)
-                buf += chunk
-            header_part, rest = buf.split(b"\r\n\r\n", 1)
-            self.assertEqual(rest, b"")
-            self.assertIn(b"200 OK", header_part)
-
-            req2 = (
-                b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-            )
-            s.sendall(req2)
-            buf2 = b""
-            while True:
-                chunk = s.recv(1024)
-                if not chunk:
-                    break
-                buf2 += chunk
-            self.assertIn(b"200 OK", buf2)
-            self.assertIn(b'"status": "ok"', buf2)
-        finally:
-            s.close()
-
-
-class TestLogEndpoint(ServerHTTPTestBase):
-    def test_post_log_returns_200(self):
-        status, _headers, _body = _http(
-            method="POST", port=self.port, path="/log", body=b"hello from kindle\n"
-        )
-        self.assertEqual(status, 200)
-
-    def test_post_unknown_path_404(self):
-        status, _headers, _body = _http(
-            method="POST", port=self.port, path="/nonexistent", body=b"xyz"
-        )
-        self.assertEqual(status, 404)
-
-    def test_get_log_with_query(self):
-        status, _headers, _body = _http_get(self.port, "/log?msg=test-message")
-        self.assertIn(status, (404, 405))
-
-
-class TestControlEndpoints(ServerHTTPTestBase):
-    def setUp(self):
-        super().setUp()
-        server.tracker_stopped = False
-        server.CONTROL_TOKEN = "test-token"
-
-    def tearDown(self):
-        server.tracker_stopped = False
-        server.CONTROL_TOKEN = ""
-        super().tearDown()
-
-    def test_stop_then_resume_from_loopback(self):
-        tok = "control123"
-        server.CONTROL_TOKEN = tok
-        status, _headers, body = _http(
-            "POST", self.port, "/stop", headers={"X-Tracker-Token": tok}
-        )
-        self.assertEqual(status, 200)
-        self.assertTrue(server.tracker_stopped)
-        self.assertIn(b"stopped", body)
-
-        status, _headers, _body = _http_get(self.port, "/dashboard.png?mock=1")
-        self.assertEqual(status, 205)
-
-        status, _headers, _body = _http(
-            "POST", self.port, "/resume", headers={"X-Tracker-Token": tok}
-        )
-        self.assertEqual(status, 200)
-        self.assertFalse(server.tracker_stopped)
-
-    def test_start_alias_resumes(self):
-        server.tracker_stopped = True
-        tok = "control123"
-        server.CONTROL_TOKEN = tok
-        status, _headers, _body = _http(
-            "POST", self.port, "/start", headers={"X-Tracker-Token": tok}
-        )
-        self.assertEqual(status, 200)
-        self.assertFalse(server.tracker_stopped)
-
-    def test_stop_denied_with_token_configured_and_wrong_token(self):
-        server.CONTROL_TOKEN = "topsecret"
-        status, _headers, body = _http(
-            "POST", self.port, "/stop", headers={"X-Tracker-Token": "wrong"}
-        )
-        self.assertEqual(status, 403)
-        self.assertFalse(server.tracker_stopped)
-        self.assertIn(b"Forbidden", body)
-
-    def test_stop_denied_via_get(self):
-        server.CONTROL_TOKEN = "topsecret"
-        status, _headers, _body = _http_get(
-            self.port, "/stop", headers={"X-Tracker-Token": "topsecret"}
-        )
-        self.assertEqual(status, 405)
-
-    def test_stop_allowed_with_correct_header_token(self):
-        server.CONTROL_TOKEN = "topsecret"
-        status, _headers, _body = _http(
-            "POST", self.port, "/stop", headers={"X-Tracker-Token": "topsecret"}
-        )
-        self.assertEqual(status, 200)
-        self.assertTrue(server.tracker_stopped)
-
-    def test_resume_denied_without_token(self):
-        server.tracker_stopped = True
-        server.CONTROL_TOKEN = "topsecret"
-        status, _headers, _body = _http("POST", self.port, "/resume")
-        self.assertEqual(status, 403)
-        self.assertTrue(server.tracker_stopped)
-
-    def test_token_links_present_when_stopped_and_configured(self):
-        server.CONTROL_TOKEN = "topsecret"
-        server.tracker_stopped = True
-        status, _headers, body = _http_get(self.port, "/")
-        self.assertEqual(status, 200)
-        self.assertIn(b"STOPPED", body)
-        self.assertNotIn(b"topsecret", body)
-
-
-class TestForbiddenResponse(unittest.TestCase):
-    def test_send_forbidden_renders_403(self):
-        class FakeHandler:
-            command = "GET"
-            sent_headers = {}
-
-            def send_response(self, code):
-                self.code = code
-
-            def send_header(self, k, v):
-                self.sent_headers[k] = v
-
-            def end_headers(self):
-                pass
-
-            class Out:
-                def __init__(self):
-                    self.data = b""
-
-                def write(self, b):
-                    self.data += b
-
-            def __init__(self):
-                self.wfile = self.Out()
-
-        h = FakeHandler()
-        DashboardHandler._send_forbidden(h)
-        self.assertEqual(h.code, 403)
-        self.assertIn("text/html", h.sent_headers["Content-Type"])
-        self.assertIn(b"403 Forbidden", h.wfile.data)
-
-
-class TestServerCoverageAdditions(ServerHTTPTestBase):
-    def test_warm_up_gtfs(self):
-        mock_gtfs = MagicMock()
-        orig = server.gtfs_tracker
-        try:
-            server.gtfs_tracker = mock_gtfs
-            server.warm_up_gtfs()
-            mock_gtfs.ensure_index.assert_called_once()
-
-            mock_gtfs.ensure_index.side_effect = Exception("warmup failed")
-            server.warm_up_gtfs()
-        finally:
-            server.gtfs_tracker = orig
-
-    def test_get_fresh_dashboard_image_cached(self):
-        img1 = server.get_fresh_dashboard_image(use_mock=True, width=800, height=480)
-        img2 = server.get_fresh_dashboard_image(use_mock=True, width=800, height=480)
-        self.assertIsNotNone(img1)
-        self.assertIsNotNone(img2)
-
-    def test_parse_hour_env_invalid(self):
-        with patch.dict("os.environ", {"TEST_INVALID_HOUR": "not-a-float"}):
-            self.assertEqual(server._parse_hour_env("TEST_INVALID_HOUR", 8.5), 8.5)
-
-    def test_is_overnight_hours_ordered(self):
-        import schedule
-        from state_machine import ConfigStore
-
-        store = ConfigStore(
-            path="",
-            env={"OVERNIGHT_START": "1.0", "OVERNIGHT_END": "5.0"},
-            log=lambda *_: None,
-        )
-        with patch.object(schedule, "STORE", store):
-            dt_in = datetime.datetime(2026, 10, 10, 3, 0)
-            dt_out = datetime.datetime(2026, 10, 10, 6, 0)
-            self.assertTrue(server.is_overnight_hours(dt_in))
-            self.assertFalse(server.is_overnight_hours(dt_out))
-
-    def test_get_presentation_force_fast_poll(self):
-        import schedule
-        from state_machine import ConfigStore
-
-        store = ConfigStore(path="", env={"FORCE_FAST_POLL": "1"}, log=lambda *_: None)
-        with patch.object(schedule, "STORE", store):
-            self.assertEqual(server.get_presentation(), "interactive")
-
-    def test_action_endpoint_without_do(self):
-        status, _headers, body = _http_get(
-            self.port, "/action", headers=_auth_headers()
-        )
-        self.assertEqual(status, 200)
-        data = json.loads(body)
-        self.assertIn("pending", data)
-
-    def test_tracker_arm_head_request(self):
-        cand1 = os.path.join(os.path.dirname(server.__file__), "tracker-arm")
-        cand2 = os.path.join(os.path.dirname(server.__file__), "..", "tracker-arm")
-        binary = (
-            cand1
-            if os.path.exists(cand1)
-            else (cand2 if os.path.exists(cand2) else cand1)
-        )
-        created = False
-        if not os.path.exists(binary):
-            with open(binary, "wb") as f:
-                f.write(b"FAKEARM" * 100)
-            created = True
-        try:
-            status, headers, body = _http("HEAD", self.port, "/tracker-arm")
-            self.assertEqual(status, 200)
-            self.assertEqual(len(body), 0)
-            self.assertIn("X-Tracker-Version", headers)
-        finally:
-            if created and os.path.exists(binary):
-                os.remove(binary)
-
-    def test_dashboard_304_with_action_header(self):
-        status, headers, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Mode": "resident"},
-        )
-        self.assertEqual(status, 200)
-        etag = headers.get("ETag")
-        self.assertIsNotNone(etag)
-
-        with server._diag_lock:
-            server._device_action = "disable-ads"
-        try:
-            status_304, headers_304, _ = _http_get(
-                self.port,
-                "/dashboard.png?mock=1&kindle=pw5",
-                headers={"If-None-Match": etag, "X-Tracker-Mode": "resident"},
-            )
-            self.assertEqual(status_304, 304)
-            self.assertEqual(headers_304.get("X-Tracker-Action"), "disable-ads")
-            self.assertIn("X-Kindle-Brightness", headers_304)
-            self.assertIn("X-Kindle-Warmth", headers_304)
-        finally:
-            with server._diag_lock:
-                server._device_action = ""
-
-    def test_get_devices_uses_active_poll_interval_for_online_status(self):
-        import time as _time
-
-        from device_registry import get_device_registry
-
-        reg = get_device_registry()
-        rec = reg.get_or_register("overnight-kindle", remote_ip="192.168.1.99")
-        # Seen 300s ago: offline under 60s peak interval, online under 600s offpeak.
-        rec.last_seen = _time.time() - 300.0
-        with patch("server.get_target_poll_interval", return_value=600):
-            status, _headers, body = _http(
-                "GET", self.port, "/devices", headers=_auth_headers()
-            )
-        self.assertEqual(status, 200)
-        devices = json.loads(body)["devices"]
-        match = next(d for d in devices if d["client_id"] == "overnight-kindle")
-        self.assertTrue(match["online"])
-        self.assertEqual(match["status"], "online")
-
-    def test_send_forbidden_on_head(self):
-        with patch("server.check_control_auth", return_value=False):
-            status, _headers, body = _http("HEAD", self.port, "/mode")
-            self.assertEqual(status, 403)
-            self.assertEqual(len(body), 0)
-
-    def test_get_devices_requires_auth(self):
-        status_unauth, _, _ = _http("GET", self.port, "/devices")
-        self.assertEqual(status_unauth, 403)
-
-        status_auth, headers, body = _http(
-            "GET", self.port, "/devices", headers=_auth_headers()
-        )
-        self.assertEqual(status_auth, 200)
-        self.assertEqual(headers.get("Content-Type"), "application/json")
-        data = json.loads(body.decode("utf-8"))
-        self.assertIn("devices", data)
-
-    def test_post_log_and_diag_read_errors(self):
-        handler = DashboardHandler.__new__(DashboardHandler)
-        handler.command = "POST"
-        handler.path = "/log"
-        handler.headers = {"Content-Length": "10"}
-        mock_rfile = MagicMock()
-        mock_rfile.read.side_effect = OSError("socket closed")
-        handler.rfile = mock_rfile
-        handler._send_empty = MagicMock()
-
-        handler.do_POST()
-        handler._send_empty.assert_called_with(400)
-
-        handler.path = "/diag"
-        handler._send_empty.reset_mock()
-        handler.do_POST()
-        handler._send_empty.assert_called_with(400)
-
-    def test_get_fresh_data_live_gtfs_exception_fallback(self):
-        mock_gtfs = MagicMock()
-        mock_gtfs.get_upcoming.side_effect = Exception("GTFS failure")
-        mock_njt = MagicMock()
-        mock_njt.get_arrivals_with_status.return_value = ("ok", [])
-        mock_snap = MagicMock()
-        mock_snap.status = "ok"
-        mock_snap.stations = [
-            {
-                "name": "Mock Station",
-                "ebikes": 2,
-                "classic": 1,
-                "docks": 5,
-                "walk_min": 2,
-                "is_offline": False,
-            }
-        ]
-        mock_cb = MagicMock()
-        mock_cb.get_snapshot.return_value = mock_snap
-        mock_cb.get_mock_data.return_value = []
-        orig_gtfs = server.gtfs_tracker
-        orig_njt = server.tracker
-        orig_cb = server.cb_tracker
-
-        with server._data_lock:
-            orig_cache = copy.deepcopy(server._data_cache)
-
-        orig_connect = socket.socket.connect
-
-        def hermetic_connect(sock, address):
-            if sock.type == socket.SOCK_STREAM and address[0] not in (
-                "127.0.0.1",
-                "localhost",
-                "::1",
+        with patch.dict("os.environ", {"FOLIOCAST_CONTROL_TOKEN": "env-tok-1"}):
+            self.assertEqual(server.init_control_token(), "env-tok-1")
+        with tempfile.TemporaryDirectory() as td:
+            with patch.dict(
+                "os.environ", {"FOLIOCAST_CONTROL_TOKEN": "", "CACHE_DIR": td}
             ):
-                raise AssertionError(
-                    f"Hermetic isolation violation: outbound WAN connection attempted to {address}"
-                )
-            return orig_connect(sock, address)
+                tok1 = server.init_control_token()
+                tok2 = server.init_control_token()
+                self.assertEqual(tok1, tok2)
+                self.assertTrue(os.path.exists(os.path.join(td, "control_token")))
 
-        try:
-            server.gtfs_tracker = mock_gtfs
-            server.tracker = mock_njt
-            server.cb_tracker = mock_cb
-            with server._data_lock:
-                server._data_cache["time"] = 0
-            with patch.object(socket.socket, "connect", hermetic_connect):
-                stops, status, cb_data = server.get_fresh_data(use_mock=False)
-            mock_njt.get_arrivals_with_status.assert_called()
-            mock_cb.get_snapshot.assert_called_once()
-            self.assertEqual(cb_data, mock_snap.stations)
-        finally:
-            server.gtfs_tracker = orig_gtfs
-            server.tracker = orig_njt
-            server.cb_tracker = orig_cb
-            with server._data_lock:
-                server._data_cache.clear()
-                server._data_cache.update(orig_cache)
+    def test_web_ui_and_healthz_and_404s(self):
+        st, hdrs, body = http_get(self.port, "/")
+        self.assertEqual(st, 200)
+        html = body.decode("utf-8")
+        self.assertIn("FolioCast", html)
+        self.assertIn("X-FolioCast-Token", html)
+        self.assertIn("Content-Security-Policy", hdrs)
 
+        st_h, _, body_h = http_get(self.port, "/healthz")
+        self.assertEqual(st_h, 200)
+        hz = json.loads(body_h)
+        self.assertEqual(hz["status"], "ok")
+        self.assertEqual(hz["service"], "foliocast")
 
-class TestMultiDeviceWebInterface(ServerHTTPTestBase):
-    def setUp(self):
-        super().setUp()
-        server.get_device_registry().clear()
-        with server._diag_lock:
-            server._device_action = ""
-            server._diag_requested = ""
-            server._mode_requested = ""
-            server._last_diagnostics = {
-                "text": "",
-                "time": 0.0,
-                "battery": None,
-                "charging": None,
+        self.assertEqual(http_get(self.port, "/unknown-route")[0], 404)
+        self.assertEqual(
+            http_request("POST", self.port, "/unknown-route", body=b"{}")[0], 404
+        )
+        self.assertEqual(http_request("DELETE", self.port, "/unknown-route")[0], 404)
+
+        # Unauthorized 403 checks across all control endpoints
+        for method, path, payload in (
+            ("GET", "/devices", None),
+            ("GET", "/mode", None),
+            ("GET", "/action", None),
+            ("GET", "/diag", None),
+            ("DELETE", "/api/feeds/weather", None),
+            ("POST", "/api/site", b"{}"),
+            ("POST", "/api/feeds", b"{}"),
+            ("POST", "/mode", b'{"mode":"sleep"}'),
+            ("POST", "/action", b'{"action":"restart"}'),
+            ("POST", "/diag/request", b'{"level":"1"}'),
+            ("POST", "/diag/probe", b'{"probe":"probe-lipc"}'),
+            ("POST", "/schedule", b'{"action":"reset"}'),
+            ("POST", "/dashboards", b"{}"),
+        ):
+            st_u, _, _ = http_request(method, self.port, path, body=payload)
+            self.assertEqual(st_u, 403, f"expected 403 for {method} {path}")
+
+        # Missing diagnostics / binary / manifest -> 404
+        self.assertEqual(
+            http_get(self.port, "/diag", headers=self._auth_hdrs())[0], 404
+        )
+        with patch("server.get_valid_manifest", return_value=None):
+            self.assertEqual(http_get(self.port, "/foliocast-arm.manifest")[0], 404)
+        with patch("server.load_binary", return_value=None):
+            self.assertEqual(http_get(self.port, "/foliocast-arm")[0], 404)
+
+    def test_site_feeds_schedule_and_dashboards_crud(self):
+        # GET /api/site
+        st, _, body = http_get(self.port, "/api/site")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["site"]["version"], 2)
+
+        # POST /api/site (update to Zürich metric, then reset)
+        zu_payload = json.dumps(
+            {
+                "version": 2,
+                "name": "Zürich HB",
+                "city": "Zürich",
+                "state": "",
+                "country": "CH",
+                "latitude": 47.3779,
+                "longitude": 8.5402,
+                "timezone": "Europe/Zurich",
+                "units": "metric",
             }
-
-    def test_fleet_overview_empty_registry(self):
-        status, headers, body = _http_get(self.port, "/")
-        self.assertEqual(status, 200)
-        self.assertIn("text/html", headers.get("Content-Type", ""))
-        body_text = body.decode("utf-8")
-        self.assertIn("Fleet Overview:", body_text)
-        self.assertIn("Total: <strong>0</strong>", body_text)
-        self.assertIn("Online: <strong>0</strong>", body_text)
-        self.assertIn("Offline: <strong>0</strong>", body_text)
-        self.assertIn("No registered devices", body_text)
-        self.assertIn("Broadcast Controls:", body_text)
-
-    def test_fleet_overview_multi_device_rendering(self):
-        registry = server.get_device_registry()
-        # Device 1: online, 85% battery, charging, v1.2 / 5.14, resident mode
-        registry.update_telemetry(
-            client_id="kindle-dev-001",
-            remote_ip="192.168.1.101",
-            battery=85.0,
-            charging=True,
-            client_mode="resident",
-            client_version="v1.2",
-            firmware_version="5.14.2",
+        ).encode("utf-8")
+        st_p, _, body_p = http_request(
+            "POST", self.port, "/api/site", headers=self._auth_hdrs(), body=zu_payload
         )
-        # Device 2: offline (seen 1 day ago), 15% battery, not charging, v1.0 / 5.12, sleep mode with target oneshot
-        d2 = registry.update_telemetry(
-            client_id="kindle-dev-002",
-            remote_ip="192.168.1.102",
-            battery=15.0,
-            charging=False,
-            client_mode="sleep",
-            client_version="v1.0",
-            firmware_version="5.12.1",
+        self.assertEqual(st_p, 200)
+        self.assertEqual(json.loads(body_p)["site"]["city"], "Zürich")
+
+        st_srst, _, _ = http_request(
+            "POST",
+            self.port,
+            "/api/site",
+            headers=self._auth_hdrs(),
+            body=b'{"action":"reset"}',
         )
-        d2.last_seen = time.time() - 86400.0
-        registry.set_mode("kindle-dev-002", "oneshot")
+        self.assertEqual(st_srst, 200)
 
-        status, headers, body = _http_get(self.port, "/")
-        self.assertEqual(status, 200)
-        body_text = body.decode("utf-8")
-
-        # Summary
-        self.assertIn("Total: <strong>2</strong>", body_text)
-        self.assertIn("Online: <strong>1</strong>", body_text)
-        self.assertIn("Offline: <strong>1</strong>", body_text)
-
-        # Device 1 fields
-        self.assertIn("ONLINE", body_text)
-        self.assertIn("kindle-dev-001", body_text)
-        self.assertIn("192.168.1.101", body_text)
-        self.assertIn("⚡ 85%", body_text)
-        self.assertIn("v1.2 / 5.14.2", body_text)
-        self.assertIn('data-client-id="kindle-dev-001"', body_text)
-
-        # Device 2 fields
-        self.assertIn("OFFLINE", body_text)
-        self.assertIn("kindle-dev-002", body_text)
-        self.assertIn("192.168.1.102", body_text)
-        self.assertIn("15%", body_text)
-        self.assertNotIn("⚡ 15%", body_text)
-        self.assertIn("v1.0 / 5.12.1", body_text)
-        self.assertIn("target: oneshot", body_text)
-        self.assertIn('data-client-id="kindle-dev-002"', body_text)
-
-        # Controls
-        self.assertIn("broadcastActionBtn", body_text)
-        self.assertIn("broadcastDiagBtn", body_text)
-        self.assertIn("broadcastModeBtn", body_text)
-        self.assertIn("device-action-select", body_text)
-        self.assertIn("device-diag-select", body_text)
-        self.assertIn("device-mode-select", body_text)
-
-    def test_fleet_overview_xss_escaping(self):
-        registry = server.get_device_registry()
-        # Direct injection into fields
-        dev = registry.get_or_register("xss_safe_dev")
-        dev.remote_ip = "<script>alert('ip-xss')</script>"
-        dev.client_version = "v<script>alert('ver-xss')</script>"
-        dev.firmware_version = "<img src=x onerror=alert('fw-xss')>"
-        dev.client_mode = "<b>bold</b>"
-        dev.target_mode = "<i>italic</i>"
-        dev.last_seen = time.time()
-
-        status, _, body = _http_get(self.port, "/")
-        self.assertEqual(status, 200)
-        body_text = body.decode("utf-8")
-
-        # Unescaped XSS payloads must NOT be present
-        self.assertNotIn("<script>alert('ip-xss')</script>", body_text)
-        self.assertNotIn("<script>alert('ver-xss')</script>", body_text)
-        self.assertNotIn("<img src=x onerror=alert('fw-xss')>", body_text)
-        self.assertNotIn("<b>bold</b>", body_text)
-        self.assertNotIn("<i>italic</i>", body_text)
-
-        # Escaped versions MUST be present
-        self.assertIn(
-            "&lt;script&gt;alert(&#x27;ip-xss&#x27;)&lt;/script&gt;", body_text
+        # Invalid JSON & invalid config -> 400
+        self.assertEqual(
+            http_request(
+                "POST", self.port, "/api/site", headers=self._auth_hdrs(), body=b"{bad"
+            )[0],
+            400,
         )
-        self.assertIn("&lt;img src=x onerror=alert(&#x27;fw-xss&#x27;)&gt;", body_text)
-
-    def test_existing_dashboard_functionality_operational(self):
-        # Default view
-        status, _, body = _http_get(self.port, "/")
-        self.assertEqual(status, 200)
-        self.assertIn(
-            b'<img src="/dashboard.png?kindle=pw5&amp;rotate=0&amp;view=auto&amp;t=',
-            body,
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/api/site",
+                headers=self._auth_hdrs(),
+                body=b'{"latitude": 999}',
+            )[0],
+            400,
         )
-        self.assertIn(b'Status: <span style="color:#51cf66;">ACTIVE</span>', body)
-        self.assertIn(b"Auto (AM Citi / PM Bus)", body)
-        self.assertIn(b"Morning (Citi Bike Hero)", body)
-        self.assertIn(b"Evening (Bus Hero)", body)
-        self.assertIn(b"Standard (800x480)", body)
-        self.assertIn(b"Kindle PW5 (Rotated 90\xc2\xb0)", body)
-        self.assertIn(b"Kindle PW5 Native (1648x1236)", body)
-
-        # View switcher parameter propagation
-        status_m, _, body_m = _http_get(self.port, "/?view=morning")
-        self.assertEqual(status_m, 200)
-        self.assertIn(
-            b'<img src="/dashboard.png?kindle=pw5&amp;rotate=0&amp;view=morning&amp;t=',
-            body_m,
+        self.assertEqual(
+            http_request(
+                "POST", self.port, "/api/site", headers=self._auth_hdrs(), body=b"[]"
+            )[0],
+            400,
         )
 
-        status_e, _, body_e = _http_get(self.port, "/index.html?view=evening")
-        self.assertEqual(status_e, 200)
-        self.assertIn(
-            b'<img src="/dashboard.png?kindle=pw5&amp;rotate=0&amp;view=evening&amp;t=',
-            body_e,
+        # GET /api/feeds & GET /api/feeds/<id>
+        st_f, _, body_f = http_get(self.port, "/api/feeds")
+        self.assertEqual(st_f, 200)
+        self.assertIn("njt_rail", json.loads(body_f)["feeds"])
+
+        st_f1, _, body_f1 = http_get(self.port, "/api/feeds/weather?mock=1")
+        self.assertEqual(st_f1, 200)
+        self.assertEqual(json.loads(body_f1)["id"], "weather")
+        self.assertEqual(http_get(self.port, "/api/feeds/nope")[0], 404)
+
+        # POST /api/feeds/<id> upsert + DELETE /api/feeds/<id>
+        st_up, _, _ = http_request(
+            "POST",
+            self.port,
+            "/api/feeds/office_sensor",
+            headers=self._auth_hdrs(),
+            body=json.dumps({"type": "static", "data": {"temp": "71"}}).encode("utf-8"),
+        )
+        self.assertEqual(st_up, 200)
+        st_del, _, _ = http_request(
+            "DELETE", self.port, "/api/feeds/office_sensor", headers=self._auth_hdrs()
+        )
+        self.assertEqual(st_del, 200)
+        self.assertEqual(
+            http_request(
+                "DELETE",
+                self.port,
+                "/api/feeds/office_sensor",
+                headers=self._auth_hdrs(),
+            )[0],
+            400,
         )
 
-        # Explicit screen mode toggle for standard 800x480 resolution
-        status_s, _, body_s = _http_get(self.port, "/?screen=standard&view=morning")
-        self.assertEqual(status_s, 200)
-        self.assertIn(b'<img src="/dashboard.png?view=morning&amp;t=', body_s)
-        self.assertIn(b'<a href="/?view=morning&amp;screen=standard"', body_s)
-
-        # Presentation and mock parameter propagation
-        status_p, _, body_p = _http_get(
-            self.port, "/?view=morning&present=interactive&mock=1"
+        # POST /api/feeds bulk save + invalid feed 400
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/api/feeds",
+                headers=self._auth_hdrs(),
+                body=json.dumps(
+                    {"version": 2, "feeds": {"weather": {"type": "open_meteo"}}}
+                ).encode(),
+            )[0],
+            200,
         )
-        self.assertEqual(status_p, 200)
-        self.assertIn(
-            b'<img src="/dashboard.png?kindle=pw5&amp;rotate=0&amp;view=morning&amp;present=interactive&amp;mock=1&amp;t=',
-            body_p,
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/api/feeds",
+                headers=self._auth_hdrs(),
+                body=b'{"version": 1, "feeds": {}}',
+            )[0],
+            400,
         )
 
-    def test_dashboard_accessibility_and_ux_enhancements(self):
-        status, _, body = _http_get(self.port, "/")
-        self.assertEqual(status, 200)
-        body_text = body.decode("utf-8")
+        # Schedule GET + POST override/clear/reset/save/error
+        self.assertEqual(http_get(self.port, "/schedule")[0], 403)
+        st_sc, _, body_sc = http_get(self.port, "/schedule", headers=self._auth_hdrs())
+        self.assertEqual(st_sc, 200)
+        sched_doc = json.loads(body_sc)
+        self.assertIn("policy_header", sched_doc)
 
-        # 1. No destructive 30s meta refresh
-        self.assertNotIn('http-equiv="refresh"', body_text)
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/schedule",
+                headers=self._auth_hdrs(),
+                body=json.dumps(
+                    {"action": "save", "config": sched_doc["config"]}
+                ).encode(),
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/schedule",
+                headers=self._auth_hdrs(),
+                body=b'{"action":"save","config":{"version":1}}',
+            )[0],
+            400,
+        )
 
-        # 2. Form semantics for token input
-        self.assertIn('<form id="tokenForm"', body_text)
-        self.assertIn('name="tracker_token"', body_text)
-        self.assertIn('autocomplete="current-password"', body_text)
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/schedule",
+                headers=self._auth_hdrs(),
+                body=b'{"action":"override","force_phase":"peak","force_fast_poll":"true"}',
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/schedule",
+                headers=self._auth_hdrs(),
+                body=b'{"action":"clear_override"}',
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/schedule",
+                headers=self._auth_hdrs(),
+                body=b'{"action":"reset"}',
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            http_request(
+                "POST", self.port, "/schedule", headers=self._auth_hdrs(), body=b"{}"
+            )[0],
+            400,
+        )
 
-        # 3. Toast notification container
-        self.assertIn('id="toastNotification"', body_text)
+        # Dashboards GET / POST / data / PNG
+        st_ds, _, body_ds = http_get(self.port, "/dashboards")
+        self.assertEqual(st_ds, 200)
+        ids = [d["id"] for d in json.loads(body_ds)["dashboards"]]
+        self.assertIn("transit_bus", ids)
+        self.assertIn("transit_rail", ids)
 
-        # 4. Accessible modal diagnostics viewer
-        self.assertIn('<dialog id="diagModal"', body_text)
-        self.assertIn('id="diagModalTitle"', body_text)
-        self.assertIn('id="closeDiagBtn"', body_text)
+        self.assertEqual(http_get(self.port, "/dashboards/transit_rail")[0], 200)
+        st_png, hdrs_png, body_png = http_get(
+            self.port, "/dashboards/transit_rail.png?mock=1&w=800&h=600"
+        )
+        self.assertEqual(st_png, 200)
+        self.assertEqual(hdrs_png.get("Content-Type"), "image/png")
+        self.assertTrue(body_png.startswith(b"\x89PNG"))
 
-        # 5. Semantic form names on schedule and broadcast dropdowns
-        self.assertIn('name="sched_phase"', body_text)
-        self.assertIn('name="broadcast_action"', body_text)
-        self.assertIn('name="broadcast_diag"', body_text)
-        self.assertIn('name="broadcast_mode"', body_text)
+        st_data, _, body_data = http_get(
+            self.port, "/dashboards/transit_rail/data?mock=1"
+        )
+        self.assertEqual(st_data, 200)
+        payload = json.loads(body_data)
+        self.assertEqual(payload["id"], "transit_rail")
+        self.assertIn("njt_rail", payload["observations"])
 
-    def test_csp_nonce_and_script_security(self):
-        status, headers, body = _http_get(self.port, "/")
-        self.assertEqual(status, 200)
-        self.assertEqual(headers.get("X-Frame-Options"), "DENY")
-        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
-        csp = headers.get("Content-Security-Policy", "")
-        self.assertIn("script-src 'self' 'nonce-", csp)
-        self.assertIn("frame-ancestors 'none'", csp)
-        self.assertIn("object-src 'none'", csp)
+        self.assertEqual(
+            http_get(self.port, "/dashboards/does_not_exist.png?mock=1")[0], 404
+        )
+        self.assertEqual(http_get(self.port, "/dashboards/does_not_exist")[0], 404)
+        self.assertEqual(
+            http_get(self.port, "/dashboards/transit_rail/unknown")[0], 404
+        )
 
-        body_text = body.decode("utf-8")
-        match_csp = re.search(r"nonce-([a-f0-9]+)", csp)
-        self.assertIsNotNone(match_csp)
-        csp_nonce = match_csp.group(1)
+        # POST /dashboards/<id> creates custom dashboard
+        custom_dash = {
+            "title": "Test Note",
+            "layout": {"type": "text_notice", "title": "Hi", "body": "World"},
+        }
+        st_cd, _, _ = http_request(
+            "POST",
+            self.port,
+            "/dashboards/test_note_view",
+            headers=self._auth_hdrs(),
+            body=json.dumps(custom_dash).encode("utf-8"),
+        )
+        self.assertEqual(st_cd, 200)
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/dashboards/bad/nested",
+                headers=self._auth_hdrs(),
+                body=b"{}",
+            )[0],
+            404,
+        )
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/dashboards/auto",
+                headers=self._auth_hdrs(),
+                body=json.dumps(custom_dash).encode("utf-8"),
+            )[0],
+            400,
+        )
+        # HEAD /dashboard.png & dormant + rotate=90
+        self.assertEqual(
+            http_request(
+                "HEAD",
+                self.port,
+                "/dashboard.png?mock=1&kindle=pw5&rotate=90&present=dormant",
+            )[0],
+            200,
+        )
 
-        match_script = re.search(r'<script nonce="([a-f0-9]+)">', body_text)
-        self.assertIsNotNone(match_script)
-        script_nonce = match_script.group(1)
-
-        self.assertEqual(csp_nonce, script_nonce)
-
-        self.assertNotIn("onclick=", body_text)
-        self.assertNotIn("onload=", body_text)
-
-    def test_per_device_action_and_broadcast_controls_end_to_end(self):
-        registry = server.get_device_registry()
-        registry.get_or_register("device-alpha")
-        registry.get_or_register("device-beta")
-
-        # 1. Targeted Action to device-alpha
-        status, _, body = _http(
+    def test_browser_preview_does_not_pop_device_action_and_client_does(self):
+        get_device_registry().update_telemetry("kindle-a", battery=90)
+        http_request(
             "POST",
             self.port,
             "/action",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=json.dumps({"action": "restart", "client_id": "device-alpha"}).encode(
-                "utf-8"
-            ),
+            headers=self._auth_hdrs(),
+            body=b'{"action":"restart","client_id":"kindle-a"}',
         )
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["pending"], "restart")
-
-        # device-beta polling does NOT receive action
-        _s, h_beta, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Client-ID": "device-beta"},
-        )
-        self.assertNotIn("X-Tracker-Action", h_beta)
-
-        # device-alpha polling receives restart action
-        _s, h_alpha, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Client-ID": "device-alpha"},
-        )
-        self.assertEqual(h_alpha.get("X-Tracker-Action"), "restart")
-
-        # Second poll of device-alpha -> action already popped
-        _s, h_alpha2, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Client-ID": "device-alpha"},
-        )
-        self.assertNotIn("X-Tracker-Action", h_alpha2)
-
-        # 2. Broadcast Action to 'all'
-        status, _, body = _http(
+        http_request(
             "POST",
             self.port,
-            "/action",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=json.dumps({"action": "update", "client_id": "all"}).encode("utf-8"),
+            "/diag/probe",
+            headers=self._auth_hdrs(),
+            body=b'{"probe":"probe-lipc","client_id":"kindle-a"}',
         )
-        self.assertEqual(status, 200)
 
-        # Both devices receive update action
-        _s, h_alpha_bc, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Client-ID": "device-alpha"},
+        # Browser preview MUST NOT pop kindle-a's action/diag
+        st_b, hdrs_b, _ = http_get(self.port, "/dashboard.png?mock=1&view=transit_bus")
+        self.assertEqual(st_b, 200)
+        self.assertNotIn("X-FolioCast-Action", hdrs_b)
+        self.assertEqual(
+            get_device_registry().get_pending_action("kindle-a"), "restart"
         )
-        self.assertEqual(h_alpha_bc.get("X-Tracker-Action"), "update")
 
-        _s, h_beta_bc, _ = _http_get(
+        # Real device poll DOES pop action and diag once
+        st_c, hdrs_c, _ = http_get(
             self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Client-ID": "device-beta"},
-        )
-        self.assertEqual(h_beta_bc.get("X-Tracker-Action"), "update")
-
-        # 3. Targeted Diag to device-beta
-        status, _, body = _http(
-            "POST",
-            self.port,
-            "/diag/request",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=json.dumps({"level": "full", "client_id": "device-beta"}).encode(
-                "utf-8"
-            ),
-        )
-        self.assertEqual(status, 200)
-
-        _s, h_alpha_diag, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Client-ID": "device-alpha"},
-        )
-        self.assertNotIn("X-Tracker-Diag", h_alpha_diag)
-
-        _s, h_beta_diag, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Client-ID": "device-beta"},
-        )
-        self.assertEqual(h_beta_diag.get("X-Tracker-Diag"), "full")
-
-        # 4. Broadcast Diag to 'all'
-        status, _, body = _http(
-            "POST",
-            self.port,
-            "/diag/request",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=json.dumps({"level": "1", "client_id": "all"}).encode("utf-8"),
-        )
-        self.assertEqual(status, 200)
-
-        _s, h_alpha_diag_bc, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Client-ID": "device-alpha"},
-        )
-        self.assertEqual(h_alpha_diag_bc.get("X-Tracker-Diag"), "1")
-
-        _s, h_beta_diag_bc, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Client-ID": "device-beta"},
-        )
-        self.assertEqual(h_beta_diag_bc.get("X-Tracker-Diag"), "1")
-
-        # 5. Targeted Mode to device-alpha
-        status, _, body = _http(
-            "POST",
-            self.port,
-            "/mode",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=json.dumps(
-                {"mode": "sleep-suspend", "client_id": "device-alpha"}
-            ).encode("utf-8"),
-        )
-        self.assertEqual(status, 200)
-
-        _s, h_alpha_mode, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
+            "/dashboard.png?mock=1&kindle=pw5&batt=88&charging=1&w=1648&h=1236",
             headers={
-                "X-Tracker-Client-ID": "device-alpha",
-                "X-Tracker-Mode": "resident",
+                "X-FolioCast-Client-ID": "kindle-a",
+                "X-FolioCast-Client-Version": "2.0.0",
+                "X-FolioCast-Firmware": "5.16.2",
+                "X-FolioCast-Mode": "sleep-suspend",
             },
         )
-        self.assertEqual(h_alpha_mode.get("X-Tracker-Mode"), "sleep-suspend")
+        self.assertEqual(st_c, 200)
+        self.assertEqual(hdrs_c.get("X-FolioCast-Action"), "restart")
+        self.assertEqual(hdrs_c.get("X-FolioCast-Diag"), "probe:probe-lipc")
+        self.assertEqual(get_device_registry().get_pending_action("kindle-a"), "")
 
-        _s, h_beta_mode, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={
-                "X-Tracker-Client-ID": "device-beta",
-                "X-Tracker-Mode": "resident",
-            },
-        )
-        self.assertNotIn("X-Tracker-Mode", h_beta_mode)
-
-        # 6. Broadcast Mode to 'all'
-        status, _, body = _http(
-            "POST",
-            self.port,
-            "/mode",
-            headers=_auth_headers({"Content-Type": "application/json"}),
-            body=json.dumps({"mode": "oneshot", "client_id": "all"}).encode("utf-8"),
-        )
-        self.assertEqual(status, 200)
-
-        _s, h_alpha_mode_bc, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={
-                "X-Tracker-Client-ID": "device-alpha",
-                "X-Tracker-Mode": "resident",
-            },
-        )
-        self.assertEqual(h_alpha_mode_bc.get("X-Tracker-Mode"), "oneshot")
-
-        _s, h_beta_mode_bc, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={
-                "X-Tracker-Client-ID": "device-beta",
-                "X-Tracker-Mode": "resident",
-            },
-        )
-        self.assertEqual(h_beta_mode_bc.get("X-Tracker-Mode"), "oneshot")
-
-        # 7. Auth failure tests
-        status_unauth, _, _ = _http(
-            "POST",
-            self.port,
-            "/action",
-            headers={"Content-Type": "application/json"},
-            body=b'{"action": "restart"}',
-        )
-        self.assertEqual(status_unauth, 403)
-
-        status_unauth2, _, _ = _http(
-            "POST",
-            self.port,
-            "/diag/request",
-            headers={"Content-Type": "application/json"},
-            body=b'{"level": "1"}',
-        )
-        self.assertEqual(status_unauth2, 403)
-
-        status_unauth3, _, _ = _http(
-            "POST",
-            self.port,
-            "/mode",
-            headers={"Content-Type": "application/json"},
-            body=b'{"mode": "sleep"}',
-        )
-        self.assertEqual(status_unauth3, 403)
-
-
-class TestFleetTelemetryAndBrowserIsolation(ServerHTTPTestBase):
-    def setUp(self):
-        super().setUp()
-        server.get_device_registry().clear()
-
-    def test_browser_preview_does_not_register_device(self):
-        # 1. Web browser loads HTML viewer
-        status, _, body = _http_get(self.port, "/")
-        self.assertEqual(status, 200)
-        self.assertEqual(len(server.get_device_registry().list_devices()), 0)
-
-        # 2. Web browser loads embedded dashboard image (default Kindle PW5 and standard)
-        status_img_k, _, _ = _http_get(
-            self.port,
-            "/dashboard.png?kindle=pw5&rotate=0&view=auto&t=1791665695&mock=1",
-        )
-        self.assertEqual(status_img_k, 200)
-        self.assertEqual(len(server.get_device_registry().list_devices()), 0)
-
-        status_img, _, _ = _http_get(
-            self.port, "/dashboard.png?view=auto&t=1791665695&mock=1"
-        )
-        self.assertEqual(status_img, 200)
-        self.assertEqual(len(server.get_device_registry().list_devices()), 0)
-
-        # 3. Reloading HTML viewer still shows 0 devices
-        status2, _, body2 = _http_get(self.port, "/")
-        self.assertEqual(status2, 200)
-        body_text = body2.decode("utf-8")
-        self.assertIn("Total: <strong>0</strong>", body_text)
-        self.assertIn("No registered devices", body_text)
-
-    def test_kindle_request_auto_registers_with_telemetry_headers(self):
-        status, _, _ = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5&batt=95&charging=1",
-            headers={
-                "X-Tracker-Client-ID": "kindle-pw5-fleet-test",
-                "X-Tracker-Client-Version": "1.35.10",
-                "X-Tracker-Firmware": "Kindle 5.18.6",
-                "X-Tracker-Mode": "sleep-suspend",
-                "X-Kindle-Battery": "95",
-                "X-Kindle-Charging": "1",
-            },
-        )
-        self.assertEqual(status, 200)
-
-        reg = server.get_device_registry()
-        dev = reg.get_device("kindle-pw5-fleet-test")
-        self.assertIsNotNone(dev)
-        self.assertEqual(dev.client_version, "1.35.10")
-        self.assertEqual(dev.firmware_version, "Kindle 5.18.6")
-        self.assertEqual(dev.client_mode, "sleep-suspend")
-        self.assertEqual(dev.battery, 95.0)
-        self.assertTrue(dev.charging)
-
-        status_view, _, body_view = _http_get(self.port, "/")
-        self.assertEqual(status_view, 200)
-        body_text = body_view.decode("utf-8")
-        self.assertIn("kindle-pw5-fleet-test", body_text)
-        self.assertIn("1.35.10 / Kindle 5.18.6", body_text)
-        self.assertIn("sleep-suspend", body_text)
-        self.assertIn("⚡ 95%", body_text)
-
-    def test_parse_diag_versions_helper(self):
-        text1 = (
-            "=== DIAGNOSTICS v1.35.10 ===\n"
-            "runtime: linux/arm\n"
-            "/etc/prettyversion.txt:\n"
-            "  Kindle 5.18.6 (~~otaVersion~~)\n"
-        )
-        c_ver, fw_ver = server.parse_diag_versions(text1)
-        self.assertEqual(c_ver, "1.35.10")
-        self.assertEqual(fw_ver, "Kindle 5.18.6")
-
-        # Fallback to /etc/version
-        text2 = (
-            "=== DIAGNOSTICS v1.2.3 ===\n"
-            "/etc/prettyversion.txt:\n"
-            "  <missing>\n"
-            "/etc/version:\n"
-            "  5.14.2\n"
-        )
-        c_ver2, fw_ver2 = server.parse_diag_versions(text2)
-        self.assertEqual(c_ver2, "1.2.3")
-        self.assertEqual(fw_ver2, "5.14.2")
-
-        # Empty / missing
-        c_empty, fw_empty = server.parse_diag_versions("no version info here")
-        self.assertEqual(c_empty, "")
-        self.assertEqual(fw_empty, "")
-
-    def test_post_diag_populates_parsed_versions(self):
-        diag_body = (
-            "=== DIAGNOSTICS v1.35.10 ===\n"
-            "battery_level=87 charging=false\n"
-            "/etc/prettyversion.txt:\n"
-            "  Kindle 5.18.6 (ota-123)\n"
-        )
-        status, _, _ = _http(
+        # Diagnostics JSON upload + GET /diag (text & json) + plain-text upload
+        diag_json = json.dumps(
+            {
+                "client_version": "2.0.0",
+                "firmware_version": "5.16.2",
+                "mode": "sleep-suspend",
+                "battery": 84,
+                "charging": False,
+                "panel_width": 1648,
+                "panel_height": 1236,
+                "report": "=== DIAGNOSTICS v2.0.0 ===\nbattery_level=84 charging=false\n",
+            }
+        ).encode("utf-8")
+        st_d, _, _ = http_request(
             "POST",
             self.port,
             "/diag",
-            headers={"X-Tracker-Client-ID": "diag-ver-test"},
-            body=diag_body.encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "X-FolioCast-Client-ID": "kindle-a",
+            },
+            body=diag_json,
         )
-        self.assertEqual(status, 200)
+        self.assertEqual(st_d, 200)
 
-        reg = server.get_device_registry()
-        dev = reg.get_device("diag-ver-test")
-        self.assertIsNotNone(dev)
-        self.assertEqual(dev.client_version, "1.35.10")
-        self.assertEqual(dev.firmware_version, "Kindle 5.18.6")
-        self.assertEqual(dev.battery, 87.0)
-        self.assertFalse(dev.charging)
+        st_gd, _, body_gd = http_get(
+            self.port, "/diag?client_id=kindle-a", headers=self._auth_hdrs()
+        )
+        self.assertEqual(st_gd, 200)
+        self.assertIn(b"DIAGNOSTICS v2.0.0", body_gd)
+
+        st_gdj, _, body_gdj = http_get(
+            self.port, "/diag?client_id=kindle-a&format=json", headers=self._auth_hdrs()
+        )
+        self.assertEqual(st_gdj, 200)
+        self.assertEqual(json.loads(body_gdj)["diagnostics"]["battery"], 84)
+
+        # Plain-text diagnostics fallback
+        st_dp, _, _ = http_request(
+            "POST",
+            self.port,
+            "/diag",
+            headers={"Content-Type": "text/plain", "X-FolioCast-Client-ID": "kindle-b"},
+            body=b"=== DIAGNOSTICS v2.0.0 ===\nbattery_level=61 charging=true\n",
+        )
+        self.assertEqual(st_dp, 200)
+
+        st_devs, _, body_devs = http_get(
+            self.port, "/devices", headers=self._auth_hdrs()
+        )
+        self.assertEqual(st_devs, 200)
+        devs = {d["client_id"]: d for d in json.loads(body_devs)["devices"]}
+        self.assertEqual(devs["kindle-a"]["battery"], 84)
+        self.assertEqual(devs["kindle-b"]["battery"], 61)
+
+        # POST /log + POST /stop + POST /resume
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/log",
+                headers={"X-FolioCast-Client-ID": "kindle-a"},
+                body=b"boot ok\n",
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/stop",
+                headers=self._auth_hdrs(),
+                body=b'{"client_id":"kindle-a"}',
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/resume",
+                headers=self._auth_hdrs(),
+                body=b'{"client_id":"kindle-a"}',
+            )[0],
+            200,
+        )
+
+    def test_concurrent_dashboard_requests(self):
+        def fetch_one(i):
+            view = ("transit_bus", "transit_rail", "micromobility", "weather")[i % 4]
+            return http_get(
+                self.port,
+                f"/dashboard.png?mock=1&view={view}&present=interactive",
+                headers={"X-FolioCast-Client-ID": f"conc-{i}"},
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            results = list(ex.map(fetch_one, range(12)))
+        for st, _, body in results:
+            self.assertEqual(st, 200)
+            self.assertTrue(body.startswith(b"\x89PNG"))
 
 
 if __name__ == "__main__":

@@ -1,45 +1,50 @@
+"""Declarative Dashboard Registry & Parser for FolioCast v2.
+
+All built-in and custom dashboards share one unified declarative DSL tree:
+- `transit_bus`: Bus hero + nearby micromobility bar (example: NJ Transit Bus 126).
+- `transit_rail`: Train/Rail departure board (example: NJ Transit Rail).
+- `micromobility`: Bikeshare e-bike grid + transit summary bar (example: Citi Bike).
+- `weather`: Current conditions + precipitation gauge + 4-day outlook.
 """
-Dashboard Registry and Specification Parser.
-Manages built-in and user-defined dashboards, JSON schema validation,
-and layout tree instantiation.
-"""
+
+from __future__ import annotations
 
 import json
 import logging
 import os
 import re
 import threading
+import uuid
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 
 from dashboard_dsl import (
     Box,
-    BusBarWidget,
-    BusHeroWidget,
     ButtonBarWidget,
-    CitiBikeBarWidget,
-    CitiBikeHeroWidget,
     EntityListWidget,
     HeaderWidget,
     HStack,
     LayoutNode,
     MetricCardWidget,
+    MicromobilityWidget,
+    PrecipCardWidget,
     Rect,
     RenderContext,
     TextNoticeWidget,
+    TransitDeparturesWidget,
     VStack,
     WeatherForecastWidget,
     WeatherHeroWidget,
     Widget,
     WidgetNode,
 )
-from data_sources import GLOBAL_DATA_SOURCES
 from paths import resolve_dashboards_dir
 
 logger = logging.getLogger("dashboards")
 
-DASHBOARD_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
-DEFAULT_DASHBOARDS_DIR = resolve_dashboards_dir()
+DASHBOARD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+RESERVED_DASHBOARD_IDS = frozenset({"auto", "refresh"})
+CONFIG_VERSION = 2
 
 
 class DashboardError(ValueError):
@@ -48,110 +53,145 @@ class DashboardError(ValueError):
 
 @dataclass
 class DashboardSpec:
-    """A validated, executable dashboard specification."""
+    """Validated declarative dashboard specification."""
 
     id: str
     title: str
+    button_label: str = ""
     description: str = ""
-    version: int = 1
+    version: int = CONFIG_VERSION
     layout_data: dict[str, Any] = field(default_factory=dict)
-    data_sources_config: dict[str, Any] = field(default_factory=dict)
+    explicit_feeds: tuple[str, ...] = ()
     is_builtin: bool = False
-    file_path: Optional[str] = None
+    file_path: str | None = None
     file_mtime: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.button_label:
+            self.button_label = self.id.replace("_", " ").upper()[:12]
+
+    def referenced_feeds(self) -> tuple[str, ...]:
+        """Returns sorted unique feed IDs referenced by this dashboard's widgets."""
+        feeds: set[str] = set(self.explicit_feeds)
+        if self.layout_data:
+            root = parse_layout_node(self.layout_data)
+            feeds |= root.referenced_feeds()
+        return tuple(sorted(feeds))
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "title": self.title,
+            "button_label": self.button_label,
             "description": self.description,
             "version": self.version,
             "layout": self.layout_data,
-            "data_sources": self.data_sources_config,
+            "feeds": list(self.referenced_feeds()),
             "is_builtin": self.is_builtin,
         }
 
 
 def parse_widget(data: dict[str, Any]) -> Widget:
-    """Instantiates a Widget from a JSON component dictionary."""
-    wtype = data.get("type", "").lower()
+    """Instantiates a FolioCast v2 Widget from JSON."""
+    wtype = str(data.get("type") or "").strip().lower()
     if wtype == "header":
         return HeaderWidget(
-            badge=data.get("badge", "TRANSIT"),
-            title=data.get("title", "HOBOKEN DASHBOARD"),
-            subtitle=data.get("subtitle", "LIVE TELEMETRY"),
-            show_time=data.get("show_time", True),
-            show_battery=data.get("show_battery", True),
-            show_date=data.get("show_date", True),
-            show_brightness=data.get("show_brightness", True),
-            show_divider=data.get("show_divider", True),
+            badge=str(data.get("badge", "FOLIOCAST")),
+            title=str(data.get("title", "{site.name}")),
+            subtitle=str(data.get("subtitle", "{site.region}")),
+            show_time=bool(data.get("show_time", True)),
+            show_battery=bool(data.get("show_battery", True)),
+            show_date=bool(data.get("show_date", True)),
+            show_brightness=bool(data.get("show_brightness", True)),
+            show_divider=bool(data.get("show_divider", True)),
         )
-    if wtype in ("weather_hero", "weather"):
+    if wtype in ("transit_departures", "transit_hero", "transit_bar"):
+        default_style = "bar" if wtype == "transit_bar" else "hero"
+        return TransitDeparturesWidget(
+            feed=str(data.get("feed", "njt_bus")),
+            style=str(data.get("style", default_style)),
+            title=str(data.get("title", "")),
+            max_stops=int(data.get("max_stops", 2)),
+            max_departures=int(data.get("max_departures", 5)),
+        )
+    if wtype in ("micromobility", "micromobility_hero", "micromobility_bar"):
+        default_style = "bar" if wtype == "micromobility_bar" else "hero"
+        return MicromobilityWidget(
+            feed=str(data.get("feed", "citibike")),
+            style=str(data.get("style", default_style)),
+            title=str(data.get("title", "")),
+            max_stations=int(data.get("max_stations", 6)),
+        )
+    if wtype == "weather_hero":
         return WeatherHeroWidget(
-            show_details=data.get("show_details", True),
-            border=data.get("border", True),
+            feed=str(data.get("feed", "weather")),
+            show_details=bool(data.get("show_details", True)),
+            border=bool(data.get("border", True)),
         )
-    if wtype in ("weather_forecast", "forecast"):
+    if wtype == "precip_card":
+        return PrecipCardWidget(
+            feed=str(data.get("feed", "weather")),
+            title=str(data.get("title", "PRECIPITATION")),
+            subtitle=str(data.get("subtitle", "Rain probability today")),
+            badge=str(data.get("badge", "RADAR")),
+            border=bool(data.get("border", True)),
+        )
+    if wtype == "weather_forecast":
         return WeatherForecastWidget(
+            feed=str(data.get("feed", "weather")),
             days=int(data.get("days", 4)),
-            border=data.get("border", True),
+            border=bool(data.get("border", True)),
         )
     if wtype == "metric_card":
         return MetricCardWidget(
-            title=data.get("title", "METRIC"),
+            title=str(data.get("title", "METRIC")),
             value=data.get("value"),
+            feed=data.get("feed"),
+            path=str(data.get("path", "")),
             source=data.get("source"),
-            unit=data.get("unit", ""),
-            subtitle=data.get("subtitle", ""),
+            unit=str(data.get("unit", "")),
+            subtitle=str(data.get("subtitle", "")),
             badge=data.get("badge"),
-            border=data.get("border", True),
+            border=bool(data.get("border", True)),
         )
     if wtype == "entity_list":
         return EntityListWidget(
-            entities=data.get("entities", []),
-            border=data.get("border", True),
+            entities=list(data.get("entities") or []),
+            feed=data.get("feed"),
+            title=str(data.get("title", "")),
+            border=bool(data.get("border", True)),
         )
     if wtype == "text_notice":
         return TextNoticeWidget(
-            title=data.get("title", "NOTICE"),
-            body=data.get("body", ""),
-            border=data.get("border", True),
+            title=str(data.get("title", "NOTICE")),
+            body=str(data.get("body", "")),
+            border=bool(data.get("border", True)),
             badge=data.get("badge", "NOTICE"),
         )
-    if wtype in ("button_bar", "status_strip"):
-        buttons = data.get("buttons")
-        return ButtonBarWidget(buttons=buttons)
-    if wtype == "bus_hero":
-        return BusHeroWidget(
-            stops=data.get("stops"),
-            route=data.get("route", "126"),
+    if wtype == "button_bar":
+        raw_btns = data.get("buttons")
+        btns = (
+            [(str(b[0]), str(b[1])) for b in raw_btns]
+            if isinstance(raw_btns, list)
+            else None
         )
-    if wtype == "bus_bar":
-        return BusBarWidget(
-            stops=data.get("stops"),
-            route=data.get("route", "126"),
-        )
-    if wtype in ("citibike_hero", "citibike_grid"):
-        return CitiBikeHeroWidget(stations=data.get("stations"))
-    if wtype == "citibike_bar":
-        return CitiBikeBarWidget(stations=data.get("stations"))
-
+        return ButtonBarWidget(buttons=btns)
     raise DashboardError(f"Unknown widget type: {wtype!r}")
 
 
 def parse_layout_node(data: dict[str, Any]) -> LayoutNode:
-    """Recursively instantiates a layout node tree from a dictionary."""
+    """Recursively builds a layout tree with explicit axis-specific sizing."""
     if not isinstance(data, dict):
         raise DashboardError("Layout node must be a JSON object")
 
-    node_type = data.get("type", "").lower()
+    node_type = str(data.get("type") or "").strip().lower()
     flex = float(data.get("flex", 1.0))
-    fixed_size = data.get("height") or data.get("width")
-    if fixed_size is not None:
-        fixed_size = int(fixed_size)
-    padding = int(data.get("padding", 0))
-    padding_x = int(data.get("padding_x", padding))
-    padding_y = int(data.get("padding_y", padding))
+    fixed_width = int(data["width"]) if data.get("width") is not None else None
+    fixed_height = int(data["height"]) if data.get("height") is not None else None
+    has_padding = "padding" in data
+    padding = int(data["padding"]) if has_padding else 0
+    padding_x = int(data["padding_x"]) if "padding_x" in data else None
+    padding_y = int(data["padding_y"]) if "padding_y" in data else None
     gap = int(data.get("gap", 0))
 
     if node_type == "vstack":
@@ -159,272 +199,306 @@ def parse_layout_node(data: dict[str, Any]) -> LayoutNode:
         return VStack(
             children=children,
             flex=flex,
-            fixed_size=fixed_size,
+            fixed_width=fixed_width,
+            fixed_height=fixed_height,
             padding=padding,
             padding_x=padding_x,
             padding_y=padding_y,
             gap=gap,
         )
-
     if node_type == "hstack":
         children = [parse_layout_node(c) for c in data.get("children", [])]
         return HStack(
             children=children,
             flex=flex,
-            fixed_size=fixed_size,
+            fixed_width=fixed_width,
+            fixed_height=fixed_height,
             padding=padding,
             padding_x=padding_x,
             padding_y=padding_y,
             gap=gap,
         )
-
     if node_type in ("box", "card"):
         child_raw = data.get("child")
         if not child_raw and "children" in data:
             child_raw = {"type": "vstack", "children": data["children"]}
         if not child_raw:
-            raise DashboardError("Box container must have a 'child' or 'children'")
-        child_node = parse_layout_node(child_raw)
+            raise DashboardError("Box container must have 'child' or 'children'")
+        box_pad = int(data["padding"]) if has_padding else 8
         return Box(
-            child=child_node,
-            border=data.get("border", True),
+            child=parse_layout_node(child_raw),
+            border=bool(data.get("border", True)),
             fill=data.get("fill"),
             radius=int(data.get("radius", 6)),
-            padding=int(data.get("padding", 8)),
+            padding=box_pad,
             padding_x=padding_x,
             padding_y=padding_y,
             flex=flex,
-            fixed_size=fixed_size,
+            fixed_width=fixed_width,
+            fixed_height=fixed_height,
         )
 
-    # Otherwise it is a leaf widget
-    widget = parse_widget(data)
     return WidgetNode(
-        widget=widget,
+        widget=parse_widget(data),
         flex=flex,
-        fixed_size=fixed_size,
+        fixed_width=fixed_width,
+        fixed_height=fixed_height,
         padding=padding,
         padding_x=padding_x,
         padding_y=padding_y,
     )
 
 
-def validate_dashboard_spec(data: dict[str, Any]) -> DashboardSpec:
-    """Validates raw JSON data and produces a DashboardSpec."""
+def validate_dashboard_spec(data: Any) -> DashboardSpec:
+    """Validates raw v2 dashboard JSON and returns a DashboardSpec."""
     if not isinstance(data, dict):
         raise DashboardError("Dashboard specification must be a JSON object")
-
-    did = data.get("id", "").strip().lower()
+    did = str(data.get("id") or "").strip().lower()
     if not did or not DASHBOARD_ID_RE.match(did):
         raise DashboardError(
-            f"Invalid dashboard id {did!r}: must match [a-z0-9_-]{{1,32}}"
+            f"Invalid dashboard id {did!r}: must match [a-z0-9][a-z0-9_-]{{0,31}}"
         )
-
-    title = data.get("title", "").strip()
+    if did in RESERVED_DASHBOARD_IDS:
+        raise DashboardError(f"Dashboard id {did!r} is reserved")
+    title = str(data.get("title") or "").strip()
     if not title:
         raise DashboardError("Dashboard specification missing required 'title'")
-
     layout_data = data.get("layout")
-    if not layout_data or not isinstance(layout_data, dict):
+    if not isinstance(layout_data, dict) or not layout_data:
         raise DashboardError("Dashboard specification missing required 'layout' object")
-
-    # Validate that layout can be parsed
     _ = parse_layout_node(layout_data)
 
+    raw_feeds = data.get("feeds") or []
+    explicit_feeds = (
+        tuple(str(f).strip() for f in raw_feeds if str(f).strip())
+        if isinstance(raw_feeds, list)
+        else ()
+    )
     return DashboardSpec(
         id=did,
         title=title,
-        description=data.get("description", ""),
-        version=int(data.get("version", 1)),
+        button_label=str(data.get("button_label") or "").strip(),
+        description=str(data.get("description") or "").strip(),
+        version=int(data.get("version", CONFIG_VERSION)),
         layout_data=layout_data,
-        data_sources_config=data.get("data_sources", {}),
+        explicit_feeds=explicit_feeds,
     )
 
 
 # ---------------------------------------------------------------------------
-# Built-in Dashboard Presets
+# Built-in Declarative Dashboard Specs
 # ---------------------------------------------------------------------------
+
+
+def _builtin_transit_bus_spec() -> DashboardSpec:
+    return DashboardSpec(
+        id="transit_bus",
+        title="Transit Bus Departures",
+        button_label="BUS",
+        description="Live bus countdown cards with compact nearby bikeshare strip",
+        is_builtin=True,
+        layout_data={
+            "type": "vstack",
+            "padding_x": 20,
+            "padding_y": 8,
+            "gap": 10,
+            "children": [
+                {
+                    "type": "header",
+                    "badge": "BUS",
+                    "title": "{site.name}",
+                    "subtitle": "{site.region} • Live Bus Departures",
+                    "height": 60,
+                },
+                {
+                    "type": "transit_departures",
+                    "feed": "njt_bus",
+                    "style": "hero",
+                    "flex": 3.0,
+                },
+                {
+                    "type": "micromobility",
+                    "feed": "citibike",
+                    "style": "bar",
+                    "height": 68,
+                },
+                {"type": "button_bar", "height": 42},
+            ],
+        },
+    )
+
+
+def _builtin_transit_rail_spec() -> DashboardSpec:
+    return DashboardSpec(
+        id="transit_rail",
+        title="Transit Rail Departures",
+        button_label="RAIL",
+        description="Live rail/train departure board with tracks, train IDs, and status",
+        is_builtin=True,
+        layout_data={
+            "type": "vstack",
+            "padding_x": 20,
+            "padding_y": 8,
+            "gap": 10,
+            "children": [
+                {
+                    "type": "header",
+                    "badge": "RAIL",
+                    "title": "{site.name}",
+                    "subtitle": "{site.region} • Train Departure Board",
+                    "height": 60,
+                },
+                {
+                    "type": "transit_departures",
+                    "feed": "njt_rail",
+                    "style": "hero",
+                    "max_departures": 6,
+                    "flex": 1.0,
+                },
+                {"type": "button_bar", "height": 42},
+            ],
+        },
+    )
+
+
+def _builtin_micromobility_spec() -> DashboardSpec:
+    return DashboardSpec(
+        id="micromobility",
+        title="Micromobility & Bikeshare",
+        button_label="BIKES",
+        description="Nearby e-bike & dock inventory with compact transit departure strip",
+        is_builtin=True,
+        layout_data={
+            "type": "vstack",
+            "padding_x": 20,
+            "padding_y": 8,
+            "gap": 10,
+            "children": [
+                {
+                    "type": "header",
+                    "badge": "BIKES",
+                    "title": "{site.name}",
+                    "subtitle": "{site.region} • Live Docks & E-Bikes",
+                    "height": 60,
+                },
+                {
+                    "type": "micromobility",
+                    "feed": "citibike",
+                    "style": "hero",
+                    "max_stations": 6,
+                    "flex": 3.0,
+                },
+                {
+                    "type": "transit_departures",
+                    "feed": "njt_bus",
+                    "style": "bar",
+                    "height": 68,
+                },
+                {"type": "button_bar", "height": 42},
+            ],
+        },
+    )
 
 
 def _builtin_weather_spec() -> DashboardSpec:
-    layout = {
-        "type": "vstack",
-        "padding_x": 20,
-        "gap": 10,
-        "children": [
-            {
-                "type": "header",
-                "badge": "WEATHER",
-                "title": "HOBOKEN LOCAL FORECAST",
-                "subtitle": "MILE SQUARE METEOROLOGY & CONDITIONS",
-                "show_time": True,
-                "show_battery": True,
-                "show_date": True,
-                "height": 62,
-            },
-            {
-                "type": "hstack",
-                "flex": 1.7,
-                "gap": 14,
-                "children": [
-                    {
-                        "type": "weather_hero",
-                        "flex": 2.1,
-                        "show_details": True,
-                    },
-                    {
-                        "type": "metric_card",
-                        "flex": 1.0,
-                        "title": "PRECIPITATION",
-                        "source": "precip_prob",
-                        "unit": "%",
-                        "subtitle": "Rain probability",
-                        "badge": "RADAR",
-                    },
-                ],
-            },
-            {
-                "type": "weather_forecast",
-                "flex": 1.0,
-                "days": 4,
-            },
-            {
-                "type": "button_bar",
-                "height": 42,
-            },
-        ],
-    }
     return DashboardSpec(
         id="weather",
-        title="Hoboken Weather & Forecast",
-        description="Current conditions, temperature hero, and upcoming 4-day forecast",
-        version=1,
-        layout_data=layout,
+        title="Local Weather & Forecast",
+        button_label="WEATHER",
+        description="Current conditions, precipitation radar gauge, and 4-day outlook",
         is_builtin=True,
-    )
-
-
-def _builtin_bus_focus_spec() -> DashboardSpec:
-    layout = {
-        "type": "vstack",
-        "children": [
-            {
-                "type": "header",
-                "badge": "126",
-                "title": "HOBOKEN → NYC PORT AUTHORITY",
-                "subtitle": "NJ TRANSIT ROUTE 126 EXPRESS",
-                "show_time": True,
-                "show_battery": True,
-                "show_date": True,
-            },
-            {
-                "type": "bus_hero",
-                "flex": 3.0,
-                "stops": ["20512", "20494"],
-                "route": "126",
-            },
-            {
-                "type": "button_bar",
-            },
-        ],
-    }
-    return DashboardSpec(
-        id="bus_focus",
-        title="NJ Transit 126 Bus Focus",
-        description="Dedicated Route 126 departure countdown board for Washington & Clinton St",
-        version=1,
-        layout_data=layout,
-        is_builtin=True,
-    )
-
-
-def _builtin_citibike_focus_spec() -> DashboardSpec:
-    layout = {
-        "type": "vstack",
-        "children": [
-            {
-                "type": "header",
-                "badge": "CITI BIKE",
-                "title": "HOBOKEN DOCKS & E-BIKES",
-                "subtitle": "LIVE STATION INVENTORY",
-                "show_time": True,
-                "show_battery": True,
-                "show_date": True,
-            },
-            {
-                "type": "citibike_hero",
-                "flex": 3.0,
-            },
-            {
-                "type": "button_bar",
-            },
-        ],
-    }
-    return DashboardSpec(
-        id="citibike_focus",
-        title="Citi Bike Hub Focus",
-        description="Dedicated Citi Bike station inventory and e-bike availability",
-        version=1,
-        layout_data=layout,
-        is_builtin=True,
+        layout_data={
+            "type": "vstack",
+            "padding_x": 20,
+            "padding_y": 8,
+            "gap": 10,
+            "children": [
+                {
+                    "type": "header",
+                    "badge": "WEATHER",
+                    "title": "{site.region} Forecast",
+                    "subtitle": "{site.name} • Local Meteorology",
+                    "height": 60,
+                },
+                {
+                    "type": "hstack",
+                    "flex": 1.7,
+                    "gap": 14,
+                    "children": [
+                        {
+                            "type": "weather_hero",
+                            "feed": "weather",
+                            "flex": 2.1,
+                            "show_details": True,
+                        },
+                        {
+                            "type": "precip_card",
+                            "feed": "weather",
+                            "flex": 1.0,
+                        },
+                    ],
+                },
+                {
+                    "type": "weather_forecast",
+                    "feed": "weather",
+                    "flex": 1.0,
+                    "days": 4,
+                },
+                {"type": "button_bar", "height": 42},
+            ],
+        },
     )
 
 
 class DashboardRegistry:
-    """Registry managing built-in and user-configured dashboard specifications."""
+    """Thread-safe registry for built-in and hot-reloaded custom v2 dashboards."""
 
-    def __init__(self, dashboards_dir: Optional[str] = None) -> None:
-        self.dashboards_dir = dashboards_dir or os.environ.get(
-            "DASHBOARDS_DIR", DEFAULT_DASHBOARDS_DIR
-        )
+    def __init__(self, dashboards_dir: str | None = None) -> None:
+        self.dashboards_dir = dashboards_dir or resolve_dashboards_dir()
         self._dashboards: dict[str, DashboardSpec] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._init_builtins()
         self.reload_custom_dashboards()
 
     def _init_builtins(self) -> None:
-        # Register classic views as built-in IDs
-        self._dashboards["morning"] = DashboardSpec(
-            id="morning",
-            title="Morning (Citi Bike Hero)",
-            description="Citi Bike dock hero with compact bus departure bar",
-            is_builtin=True,
-        )
-        self._dashboards["evening"] = DashboardSpec(
-            id="evening",
-            title="Evening (Bus Hero)",
-            description="Route 126 bus departure countdown hero with Citi Bike status bar",
-            is_builtin=True,
-        )
-        self._dashboards["weather"] = _builtin_weather_spec()
+        for spec in (
+            _builtin_transit_bus_spec(),
+            _builtin_transit_rail_spec(),
+            _builtin_micromobility_spec(),
+            _builtin_weather_spec(),
+        ):
+            self._dashboards[spec.id] = spec
 
-    def get(self, dashboard_id: str) -> Optional[DashboardSpec]:
-        """Looks up a dashboard specification by ID, hot-reloading if changed on disk."""
+    def list_ids(self) -> list[str]:
+        self.reload_custom_dashboards()
+        with self._lock:
+            return list(self._dashboards.keys())
+
+    def view_labels(self) -> dict[str, str]:
+        with self._lock:
+            return {did: spec.button_label for did, spec in self._dashboards.items()}
+
+    def get(self, dashboard_id: str) -> DashboardSpec | None:
         did = (dashboard_id or "").strip().lower()
         with self._lock:
             spec = self._dashboards.get(did)
-            if spec is None:
-                if did in ("bus_focus", "buses"):
-                    spec = self._dashboards.get("evening")
-                elif did in ("citibike_focus", "bikes"):
-                    spec = self._dashboards.get("morning")
             if spec and spec.file_path and os.path.exists(spec.file_path):
                 try:
                     mtime = os.path.getmtime(spec.file_path)
                     if mtime > spec.file_mtime:
                         with open(spec.file_path, encoding="utf-8") as f:
-                            data = json.load(f)
-                        updated = validate_dashboard_spec(data)
+                            updated = validate_dashboard_spec(json.load(f))
                         updated.file_path = spec.file_path
                         updated.file_mtime = mtime
-                        self._dashboards[did] = updated
-                        return updated
+                        if updated.id != did:
+                            self._dashboards.pop(did, None)
+                        self._dashboards[updated.id] = updated
+                        return updated if updated.id == did else None
                 except Exception as e:
                     logger.warning("Hot-reload error for dashboard %s: %s", did, e)
             return spec
 
     def list_all(self) -> list[DashboardSpec]:
-        """Returns all registered dashboards."""
         self.reload_custom_dashboards()
         with self._lock:
             return list(self._dashboards.values())
@@ -434,75 +508,85 @@ class DashboardRegistry:
             self._dashboards[spec.id] = spec
 
     def save_custom_dashboard(self, data: dict[str, Any]) -> DashboardSpec:
-        """Validates, persists to disk, and registers a custom dashboard."""
         spec = validate_dashboard_spec(data)
         os.makedirs(self.dashboards_dir, exist_ok=True)
         file_path = os.path.join(self.dashboards_dir, f"{spec.id}.json")
-        tmp_path = file_path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(spec.to_dict(), f, indent=2)
-        os.replace(tmp_path, file_path)
-
+        tmp = f"{file_path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(spec.to_dict(), f, indent=2)
+            os.replace(tmp, file_path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
         spec.file_path = file_path
         spec.file_mtime = os.path.getmtime(file_path)
         self.register(spec)
         return spec
 
     def reload_custom_dashboards(self) -> None:
-        """Loads or reloads any dashboard JSON files found in dashboards_dir."""
         if not self.dashboards_dir or not os.path.isdir(self.dashboards_dir):
             return
-
-        for fname in os.listdir(self.dashboards_dir):
+        seen_paths: set[str] = set()
+        for fname in sorted(os.listdir(self.dashboards_dir)):
             if not fname.endswith(".json"):
                 continue
             path = os.path.join(self.dashboards_dir, fname)
+            seen_paths.add(path)
             try:
                 mtime = os.path.getmtime(path)
                 with self._lock:
-                    existing = self._dashboards.get(fname[:-5])
+                    existing = next(
+                        (s for s in self._dashboards.values() if s.file_path == path),
+                        None,
+                    )
                     if existing and existing.file_mtime >= mtime:
                         continue
-
                 with open(path, encoding="utf-8") as f:
-                    data = json.load(f)
-                spec = validate_dashboard_spec(data)
+                    spec = validate_dashboard_spec(json.load(f))
                 spec.file_path = path
                 spec.file_mtime = mtime
                 self.register(spec)
             except Exception as e:
                 logger.warning("Failed to load dashboard from %s: %s", path, e)
+        with self._lock:
+            stale_ids = [
+                did
+                for did, spec in self._dashboards.items()
+                if not spec.is_builtin
+                and spec.file_path
+                and spec.file_path not in seen_paths
+            ]
+            for did in stale_ids:
+                self._dashboards.pop(did, None)
 
-    def render(
-        self,
-        dashboard_id: str,
-        draw: Any,
-        ctx: RenderContext,
-    ) -> bool:
-        """
-        Renders the requested dashboard onto the canvas.
-        Returns True if handled, or False if view should fall back to legacy renderers.
-        """
+    def render(self, dashboard_id: str, draw: Any, ctx: RenderContext) -> bool:
+        """Renders the declarative dashboard tree onto draw; draws honest error card on failure."""
         spec = self.get(dashboard_id)
-        if not spec or not spec.layout_data:
+        if spec is None:
             return False
-
+        canvas_rect = Rect(0, 0, ctx.width, ctx.height)
         try:
-            # Resolve any custom data sources declared on the dashboard
-            if spec.data_sources_config:
-                for s_name, s_cfg in spec.data_sources_config.items():
-                    src = GLOBAL_DATA_SOURCES.get_or_create_source(s_cfg)
-                    if src:
-                        ctx.custom_data[s_name] = src.get_data(is_mock=ctx.is_mock)
-
-            root_node = parse_layout_node(spec.layout_data)
-            canvas_rect = Rect(0, 0, ctx.width, ctx.height)
-            root_node.layout_and_render(draw, canvas_rect, ctx)
+            root = parse_layout_node(spec.layout_data)
+            root.layout_and_render(draw, canvas_rect, ctx)
+            if ctx.presentation != "interactive" and not root.has_button_bar():
+                ButtonBarWidget().render(
+                    draw,
+                    Rect(20, max(0, ctx.height - 46), ctx.width - 20, ctx.height - 6),
+                    ctx,
+                )
             return True
         except Exception as e:
             logger.error("Error rendering dashboard %s: %s", dashboard_id, e)
-            return False
+            TextNoticeWidget(
+                title=f"Dashboard Render Error ({dashboard_id})",
+                body=f"Could not render layout: {e}",
+                badge="ERROR",
+            ).render(draw, canvas_rect.inset(24), ctx)
+            return True
 
 
-# Global registry instance
 REGISTRY = DashboardRegistry()

@@ -201,41 +201,58 @@ func TestConfigureGestureHandlers_WiresViewAndRefresh(t *testing.T) {
 
 	tc.configureGestureHandlers(gd, cancel)
 
-	if gd.OnBusesTap == nil || gd.OnBikesTap == nil ||
-		gd.OnWeatherTap == nil || gd.OnBrightnessTap == nil ||
-		gd.OnLightTap == nil || gd.OnRefreshTap == nil || gd.OnSingleTap == nil ||
+	if gd.OnViewSlotTap == nil || gd.OnBrightnessTap == nil ||
+		gd.OnRefreshTap == nil || gd.OnSingleTap == nil ||
 		gd.OnDoubleTap == nil || gd.OnTopLeftTap == nil || gd.OnTopRightTap == nil ||
 		gd.OnBottomLeftTap == nil {
 		t.Fatal("expected all gesture handlers to be wired")
 	}
 
-	// Bikes button sets morning view and queues a refresh.
-	gd.OnBikesTap(0, 0)
-	if tc.getViewMode() != "morning" {
-		t.Errorf("bikes tap should set morning view, got %s", tc.getViewMode())
+	// Default views are [transit_bus, micromobility, weather].
+	gd.OnViewSlotTap(0, 0, 0)
+	if tc.getViewMode() != "transit_bus" {
+		t.Errorf("slot 0 tap should set transit_bus view, got %s", tc.getViewMode())
 	}
 	select {
 	case <-tc.refreshCh:
 	default:
-		t.Error("bikes tap should enqueue a refresh")
+		t.Error("slot 0 tap should enqueue a refresh")
 	}
 
-	// Buses button sets evening view.
-	gd.OnBusesTap(0, 0)
-	if tc.getViewMode() != "evening" {
-		t.Errorf("buses tap should set evening view, got %s", tc.getViewMode())
+	gd.OnViewSlotTap(1, 0, 0)
+	if tc.getViewMode() != "micromobility" {
+		t.Errorf("slot 1 tap should set micromobility view, got %s", tc.getViewMode())
+	}
+	select {
+	case <-tc.refreshCh:
+	default:
 	}
 
-	// Weather button sets weather view and queues a refresh.
-	gd.OnWeatherTap(0, 0)
+	gd.OnViewSlotTap(2, 0, 0)
 	if tc.getViewMode() != "weather" {
-		t.Errorf("weather tap should set weather view, got %s", tc.getViewMode())
+		t.Errorf("slot 2 tap should set weather view, got %s", tc.getViewMode())
 	}
 	select {
 	case <-tc.refreshCh:
 	default:
-		t.Error("weather tap should enqueue a refresh")
+		t.Error("slot 2 tap should enqueue a refresh")
 	}
+	// Out-of-bounds slot is a safe no-op.
+	gd.OnViewSlotTap(9, 0, 0)
+
+	// Non-interactive presentation gates button taps cleanly.
+	tc.setPresentation("idle")
+	gd.OnViewSlotTap(0, 0, 0)
+	if tc.getViewMode() != "weather" {
+		t.Errorf("non-interactive slot tap must not change view, got %s", tc.getViewMode())
+	}
+	gd.OnDoubleTap(0, 0)
+	gd.OnTopLeftTap(0, 0)
+	gd.OnTopRightTap(0, 0)
+	gd.OnBottomLeftTap(0, 0)
+	gd.OnBrightnessTap(0, 0)
+	gd.OnRefreshTap(0, 0)
+	tc.setPresentation("interactive")
 }
 
 func TestConfigureGestureHandlers_AllButtonsAndCorners(t *testing.T) {
@@ -250,16 +267,15 @@ func TestConfigureGestureHandlers_AllButtonsAndCorners(t *testing.T) {
 
 	tc.configureGestureHandlers(gd, cancel)
 
-	// Light / Brightness button cycles the frontlight.
-	gd.OnLightTap(0, 0)
+	// Brightness button cycles the frontlight.
 	gd.OnBrightnessTap(0, 0)
 	// Top-left and refresh enqueue refresh signals.
 	gd.OnTopLeftTap(0, 0)
 	gd.OnRefreshTap(0, 0)
 	// Bottom-left cycles the view.
-	tc.lastRenderedView = "evening"
+	tc.lastRenderedView = "micromobility"
 	gd.OnBottomLeftTap(0, 0)
-	if tc.getViewMode() != "morning" && tc.getViewMode() != "evening" {
+	if tc.getViewMode() != "weather" && tc.getViewMode() != "transit_bus" {
 		t.Errorf("unexpected view after bottom-left tap: %s", tc.getViewMode())
 	}
 	// Single tap should not panic.
@@ -295,7 +311,6 @@ func TestScreenOnlyActionsDoNotArmFastPoll(t *testing.T) {
 
 	// Frontlight actions are screen-only: they must NOT pin fast polling.
 	gd.OnSingleTap(0, 0)
-	gd.OnLightTap(0, 0)
 	gd.OnBrightnessTap(0, 0)
 	if armed := tc.overlayNow().FastPoll(time.Now()); armed {
 		t.Error("screen-only actions must not arm the fast-poll hold")
@@ -327,7 +342,7 @@ func TestRunOneshotRendersAndExitsWithoutCleanup(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		w.Header().Set("X-Kindle-Poll-Interval", "60")
+		w.Header().Set("X-FolioCast-Poll-Interval", "60")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -396,7 +411,8 @@ func TestPostDiagnosticsUploadsReport(t *testing.T) {
 	defer srv.Close()
 
 	tc := NewTrackerClient(srv.URL, "auto")
-	tc.postDiagnostics(false)
+	tc.postDiagnostics(context.Background(), false)
+	tc.Wait()
 
 	select {
 	case pair := <-got:
@@ -523,10 +539,10 @@ func TestHandleNetworkErrorIncrementsCounter(t *testing.T) {
 	tc.handleNetworkError(ctx)
 
 	tc.mu.Lock()
-	count := tc.consecutiveErrors
+	count := tc.consecutiveFailures
 	tc.mu.Unlock()
 	if count < 1 {
-		t.Errorf("expected consecutiveErrors >= 1, got %d", count)
+		t.Errorf("expected consecutiveFailures >= 1, got %d", count)
 	}
 }
 
@@ -545,7 +561,7 @@ func TestHandleNetworkError_RediscoveryResetsCounter(t *testing.T) {
 		t.Errorf("expected rediscovered server URL, got %s", tc.getServerURL())
 	}
 	tc.mu.Lock()
-	count := tc.consecutiveErrors
+	count := tc.consecutiveFailures
 	tc.mu.Unlock()
 	if count != 0 {
 		t.Errorf("expected error counter reset after rediscovery, got %d", count)
@@ -684,7 +700,8 @@ func TestMiscMissingBranches(t *testing.T) {
 	}))
 	defer srv.Close()
 	tc := NewTrackerClient(srv.URL, "auto")
-	tc.postDiagnostics(true)
+	tc.postDiagnostics(context.Background(), true)
+	tc.Wait()
 	var postedBody string
 	select {
 	case postedBody = <-doneCh:
@@ -709,8 +726,8 @@ func TestMiscMissingBranches(t *testing.T) {
 	tcCycle := NewTrackerClient("http://127.0.0.1:8000", "auto")
 	tcCycle.lastRenderedView = ""
 	tcCycle.cycleViewMode()
-	if tcCycle.getViewMode() != "morning" {
-		t.Errorf("expected morning view after cycle from auto with empty last, got %s", tcCycle.getViewMode())
+	if tcCycle.getViewMode() != "transit_bus" {
+		t.Errorf("expected transit_bus view after cycle from auto with empty last, got %s", tcCycle.getViewMode())
 	}
 
 	tcPres := NewTrackerClient("http://127.0.0.1:8000", "auto")
@@ -722,22 +739,22 @@ func TestMiscMissingBranches(t *testing.T) {
 
 func TestCycleViewMode_ModularViews(t *testing.T) {
 	tc := NewTrackerClient("http://127.0.0.1:8000", "auto")
-	tc.applyResponsePolicy("v=1;phase=morning;views=weather,morning,evening", 60)
+	tc.applyResponsePolicy("v=2;phase=peak;views=weather,transit_bus,micromobility", 60)
 
-	tc.lastRenderedView = "evening"
+	tc.lastRenderedView = "micromobility"
 	view := tc.cycleViewMode()
 	if view != "weather" {
 		t.Errorf("expected weather view, got %s", view)
 	}
 
 	view = tc.cycleViewMode()
-	if view != "morning" {
-		t.Errorf("expected morning view, got %s", view)
+	if view != "transit_bus" {
+		t.Errorf("expected transit_bus view, got %s", view)
 	}
 
 	view = tc.cycleViewMode()
-	if view != "evening" {
-		t.Errorf("expected evening view, got %s", view)
+	if view != "micromobility" {
+		t.Errorf("expected micromobility view, got %s", view)
 	}
 
 	view = tc.cycleViewMode()
@@ -757,7 +774,7 @@ func TestGetServerURL_InvokesAutoDiscover(t *testing.T) {
 	defer func() { os.Args = origArgs }()
 	os.Args = []string{"tracker"}
 
-	for _, cfgFile := range []string{FallbackConfigFile, LegacyFallbackConfigFile} {
+	for _, cfgFile := range []string{FallbackConfigFile} {
 		if _, err := os.Stat(cfgFile); err == nil {
 			origContent, _ := os.ReadFile(cfgFile)
 			_ = os.Remove(cfgFile)
@@ -871,13 +888,13 @@ func TestEnsurePrivateDir_Branches(t *testing.T) {
 }
 
 func TestNewTrackerClient_Views(t *testing.T) {
-	tc1 := NewTrackerClient("http://127.0.0.1:8000", "morning")
-	if tc1.getViewMode() != "morning" {
-		t.Errorf("expected morning view, got %s", tc1.getViewMode())
+	tc1 := NewTrackerClient("http://127.0.0.1:8000", "transit_bus")
+	if tc1.getViewMode() != "transit_bus" {
+		t.Errorf("expected transit_bus view, got %s", tc1.getViewMode())
 	}
-	tc2 := NewTrackerClient("http://127.0.0.1:8000", "evening")
-	if tc2.getViewMode() != "evening" {
-		t.Errorf("expected evening view, got %s", tc2.getViewMode())
+	tc2 := NewTrackerClient("http://127.0.0.1:8000", "micromobility")
+	if tc2.getViewMode() != "micromobility" {
+		t.Errorf("expected micromobility view, got %s", tc2.getViewMode())
 	}
 }
 

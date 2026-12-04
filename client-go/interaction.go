@@ -12,7 +12,7 @@ import (
 // (docs/architecture.md §3.2):
 //
 //   - Policy: the server-advised parameters for the active schedule phase,
-//     delivered in the signed X-Tracker-Policy header.
+//     delivered in the signed X-FolioCast-Policy header.
 //   - Overlay: the client-owned interaction overlay (idle -> session -> hold)
 //     that temporarily overrides the phase while a person is using the device.
 //
@@ -20,13 +20,13 @@ import (
 // TrackerClient wrappers apply it under tc.mu in O(1), so the input event pump
 // never blocks on it.
 
-// PolicyHeader carries the client policy in signed dashboard responses.
-const PolicyHeader = "X-Tracker-Policy"
+// PolicyHeader carries the client policy in signed FolioCast v2 responses.
+const PolicyHeader = "X-FolioCast-Policy"
 
 // Bounds for parsePolicy. Values outside the numeric ranges are clamped;
 // anything malformed rejects the whole header (fail safe to defaults).
 const (
-	maxPolicyLen   = 256
+	maxPolicyLen   = 512
 	maxPolicyParts = 16
 	maxPolicyEpoch = 32503680000 // 3000-01-01: anything later is nonsense
 )
@@ -81,6 +81,7 @@ func defaultPolicy() Policy {
 		Hold:              45 * time.Minute,
 		SessionBrightness: 8,
 		SessionWarmth:     12,
+		Views:             []string{"transit_bus", "micromobility", "weather"},
 	}
 }
 
@@ -103,9 +104,9 @@ func parseClampedSeconds(s string, lo, hi int64) (time.Duration, bool) {
 	return time.Duration(clampInt(n, lo, hi)) * time.Second, true
 }
 
-// parsePolicy strictly parses an X-Tracker-Policy value:
+// parsePolicy strictly parses an X-FolioCast-Policy value (v=2):
 //
-//	v=1;phase=<name>;until=<epoch>;suspend=0|1;session=<s>;fast=<s>;hold=<s>;sl=<b>,<w>
+//	v=2;phase=<name>;until=<epoch>;suspend=0|1;session=<s>;fast=<s>;hold=<s>;sl=<b>,<w>;views=<v1,v2,v3>
 //
 // "v" is required and must be 1. Unknown keys are ignored (forward
 // compatible); numeric values are clamped to their documented ranges; a
@@ -146,7 +147,7 @@ func (p *Policy) setField(key, val string) bool {
 	var ok bool
 	switch key {
 	case "v":
-		ok = val == "1"
+		ok = val == "2"
 	case "phase":
 		p.Phase, ok = val, policyPhaseRe.MatchString(val)
 	case "until":

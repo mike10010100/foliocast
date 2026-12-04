@@ -1,12 +1,11 @@
-"""Filesystem locations shared by the server modules.
+"""Filesystem locations shared by FolioCast v2 server modules.
 
-Release artifacts (the OTA binary, its manifest and the server identity files)
-live "next to tracker-arm": the ``server/`` directory first, then the
-repository root. In Docker both resolve to ``/app/``.
+Release artifacts (the OTA binary, its manifest, and the server identity files)
+live next to ``foliocast-arm``: ``server/`` first, then the repository root.
+In Docker both resolve to ``/app/``.
 
-Mutable runtime state (the GTFS index and the control token) lives in
-``CACHE_DIR``: the ``CACHE_DIR`` env var if set, else ``/app/cache`` when that
-directory exists or can be created, else ``<repo>/cache``.
+Mutable runtime state (feed indices, control token, and read-only config
+fallbacks) lives in ``CACHE_DIR``.
 """
 
 import os
@@ -31,7 +30,7 @@ def find_artifact(name: str) -> Optional[str]:
 
 
 def resolve_cache_dir() -> str:
-    """Resolves CACHE_DIR (see module docstring). Never raises."""
+    """Resolves CACHE_DIR. Never raises."""
     env = os.environ.get("CACHE_DIR", "").strip()
     if env:
         return env
@@ -42,26 +41,6 @@ def resolve_cache_dir() -> str:
     except OSError:
         pass
     return os.path.join(REPO_DIR, "cache")
-
-
-def resolve_dashboards_dir() -> str:
-    """Resolves DASHBOARDS_DIR. Never raises."""
-    env = os.environ.get("DASHBOARDS_DIR", "").strip()
-    if env:
-        return env
-    docker_dash_dir = "/app/config/dashboards"
-    try:
-        os.makedirs(docker_dash_dir, exist_ok=True)
-        if os.access(docker_dash_dir, os.W_OK):
-            return docker_dash_dir
-    except OSError:
-        pass
-    repo_dash_dir = os.path.join(REPO_DIR, "config", "dashboards")
-    try:
-        os.makedirs(repo_dash_dir, exist_ok=True)
-    except OSError:
-        pass
-    return repo_dash_dir
 
 
 def resolve_config_dir() -> str:
@@ -80,24 +59,58 @@ def resolve_config_dir() -> str:
     return repo_cfg
 
 
-def resolve_location_config_path() -> str:
-    """Search order for location configuration:
-
-    1. $LOCATION_CONFIG env var if set
-    2. /app/config/location.json if present
-    3. <repo>/config/location.json
-    """
-    env = os.environ.get("LOCATION_CONFIG", "").strip()
+def resolve_dashboards_dir() -> str:
+    """Resolves DASHBOARDS_DIR. Never raises."""
+    env = os.environ.get("DASHBOARDS_DIR", "").strip()
     if env:
         return env
-    docker_path = "/app/config/location.json"
-    if os.path.exists(docker_path):
-        return docker_path
-    return os.path.join(REPO_DIR, "config", "location.json")
+    dash_dir = os.path.join(resolve_config_dir(), "dashboards")
+    try:
+        os.makedirs(dash_dir, exist_ok=True)
+        if os.access(dash_dir, os.W_OK):
+            return dash_dir
+    except OSError:
+        pass
+    return os.path.join(REPO_DIR, "config", "dashboards")
+
+
+def _resolve_config_file(env_name: str, filename: str) -> str:
+    """
+    Search order for mutable JSON config files (site.json, feeds.json, schedule.json):
+    1. Explicit environment variable override.
+    2. Primary config path (<config_dir>/<filename>) if writable or already present
+       without a newer fallback in CACHE_DIR.
+    3. Writable fallback in <CACHE_DIR>/<filename> when present (survives container restarts
+       when /app/config is mounted read-only).
+    """
+    env = os.environ.get(env_name, "").strip()
+    if env:
+        return env
+    primary = os.path.join(resolve_config_dir(), filename)
+    fallback = os.path.join(resolve_cache_dir(), filename)
+    if os.path.exists(fallback):
+        primary_writable = os.access(
+            primary if os.path.exists(primary) else os.path.dirname(primary), os.W_OK
+        )
+        if not os.path.exists(primary) or not primary_writable:
+            return fallback
+    return primary
+
+
+def resolve_site_config_path() -> str:
+    return _resolve_config_file("SITE_CONFIG", "site.json")
+
+
+def resolve_feeds_config_path() -> str:
+    return _resolve_config_file("FEEDS_CONFIG", "feeds.json")
+
+
+def resolve_schedule_config_path() -> str:
+    return _resolve_config_file("SCHEDULE_CONFIG", "schedule.json")
 
 
 def resolve_data_dir() -> str:
-    """Resolves data directory (server/data/). Never raises."""
+    """Resolves bundled seed data directory (server/data/). Never raises."""
     env = os.environ.get("DATA_DIR", "").strip()
     if env:
         return env

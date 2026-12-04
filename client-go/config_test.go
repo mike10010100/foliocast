@@ -18,24 +18,24 @@ func TestResolveServerURL(t *testing.T) {
 	}{
 		{
 			name: "CLI flag with space",
-			args: []string{"/tmp/tracker", "-server", "http://10.0.0.5:8000"},
+			args: []string{"/tmp/foliocast-arm", "-server", "http://10.0.0.5:8000"},
 			want: "http://10.0.0.5:8000",
 		},
 		{
 			name: "CLI flag with equals",
-			args: []string{"/tmp/tracker", "-server=http://10.0.0.6:8000"},
+			args: []string{"/tmp/foliocast-arm", "-server=http://10.0.0.6:8000"},
 			want: "http://10.0.0.6:8000",
 		},
 		{
-			name: "CLI double-dash flag",
-			args: []string{"/tmp/tracker", "--server", "http://10.0.0.7:8000"},
+			name: "CLI double-dash flag without scheme",
+			args: []string{"/tmp/foliocast-arm", "--server", "10.0.0.7:8000"},
 			want: "http://10.0.0.7:8000",
 		},
 		{
 			name: "Environment variable priority over file",
-			args: []string{"/tmp/tracker"},
+			args: []string{"/tmp/foliocast-arm"},
 			getenv: func(k string) string {
-				if k == "TRACKER_SERVER" {
+				if k == "FOLIOCAST_SERVER" {
 					return "http://env-server:8000"
 				}
 				return ""
@@ -47,10 +47,10 @@ func TestResolveServerURL(t *testing.T) {
 		},
 		{
 			name:   "File fallback when no CLI or ENV",
-			args:   []string{"/tmp/tracker"},
+			args:   []string{"/tmp/foliocast-arm"},
 			getenv: func(k string) string { return "" },
 			readFile: func(path string) ([]byte, error) {
-				if path == "/mnt/us/documents/tracker_server.txt" {
+				if path == ServerConfigFile {
 					return []byte("http://kindle-file:8000\n"), nil
 				}
 				return nil, errors.New("not found")
@@ -59,7 +59,7 @@ func TestResolveServerURL(t *testing.T) {
 		},
 		{
 			name:   "Default fallback",
-			args:   []string{"/tmp/tracker"},
+			args:   []string{"/tmp/foliocast-arm"},
 			getenv: func(k string) string { return "" },
 			readFile: func(path string) ([]byte, error) {
 				return nil, errors.New("not found")
@@ -70,8 +70,7 @@ func TestResolveServerURL(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ResolveServerURL(tt.args, tt.getenv, tt.readFile)
-			if got != tt.want {
+			if got := ResolveServerURL(tt.args, tt.getenv, tt.readFile); got != tt.want {
 				t.Errorf("ResolveServerURL() = %q, want %q", got, tt.want)
 			}
 		})
@@ -79,29 +78,23 @@ func TestResolveServerURL(t *testing.T) {
 }
 
 func TestResolveServerURLWithDiscoverer(t *testing.T) {
-	mockDiscover := func() (string, error) {
-		return "http://192.168.86.77:8000", nil
-	}
-
 	got := ResolveServerURLWithDiscoverer(
-		[]string{"/tmp/tracker"},
+		[]string{"/tmp/foliocast-arm"},
 		func(k string) string { return "" },
 		func(p string) ([]byte, error) { return nil, errors.New("no file") },
-		mockDiscover,
+		func() (string, error) { return "http://192.168.86.77:8000", nil },
 	)
-
-	want := "http://192.168.86.77:8000"
-	if got != want {
-		t.Errorf("ResolveServerURLWithDiscoverer() = %q, want %q", got, want)
+	if got != "http://192.168.86.77:8000" {
+		t.Errorf("ResolveServerURLWithDiscoverer() = %q", got)
 	}
 }
 
 func TestGetServerURL_EnvOverride(t *testing.T) {
 	originalArgs := os.Args
-	os.Args = []string{"/tmp/tracker"}
+	os.Args = []string{"/tmp/foliocast-arm"}
 	defer func() { os.Args = originalArgs }()
 
-	t.Setenv("TRACKER_SERVER", "http://env-injected:8000")
+	t.Setenv("FOLIOCAST_SERVER", "http://env-injected:8000")
 	if got := GetServerURL(); got != "http://env-injected:8000" {
 		t.Errorf("GetServerURL() = %q, want env override", got)
 	}
@@ -109,13 +102,11 @@ func TestGetServerURL_EnvOverride(t *testing.T) {
 
 func TestGetServerURL_DefaultFallback(t *testing.T) {
 	originalArgs := os.Args
-	os.Args = []string{"/tmp/tracker"}
+	os.Args = []string{"/tmp/foliocast-arm"}
 	defer func() { os.Args = originalArgs }()
 
-	// Clear env override; unreadable config files fall through to discovery
-	// (disabled) and finally the default candidate list.
-	t.Setenv("TRACKER_SERVER", "")
-	GetServerURL() // must not panic; returns some default
+	t.Setenv("FOLIOCAST_SERVER", "")
+	GetServerURL()
 }
 
 func TestResolveRunMode(t *testing.T) {
@@ -124,15 +115,15 @@ func TestResolveRunMode(t *testing.T) {
 		args []string
 		want RunMode
 	}{
-		{"default resident", []string{"/tmp/tracker"}, ModeResident},
-		{"explicit resident", []string{"/tmp/tracker", "-resident"}, ModeResident},
-		{"oneshot", []string{"/tmp/tracker", "-oneshot"}, ModeOneshot},
-		{"oneshot double dash", []string{"/tmp/tracker", "--oneshot"}, ModeOneshot},
-		{"sleep", []string{"/tmp/tracker", "-sleep"}, ModeSleep},
-		{"sleep double dash", []string{"/tmp/tracker", "--sleep"}, ModeSleep},
-		{"oneshot wins over sleep", []string{"/tmp/tracker", "-sleep", "-oneshot"}, ModeOneshot},
-		{"oneshot wins regardless of order", []string{"/tmp/tracker", "-oneshot", "-sleep"}, ModeOneshot},
-		{"resident after sleep", []string{"/tmp/tracker", "-sleep", "-resident"}, ModeResident},
+		{"default resident", []string{"/tmp/foliocast-arm"}, ModeResident},
+		{"explicit resident", []string{"/tmp/foliocast-arm", "-resident"}, ModeResident},
+		{"oneshot", []string{"/tmp/foliocast-arm", "-oneshot"}, ModeOneshot},
+		{"oneshot double dash", []string{"/tmp/foliocast-arm", "--oneshot"}, ModeOneshot},
+		{"sleep", []string{"/tmp/foliocast-arm", "-sleep"}, ModeSleep},
+		{"sleep-suspend flag", []string{"/tmp/foliocast-arm", "-sleep-suspend"}, ModeSleepSuspend},
+		{"sleep + suspend combo", []string{"/tmp/foliocast-arm", "-sleep", "-suspend"}, ModeSleepSuspend},
+		{"oneshot wins over sleep", []string{"/tmp/foliocast-arm", "-sleep", "-oneshot"}, ModeOneshot},
+		{"resident after sleep", []string{"/tmp/foliocast-arm", "-sleep", "-resident"}, ModeResident},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -143,24 +134,12 @@ func TestResolveRunMode(t *testing.T) {
 	}
 }
 
-func TestWantsSuspend(t *testing.T) {
-	if wantsSuspend([]string{"/tmp/tracker", "-sleep"}) {
-		t.Error("sleep without -suspend should not enable suspend")
-	}
-	if !wantsSuspend([]string{"/tmp/tracker", "-sleep", "-suspend"}) {
-		t.Error("-suspend should enable suspend")
-	}
-	if !wantsSuspend([]string{"/tmp/tracker", "--suspend"}) {
-		t.Error("--suspend should enable suspend")
-	}
-}
-
-func TestModeFlags(t *testing.T) {
+func TestModeFlagsAndStrings(t *testing.T) {
 	cases := map[string][]string{
 		"resident":      {"-resident"},
 		"oneshot":       {"-oneshot"},
 		"sleep":         {"-sleep"},
-		"sleep-suspend": {"-sleep", "-suspend"},
+		"sleep-suspend": {"-sleep-suspend"},
 		"bogus":         nil,
 	}
 	for name, want := range cases {
@@ -175,30 +154,19 @@ func TestModeFlags(t *testing.T) {
 			}
 		}
 	}
-}
 
-func TestCurrentModeName(t *testing.T) {
-	origMode, origArgs := currentRunMode, os.Args
-	defer func() { currentRunMode, os.Args = origMode, origArgs }()
-
-	currentRunMode = ModeResident
-	if got := currentModeName(); got != "resident" {
-		t.Errorf("got %q, want resident", got)
-	}
-	currentRunMode = ModeSleep
-	os.Args = []string{"/tmp/tracker", "-sleep"}
-	if got := currentModeName(); got != "sleep" {
-		t.Errorf("got %q, want sleep", got)
-	}
-	os.Args = []string{"/tmp/tracker", "-sleep", "-suspend"}
-	if got := currentModeName(); got != "sleep-suspend" {
-		t.Errorf("got %q, want sleep-suspend", got)
-	}
-}
-
-func TestRunModeString(t *testing.T) {
-	if ModeResident.String() != "resident" || ModeOneshot.String() != "oneshot" || ModeSleep.String() != "sleep" {
-		t.Errorf("unexpected mode strings: %s %s %s", ModeResident, ModeOneshot, ModeSleep)
+	origMode := currentRunMode
+	defer func() { currentRunMode = origMode }()
+	for mode, want := range map[RunMode]string{
+		ModeResident:     "resident",
+		ModeOneshot:      "oneshot",
+		ModeSleep:        "sleep",
+		ModeSleepSuspend: "sleep-suspend",
+	} {
+		currentRunMode = mode
+		if got := currentModeName(); got != want {
+			t.Errorf("currentModeName() = %q, want %q", got, want)
+		}
 	}
 }
 
@@ -208,62 +176,18 @@ func TestResolveViewMode(t *testing.T) {
 		args []string
 		want string
 	}{
-		{
-			name: "Default auto without flags",
-			args: []string{"/tmp/tracker"},
-			want: "auto",
-		},
-		{
-			name: "CLI flag morning with space",
-			args: []string{"/tmp/tracker", "-view", "morning"},
-			want: "morning",
-		},
-		{
-			name: "CLI flag evening with space",
-			args: []string{"/tmp/tracker", "--view", "evening"},
-			want: "evening",
-		},
-		{
-			name: "CLI flag morning with equals",
-			args: []string{"/tmp/tracker", "-view=morning"},
-			want: "morning",
-		},
-		{
-			name: "CLI flag evening with equals",
-			args: []string{"/tmp/tracker", "--view=evening"},
-			want: "evening",
-		},
-		{
-			name: "Case insensitive",
-			args: []string{"/tmp/tracker", "-view=MORNING"},
-			want: "morning",
-		},
-		{
-			name: "Weather and custom dashboard IDs preserved",
-			args: []string{"/tmp/foliocast-arm", "-view=weather"},
-			want: "weather",
-		},
-		{
-			name: "Custom dashboard ID with hyphen and underscore",
-			args: []string{"/tmp/foliocast-arm", "--view", "home_assistant-1"},
-			want: "home_assistant-1",
-		},
-		{
-			name: "Invalid view characters fall back to auto",
-			args: []string{"/tmp/foliocast-arm", "-view=../evil"},
-			want: "auto",
-		},
-		{
-			name: "Empty view falls back to auto",
-			args: []string{"/tmp/foliocast-arm", "-view="},
-			want: "auto",
-		},
+		{"default auto", []string{"/tmp/foliocast-arm"}, "auto"},
+		{"space flag", []string{"/tmp/foliocast-arm", "-view", "transit_bus"}, "transit_bus"},
+		{"double dash", []string{"/tmp/foliocast-arm", "--view", "transit_rail"}, "transit_rail"},
+		{"equals flag", []string{"/tmp/foliocast-arm", "-view=micromobility"}, "micromobility"},
+		{"case insensitive", []string{"/tmp/foliocast-arm", "-view=WEATHER"}, "weather"},
+		{"custom id", []string{"/tmp/foliocast-arm", "--view", "home_assistant-1"}, "home_assistant-1"},
+		{"invalid rejected", []string{"/tmp/foliocast-arm", "-view=../evil"}, "auto"},
+		{"empty fallback", []string{"/tmp/foliocast-arm", "-view="}, "auto"},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ResolveViewMode(tt.args)
-			if got != tt.want {
+			if got := ResolveViewMode(tt.args); got != tt.want {
 				t.Errorf("ResolveViewMode() = %q, want %q", got, tt.want)
 			}
 		})
@@ -275,8 +199,9 @@ func TestResolveServerURLWithDiscoverer_CandidateProbeWithContext(t *testing.T) 
 	defer func() { DefaultCandidateServers = origCandidates }()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead && r.URL.Path == "/tracker-arm" {
+		if r.URL.Path == "/identity" {
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"service":"foliocast"}`))
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -285,7 +210,7 @@ func TestResolveServerURLWithDiscoverer_CandidateProbeWithContext(t *testing.T) 
 
 	DefaultCandidateServers = []string{srv.URL}
 	got := ResolveServerURLWithDiscoverer(
-		[]string{"/tmp/tracker"},
+		[]string{"/tmp/foliocast-arm"},
 		func(string) string { return "" },
 		func(string) ([]byte, error) { return nil, os.ErrNotExist },
 		func() (string, error) { return "", os.ErrNotExist },

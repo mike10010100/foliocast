@@ -1,0 +1,1171 @@
+"""Unit tests for observations.py and all FolioCast v2 feed providers."""
+
+import io
+import json
+import os
+import tempfile
+import unittest
+import urllib.error
+import zipfile
+from datetime import datetime
+from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
+
+import observations
+import providers
+import site_config
+from google.transit import gtfs_realtime_pb2
+from providers.citibike_nyc import CitiBikeNYCProvider, clean_nyc_station_name
+from providers.gbfs_generic import (
+    GenericGBFSProvider,
+    compact_gbfs_station,
+    extract_gbfs_stations,
+    select_closest_gbfs_stations,
+    sort_stations_by_ebike_priority,
+)
+from providers.gtfs_generic import (
+    GenericGTFSProvider,
+    estimate_departure_epoch,
+    format_clock,
+    format_eta,
+    hms_to_secs,
+)
+from providers.http_json import (
+    HttpJsonFeedProvider,
+    StaticFeedProvider,
+    SystemFeedProvider,
+    resolve_field_path,
+)
+from providers.njt_bus import NJTransitBusProvider, select_hoboken_126_stops
+from providers.njt_rail import (
+    NJTransitRailProvider,
+    _normalize_rail_item,
+    select_nearest_rail_station,
+)
+from providers.weather_openmeteo import (
+    OpenMeteoWeatherProvider,
+    build_mock_weather,
+    interpret_wmo_code,
+)
+
+NY_TZ = ZoneInfo("America/New_York")
+
+
+class _FakeURLResp:
+    def __init__(self, payload: object) -> None:
+        self._raw = json.dumps(payload).encode("utf-8")
+
+    def read(self, n: int = -1) -> bytes:
+        return self._raw if n < 0 else self._raw[:n]
+
+    def __enter__(self) -> "_FakeURLResp":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def _make_sample_gtfs_zip(*, use_calendar_dates_only: bool = False) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "routes.txt",
+            "route_id,route_short_name,route_long_name\nR1,126,Hoboken - NYC\n",
+        )
+        zf.writestr(
+            "trips.txt",
+            "route_id,service_id,trip_id,trip_headsign\nR1,SVC1,T1,Port Authority\nR1,SVC1,T2,Midtown Express\n",
+        )
+        zf.writestr(
+            "stops.txt",
+            "stop_id,stop_code,stop_name,stop_lat,stop_lon\nS1,1001,Willow Ave & 11th St,40.7501,-74.0321\n",
+        )
+        zf.writestr(
+            "stop_times.txt",
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            "T1,08:05:00,08:05:00,S1,1\n"
+            "T2,08:15:00,08:15:00,S1,1\n",
+        )
+        if use_calendar_dates_only:
+            zf.writestr(
+                "calendar_dates.txt",
+                "service_id,date,exception_type\nSVC1,20261012,1\n",
+            )
+        else:
+            zf.writestr(
+                "calendar.txt",
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                "SVC1,1,1,1,1,1,1,1,20260101,20261231\n",
+            )
+            zf.writestr(
+                "calendar_dates.txt",
+                "service_id,date,exception_type\nSVC1,20261013,2\n",
+            )
+    return buf.getvalue()
+
+
+def _make_rt_trip_updates_bytes(trip_id: str, stop_id: str, delay_sec: int) -> bytes:
+    feed = gtfs_realtime_pb2.FeedMessage()
+    feed.header.gtfs_realtime_version = "2.0"
+    ent = feed.entity.add()
+    ent.id = "e1"
+    ent.trip_update.trip.trip_id = trip_id
+    stu = ent.trip_update.stop_time_update.add()
+    stu.stop_id = stop_id
+    stu.departure.delay = delay_sec
+    return feed.SerializeToString()
+
+
+def _make_rt_vehicle_positions_bytes(trip_id: str, occupancy_status: int) -> bytes:
+    feed = gtfs_realtime_pb2.FeedMessage()
+    feed.header.gtfs_realtime_version = "2.0"
+    ent = feed.entity.add()
+    ent.id = "v1"
+    ent.vehicle.trip.trip_id = trip_id
+    ent.vehicle.occupancy_status = occupancy_status
+    return feed.SerializeToString()
+
+
+class TestObservationsAndProviderBase(unittest.TestCase):
+    def test_observations_to_dict_and_statuses(self):
+        dep = observations.Departure(
+            route="126",
+            headsign="Port Authority",
+            stop_id="S1",
+            eta_text="5 MIN",
+            minutes=5,
+            epoch=1700000300.0,
+            track="3",
+            train_id="1152",
+            status_text="On Time",
+            occupancy="MANY_SEATS_AVAILABLE",
+            is_live=True,
+            mode="bus",
+        )
+        stop = observations.TransitStop(
+            id="S1",
+            name="Willow & 11th",
+            walk_min=3,
+            direction="NYC",
+            lat=40.75,
+            lon=-74.03,
+        )
+        sched = observations.TransitStopSchedule(stop=stop, departures=[dep])
+        snap = observations.TransitSnapshot(
+            agency="NJT",
+            mode="bus",
+            title="Route 126",
+            subtitle="Hoboken",
+            stops=[sched],
+        )
+        obs = observations.Observation(
+            data=snap,
+            status=observations.STATUS_OK,
+            as_of=1700000000.0,
+            source="gtfs-rt",
+            is_live=True,
+        )
+        self.assertEqual(obs.status, observations.STATUS_OK)
+        d = obs.to_dict()
+        self.assertEqual(d["status"], "ok")
+        self.assertEqual(d["data"]["stops"][0]["departures"][0]["route"], "126")
+        self.assertEqual(d["data"]["stops"][0]["departures"][0]["track"], "3")
+
+        stale_obs = observations.Observation(
+            data=snap,
+            status=observations.STATUS_STALE,
+            as_of=1700000000.0,
+            source="cache",
+        )
+        self.assertEqual(stale_obs.status, observations.STATUS_STALE)
+
+        err_obs = observations.Observation(
+            data=None, status=observations.STATUS_ERROR, error="down"
+        )
+        self.assertEqual(err_obs.status, observations.STATUS_ERROR)
+        self.assertIsNone(err_obs.to_dict()["data"])
+
+        ms = observations.MicromobilitySnapshot(
+            network="Citi Bike",
+            stations=[
+                observations.MicromobilityStation(
+                    id="st1",
+                    name="11th & Willow",
+                    full_name="11th & Willow",
+                    ebikes=4,
+                    classic_bikes=3,
+                    total_bikes=7,
+                    docks=8,
+                    walk_min=2,
+                    distance_m=160,
+                    is_returning=True,
+                )
+            ],
+        )
+        self.assertEqual(ms.to_dict()["stations"][0]["ebikes"], 4)
+
+        w_imp = build_mock_weather(site_config.default_site_config())
+        self.assertEqual(w_imp.temp_unit, "°F")
+        self.assertEqual(w_imp.speed_unit, "mph")
+        self.assertEqual(w_imp.to_dict()["temp_unit"], "°F")
+
+        zu = site_config.parse_site_config(
+            {
+                "version": 2,
+                "name": "Zürich HB",
+                "city": "Zürich",
+                "state": "",
+                "country": "CH",
+                "latitude": 47.37,
+                "longitude": 8.54,
+                "timezone": "Europe/Zurich",
+                "units": "metric",
+            }
+        )
+        w_met = build_mock_weather(zu)
+        self.assertEqual(w_met.temp_unit, "°C")
+        self.assertEqual(w_met.speed_unit, "km/h")
+
+    def test_provider_env_and_url_helpers(self):
+        with tempfile.TemporaryDirectory() as td:
+            env_path = os.path.join(td, ".env")
+            with open(env_path, "w", encoding="utf-8") as f:
+                f.write('# comment\nBADLINE\nTEST_FC_KEY="hello"\nTEST_FC_KEY2=world\n')
+            with patch.dict("os.environ", {}, clear=False):
+                os.environ.pop("TEST_FC_KEY", None)
+                os.environ.pop("TEST_FC_KEY2", None)
+                providers.load_env_file(env_path)
+                providers.load_env_file(os.path.join(td, "missing.env"))
+                self.assertEqual(os.environ.get("TEST_FC_KEY"), "hello")
+                self.assertEqual(os.environ.get("TEST_FC_KEY2"), "world")
+                self.assertEqual(
+                    providers.resolve_env_string("Bearer ${TEST_FC_KEY}"),
+                    "Bearer hello",
+                )
+                self.assertEqual(
+                    providers.resolve_env_headers(
+                        {"Authorization": "Bearer ${TEST_FC_KEY}"}
+                    ),
+                    {"Authorization": "Bearer hello"},
+                )
+                self.assertEqual(providers.resolve_env_headers({}), {})
+                os.environ.pop("TEST_FC_KEY", None)
+                os.environ.pop("TEST_FC_KEY2", None)
+
+        self.assertTrue(providers.is_valid_http_url("https://api.example.com/feed"))
+        self.assertTrue(providers.is_valid_http_url("http://192.168.1.5:8123/api"))
+        self.assertFalse(providers.is_valid_http_url("file:///etc/passwd"))
+        self.assertFalse(providers.is_valid_http_url("ftp://example.com"))
+        self.assertFalse(providers.is_valid_http_url(""))
+
+
+class TestGenericGTFSProvider(unittest.TestCase):
+    def setUp(self):
+        self.site = site_config.default_site_config()
+        self._td = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_time_helpers(self):
+        self.assertEqual(hms_to_secs("08:05:30"), 8 * 3600 + 5 * 60 + 30)
+        self.assertEqual(hms_to_secs("25:10:00"), 25 * 3600 + 10 * 60)
+        self.assertEqual(hms_to_secs("bad"), -1)
+        dt = datetime(2026, 10, 12, 8, 0, tzinfo=NY_TZ)
+        self.assertIn("AM", format_clock(dt.timestamp(), NY_TZ))
+        self.assertEqual(
+            format_eta(dt.timestamp() + 30, dt.timestamp(), True, NY_TZ)[0], 0
+        )
+        self.assertEqual(
+            format_eta(dt.timestamp() + 300, dt.timestamp(), True, NY_TZ)[0], 5
+        )
+        self.assertIn(
+            "○", format_eta(dt.timestamp() + 300, dt.timestamp(), False, NY_TZ)[1]
+        )
+        self.assertIn(
+            "AM", format_eta(dt.timestamp() + 5000, dt.timestamp(), True, NY_TZ)[1]
+        )
+        self.assertGreater(
+            estimate_departure_epoch("5 MIN", "", dt.timestamp()), dt.timestamp()
+        )
+        self.assertGreaterEqual(
+            estimate_departure_epoch("APPROACHING", "", dt.timestamp()), dt.timestamp()
+        )
+        self.assertGreater(
+            estimate_departure_epoch("", "08:30 AM", dt.timestamp()), dt.timestamp()
+        )
+        self.assertIsNone(estimate_departure_epoch("", "", dt.timestamp()))
+        self.assertIsNotNone(estimate_departure_epoch("DUE", "", dt.timestamp()))
+        self.assertIsNotNone(
+            estimate_departure_epoch("2026-10-12 08:30:00", "", dt.timestamp())
+        )
+
+    def test_static_index_rt_protobuf_delay_before_lookback_and_errors(self):
+        zip_bytes = _make_sample_gtfs_zip(use_calendar_dates_only=False)
+        tu_bytes = _make_rt_trip_updates_bytes("T1", "S1", 360)  # +6 min delay -> 08:11
+        vp_bytes = _make_rt_vehicle_positions_bytes("T1", 2)  # MANY_SEATS_AVAILABLE
+
+        prov = GenericGTFSProvider(
+            feed_id="gtfs_test",
+            agency="MBTA",
+            mode="bus",
+            static_url="https://example.com/gtfs.zip",
+            trip_updates_url="https://example.com/tu.pb",
+            vehicle_positions_url="https://example.com/vp.pb",
+            routes=["126"],
+            stops=[{"id": "S1"}],
+            cache_dir=self._td.name,
+            tz=NY_TZ,
+        )
+
+        idx = prov.build_index(zip_bytes, ["S1"])
+        self.assertIn("S1", idx["stops"])
+        self.assertIn("S1", idx["stop_meta"])
+        self.assertIn(
+            "SVC1",
+            prov.active_services(
+                idx, datetime(2026, 10, 12, 8, 0, tzinfo=NY_TZ).date()
+            ),
+        )
+        self.assertNotIn(
+            "SVC1",
+            prov.active_services(
+                idx, datetime(2026, 10, 13, 8, 0, tzinfo=NY_TZ).date()
+            ),
+        )
+
+        idx2 = prov.build_index(
+            _make_sample_gtfs_zip(use_calendar_dates_only=True), ["S1"]
+        )
+        self.assertIn(
+            "SVC1",
+            prov.active_services(
+                idx2, datetime(2026, 10, 12, 8, 0, tzinfo=NY_TZ).date()
+            ),
+        )
+        self.assertNotIn(
+            "SVC1",
+            prov.active_services(
+                idx2, datetime(2026, 10, 14, 8, 0, tzinfo=NY_TZ).date()
+            ),
+        )
+
+        now = datetime(2026, 10, 12, 8, 0, tzinfo=NY_TZ)
+        mock_obs = prov.fetch(self.site, is_mock=True, now=now)
+        self.assertEqual(mock_obs.status, observations.STATUS_OK)
+        self.assertTrue(mock_obs.data.stops[0].departures)
+
+        now_late = datetime(2026, 10, 12, 8, 8, tzinfo=NY_TZ)
+
+        def fake_get(url, **kwargs):
+            r = MagicMock()
+            r.raise_for_status.return_value = None
+            if "gtfs.zip" in url:
+                r.content = zip_bytes
+            elif "tu.pb" in url:
+                r.content = tu_bytes
+            else:
+                r.content = vp_bytes
+            return r
+
+        with patch.object(prov.session, "get", side_effect=fake_get):
+            prov.rebuild_index(["S1"])
+            obs = prov.fetch(
+                self.site, is_mock=False, allow_realtime=True, now=now_late
+            )
+        self.assertEqual(obs.status, observations.STATUS_OK)
+        deps = obs.data.stops[0].departures
+        self.assertTrue(any(d.is_live and d.minutes == 3 for d in deps))
+        self.assertEqual(obs.data.stops[0].stop.name, "Willow Ave & 11th St")
+
+        # Cached disk index reused + ensure_index(wait=True) + RT failure resilience
+        prov.invalidate()
+        with patch.object(
+            prov, "_download_static_zip", side_effect=RuntimeError("net down")
+        ):
+            self.assertIsNotNone(prov.ensure_index(["S1"], wait=True))
+            obs2 = prov.fetch(self.site, is_mock=False, allow_realtime=False, now=now)
+            self.assertEqual(obs2.status, observations.STATUS_OK)
+            prov.warm_up(self.site)
+        with patch.object(prov.session, "get", side_effect=RuntimeError("rt fail")):
+            prov._realtime_at = 0.0
+            obs_rt_fail = prov.fetch(
+                self.site, is_mock=False, allow_realtime=True, now=now
+            )
+            self.assertEqual(obs_rt_fail.status, observations.STATUS_OK)
+
+        prov_auto = GenericGTFSProvider(
+            feed_id="gtfs_auto",
+            agency="MBTA",
+            static_url="https://example.com/gtfs.zip",
+            routes=["126"],
+            stops=[{"id": "S1", "lat": 40.7501, "lon": -74.0321}],
+            cache_dir=os.path.join(self._td.name, "auto"),
+            tz=NY_TZ,
+        )
+        with patch.object(prov_auto, "_download_static_zip", return_value=zip_bytes):
+            prov_auto.rebuild_index(["S1"])
+            obs_auto = prov_auto.fetch(
+                self.site, is_mock=False, allow_realtime=False, now=now
+            )
+        self.assertEqual(obs_auto.status, observations.STATUS_OK)
+
+        # Additional RT TripUpdate arrival-time branch + bad-zip guard
+        feed_arr = gtfs_realtime_pb2.FeedMessage()
+        feed_arr.header.gtfs_realtime_version = "2.0"
+        ent_a = feed_arr.entity.add()
+        ent_a.id = "e2"
+        ent_a.trip_update.trip.trip_id = "T2"
+        stu_a = ent_a.trip_update.stop_time_update.add()
+        stu_a.stop_id = "S1"
+        stu_a.arrival.time = int(now_late.timestamp() + 420)
+        with patch.object(
+            prov,
+            "_download_rt_bytes",
+            side_effect=[feed_arr.SerializeToString(), b"not-protobuf"],
+        ):
+            prov._realtime_at = 0.0
+            rt_map, occ_map = prov._fetch_realtime(["S1"], {"T2"})
+            self.assertIn("T2", rt_map)
+            self.assertIn("S1", rt_map["T2"])
+            self.assertEqual(occ_map, {})
+        # Off-hours fetch (03:00 AM) returns STATUS_EMPTY cleanly
+        obs_night = prov.fetch(
+            self.site,
+            is_mock=False,
+            allow_realtime=False,
+            now=datetime(2026, 10, 12, 3, 0, tzinfo=NY_TZ),
+        )
+        self.assertEqual(obs_night.status, observations.STATUS_EMPTY)
+        # Corrupt cached index on disk is ignored safely
+        with open(prov._index_path, "w", encoding="utf-8") as f:
+            f.write("{corrupt")
+        self.assertIsNone(prov._load_cached_index(["S1"]))
+        prov_bad_url = GenericGTFSProvider(
+            feed_id="bad_u", agency="X", static_url="file:///bad"
+        )
+        with self.assertRaises(ValueError):
+            prov_bad_url._download_static_zip()
+
+        prov_err = GenericGTFSProvider(
+            feed_id="gtfs_err",
+            agency="MBTA",
+            static_url="https://example.com/fail.zip",
+            stops=[{"id": "S1"}],
+            cache_dir=os.path.join(self._td.name, "empty"),
+            tz=NY_TZ,
+        )
+        with patch.object(
+            prov_err, "_download_static_zip", side_effect=RuntimeError("boom")
+        ):
+            err_obs = prov_err.fetch(self.site, is_mock=False, now=now)
+        self.assertEqual(err_obs.status, observations.STATUS_ERROR)
+        self.assertIsNone(err_obs.data)
+
+
+class TestGenericGBFSAndCitiBike(unittest.TestCase):
+    def setUp(self):
+        self.site = site_config.default_site_config()
+        self._td = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_nyc_name_cleaner_sorting_and_v3(self):
+        self.assertEqual(
+            clean_nyc_station_name("11 St & Washington St"), "Washington & 11th"
+        )
+        self.assertEqual(clean_nyc_station_name("Clinton St & 7 St"), "Clinton & 7th")
+        self.assertEqual(
+            clean_nyc_station_name("Hoboken Terminal - River St"), "Hoboken Terminal"
+        )
+        self.assertEqual(clean_nyc_station_name("1 St & 2 St"), "1st & 2nd")
+        self.assertEqual(clean_nyc_station_name("3 St & 13 St"), "3rd & 13th")
+
+        s1 = observations.MicromobilityStation(
+            id="1",
+            name="A",
+            full_name="A",
+            ebikes=0,
+            classic_bikes=5,
+            total_bikes=5,
+            docks=5,
+            walk_min=1,
+        )
+        s2 = observations.MicromobilityStation(
+            id="2",
+            name="B",
+            full_name="B",
+            ebikes=3,
+            classic_bikes=1,
+            total_bikes=4,
+            docks=5,
+            walk_min=3,
+        )
+        s3 = observations.MicromobilityStation(
+            id="3",
+            name="C",
+            full_name="C",
+            ebikes=0,
+            classic_bikes=0,
+            total_bikes=0,
+            docks=5,
+            walk_min=2,
+        )
+        ordered = sort_stations_by_ebike_priority([s3, s1, s2])
+        self.assertEqual([s.id for s in ordered], ["2", "1", "3"])
+
+        v3_raw = {
+            "station_id": "s9",
+            "name": [{"text": "Main St", "language": "en"}],
+            "lat": 40.75,
+            "lon": -74.03,
+        }
+        self.assertEqual(compact_gbfs_station(v3_raw)["name"], "Main St")
+        self.assertEqual(
+            len(extract_gbfs_stations({"data": {"stations": [v3_raw]}})), 1
+        )
+        self.assertEqual(extract_gbfs_stations({}), [])
+
+    def test_gbfs_autodiscovery_v2_v3_pinned_live_stale_and_error(self):
+        gbfs_doc = {
+            "data": {
+                "en": {
+                    "feeds": [
+                        {
+                            "name": "station_information",
+                            "url": "https://gbfs.example/info.json",
+                        },
+                        {
+                            "name": "station_status",
+                            "url": "https://gbfs.example/status.json",
+                        },
+                    ]
+                }
+            }
+        }
+        info_doc = {
+            "data": {
+                "stations": [
+                    {
+                        "station_id": "st1",
+                        "name": "1 St & Washington St",
+                        "lat": 40.7375,
+                        "lon": -74.0305,
+                    },
+                    {
+                        "station_id": "st2",
+                        "name": "2 St & Hudson St",
+                        "lat": 40.7385,
+                        "lon": -74.0295,
+                    },
+                ]
+            }
+        }
+        status_doc = {
+            "data": {
+                "stations": [
+                    {
+                        "station_id": "st1",
+                        "num_ebikes_available": 4,
+                        "num_bikes_available": 7,
+                        "num_docks_available": 10,
+                        "is_renting": 1,
+                        "is_returning": 1,
+                    },
+                    {
+                        "station_id": "st2",
+                        "num_vehicles_available": 3,
+                        "vehicle_types_available": [
+                            {"vehicle_type_id": "ebike_1", "count": 2}
+                        ],
+                        "num_docks_available": 5,
+                        "is_renting": True,
+                        "is_returning": True,
+                    },
+                ]
+            }
+        }
+
+        def fake_urlopen(req, timeout=8):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            if "gbfs.json" in u:
+                return _FakeURLResp(gbfs_doc)
+            if "info.json" in u:
+                return _FakeURLResp(info_doc)
+            return _FakeURLResp(status_doc)
+
+        prov = GenericGBFSProvider(
+            feed_id="bikes_test",
+            network="Bluebikes",
+            gbfs_url="https://gbfs.example/gbfs.json",
+            cache_dir=self._td.name,
+            cache_ttl=60,
+        )
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            obs = prov.fetch(self.site, is_mock=False)
+        self.assertEqual(obs.status, observations.STATUS_OK)
+        self.assertEqual(len(obs.data.stations), 2)
+        self.assertEqual(obs.data.stations[0].ebikes, 4)
+
+        self.assertEqual(
+            prov.fetch(self.site, is_mock=False).status, observations.STATUS_OK
+        )
+
+        prov._status_at -= 120
+        with patch(
+            "urllib.request.urlopen", side_effect=urllib.error.URLError("offline")
+        ):
+            obs_stale = prov.fetch(self.site, is_mock=False)
+        self.assertEqual(obs_stale.status, observations.STATUS_STALE)
+
+        gbfs_v3 = {
+            "data": {
+                "feeds": [
+                    {
+                        "name": "station_information",
+                        "url": "https://gbfs.example/info.json",
+                    },
+                    {
+                        "name": "station_status",
+                        "url": "https://gbfs.example/status.json",
+                    },
+                ]
+            }
+        }
+        prov_pinned = GenericGBFSProvider(
+            feed_id="pinned",
+            network="V3Bikes",
+            gbfs_url="https://gbfs.example/v3.json",
+            stations=[{"id": "st1", "name": "My Dock", "walk_min": 2}],
+            cache_dir=self._td.name,
+        )
+        with patch.object(
+            prov_pinned,
+            "_http_get_json",
+            side_effect=lambda u: gbfs_v3 if "v3.json" in u else status_doc,
+        ):
+            obs_pin = prov_pinned.fetch(self.site, is_mock=False)
+        self.assertEqual(obs_pin.status, observations.STATUS_OK)
+        self.assertEqual(obs_pin.data.stations[0].name, "My Dock")
+
+        prov2 = GenericGBFSProvider(
+            feed_id="bikes_err",
+            network="FailBikes",
+            gbfs_url="https://gbfs.example/gbfs.json",
+            cache_dir=os.path.join(self._td.name, "empty2"),
+        )
+        with patch.object(prov2, "_http_get_json", side_effect=RuntimeError("down")):
+            obs_err = prov2.fetch(self.site, is_mock=False)
+        self.assertEqual(obs_err.status, observations.STATUS_ERROR)
+        self.assertIsNone(obs_err.data)
+
+        cb = CitiBikeNYCProvider(cache_dir=self._td.name)
+        cb_mock = cb.fetch(self.site, is_mock=True)
+        self.assertEqual(cb_mock.status, observations.STATUS_OK)
+        self.assertGreater(len(cb_mock.data.stations), 0)
+
+        # Disk catalog cache hit + seed fallback + far-away site STATUS_EMPTY + invalid URL guard
+        with self.assertRaises(ValueError):
+            prov._http_get_json("file:///etc/passwd")
+        prov._catalog = None
+        prov._catalog_at = 0.0
+        # Reads fresh disk cache written during earlier live fetch
+        cat_disk = prov._get_catalog(
+            datetime(2026, 10, 12, 8, 0, tzinfo=NY_TZ).timestamp()
+        )
+        self.assertTrue(len(cat_disk) >= 1)
+
+        tokyo = site_config.parse_site_config(
+            {
+                "version": 2,
+                "name": "Tokyo",
+                "city": "Tokyo",
+                "state": "",
+                "country": "JP",
+                "latitude": 35.68,
+                "longitude": 139.76,
+                "timezone": "Asia/Tokyo",
+                "units": "metric",
+            }
+        )
+        obs_empty = prov.fetch(tokyo, is_mock=False)
+        self.assertEqual(obs_empty.status, observations.STATUS_EMPTY)
+
+        # Seed file fallback when live fetch fails and disk cache absent
+        seed_file = os.path.join(self._td.name, "seed.json")
+        with open(seed_file, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "stations": [
+                        {
+                            "station_id": "s1",
+                            "name": "1st & Wash",
+                            "lat": 40.7375,
+                            "lon": -74.0305,
+                        }
+                    ]
+                },
+                f,
+            )
+        prov_seed = GenericGBFSProvider(
+            feed_id="seed_test",
+            network="SeedNet",
+            station_information_url="https://gbfs.example/info.json",
+            station_status_url="https://gbfs.example/status.json",
+            seed_path=seed_file,
+            cache_dir=os.path.join(self._td.name, "seed_cache"),
+        )
+        with patch.object(
+            prov_seed,
+            "_http_get_json",
+            side_effect=[RuntimeError("info down"), status_doc],
+        ):
+            obs_seed = prov_seed.fetch(self.site, is_mock=False)
+        self.assertEqual(obs_seed.status, observations.STATUS_OK)
+
+        closest = select_closest_gbfs_stations(
+            [{"id": "s1", "name": "Near", "lat": 40.75, "lon": -74.03}],
+            40.75,
+            -74.03,
+            max_walk_minutes=15,
+            max_stations=2,
+        )
+        self.assertEqual(len(closest), 1)
+
+
+class TestWeatherAndHttpProviders(unittest.TestCase):
+    def setUp(self):
+        self.site = site_config.default_site_config()
+
+    def test_wmo_codes_and_openmeteo_live_cache_stale_error(self):
+        self.assertEqual(interpret_wmo_code(0), ("Clear sky", "SUN"))
+        self.assertEqual(interpret_wmo_code(95), ("Thunderstorm", "THUNDER"))
+        self.assertEqual(interpret_wmo_code(999), ("Unknown", "CLOUD"))
+
+        payload = {
+            "current": {
+                "temperature_2m": 65.4,
+                "apparent_temperature": 64.0,
+                "weather_code": 2,
+                "wind_speed_10m": 8.2,
+                "relative_humidity_2m": 55,
+            },
+            "daily": {
+                "time": ["2026-10-12", "2026-10-13"],
+                "weather_code": [2, 61],
+                "temperature_2m_max": [70.0, 62.0],
+                "temperature_2m_min": [54.0, 50.0],
+                "precipitation_probability_max": [20, 80],
+            },
+            "hourly": {
+                "time": ["2026-10-12T08:00", "2026-10-12T09:00"],
+                "precipitation_probability": [15, 25],
+            },
+        }
+
+        prov = OpenMeteoWeatherProvider(cache_ttl=60)
+        with patch("urllib.request.urlopen", return_value=_FakeURLResp(payload)):
+            obs = prov.fetch(self.site, is_mock=False)
+        self.assertEqual(obs.status, observations.STATUS_OK)
+        self.assertEqual(obs.data.temp, 65)
+        self.assertEqual(obs.data.units, "imperial")
+
+        prov_met = OpenMeteoWeatherProvider(units="metric", location_name="Zürich")
+        with patch(
+            "urllib.request.urlopen", return_value=_FakeURLResp(payload)
+        ) as mopen:
+            obs_m = prov_met.fetch(self.site, is_mock=False)
+            self.assertEqual(obs_m.data.units, "metric")
+            req_url = mopen.call_args[0][0].full_url
+            self.assertIn("temperature_unit=celsius", req_url)
+
+        self.assertEqual(
+            prov.fetch(self.site, is_mock=False).status, observations.STATUS_OK
+        )
+
+        prov._cache_time -= 120
+        with patch(
+            "urllib.request.urlopen", side_effect=urllib.error.URLError("timeout")
+        ):
+            obs_stale = prov.fetch(self.site, is_mock=False)
+        self.assertEqual(obs_stale.status, observations.STATUS_STALE)
+
+        prov.invalidate()
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("down")):
+            obs_err = prov.fetch(self.site, is_mock=False)
+        self.assertEqual(obs_err.status, observations.STATUS_ERROR)
+        self.assertIsNone(obs_err.data)
+
+    def test_http_json_static_and_system_providers(self):
+        self.assertEqual(resolve_field_path({"a": {"b": [10, 20]}}, "a.b.1"), 20)
+        self.assertIsNone(resolve_field_path({"a": 1}, "a.missing"))
+        self.assertEqual(resolve_field_path({"a": 1}, ""), {"a": 1})
+
+        sys_p = SystemFeedProvider()
+        sys_p.update_state(batt_level=77, is_charging=True, phase="peak")
+        sys_obs = sys_p.fetch(self.site)
+        self.assertEqual(sys_obs.data["batt_level"], 77)
+        self.assertEqual(sys_obs.data["phase"], "peak")
+
+        st_p = StaticFeedProvider("notes", {"msg": "Hello"})
+        self.assertEqual(st_p.fetch(self.site).data["msg"], "Hello")
+
+        bad_http = HttpJsonFeedProvider("bad", "file:///etc/passwd")
+        self.assertEqual(bad_http.fetch(self.site).status, observations.STATUS_ERROR)
+
+        raw_doc = {"state": "72.5", "attributes": {"unit": "F"}}
+        hp = HttpJsonFeedProvider(
+            "ha_temp",
+            url="http://ha.local:8123/api/states/sensor.temp",
+            headers={"Authorization": "Bearer ${HA_TEST_TOK}"},
+            fields={"temp": "state", "unit": "attributes.unit"},
+            cache_ttl=60,
+            mock_data={"temp": "70"},
+        )
+        self.assertEqual(hp.fetch(self.site, is_mock=True).data["temp"], "70")
+        with patch.dict("os.environ", {"HA_TEST_TOK": "secret123"}):
+            with patch(
+                "urllib.request.urlopen", return_value=_FakeURLResp(raw_doc)
+            ) as mopen:
+                obs = hp.fetch(self.site, is_mock=False)
+                self.assertEqual(obs.status, observations.STATUS_OK)
+                self.assertEqual(obs.data["temp"], "72.5")
+                req = mopen.call_args[0][0]
+                self.assertEqual(req.get_header("Authorization"), "Bearer secret123")
+                self.assertEqual(
+                    hp.fetch(self.site, is_mock=False).status, observations.STATUS_OK
+                )
+
+        hp._cache_time -= 120
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("err")):
+            self.assertEqual(hp.fetch(self.site).status, observations.STATUS_STALE)
+        hp.invalidate()
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("err")):
+            self.assertEqual(hp.fetch(self.site).status, observations.STATUS_ERROR)
+
+        hp_raw = HttpJsonFeedProvider("raw", url="http://ha.local:8123/api/raw")
+        with patch("urllib.request.urlopen", return_value=_FakeURLResp(raw_doc)):
+            obs_raw = hp_raw.fetch(self.site)
+            self.assertEqual(obs_raw.data["state"], "72.5")
+
+
+class TestNJTBusAndRailExamples(unittest.TestCase):
+    def setUp(self):
+        self.site = site_config.default_site_config()
+        self._td = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_njt_bus_hoboken_selection_mock_busdv_and_graphql(self):
+        stops = select_hoboken_126_stops(40.7501, -74.0321)
+        self.assertEqual(len(stops), 2)
+        self.assertTrue(all(s.walk_min >= 1 for s in stops))
+
+        prov = NJTransitBusProvider(cache_dir=self._td.name)
+        mock_obs = prov.fetch(self.site, is_mock=True)
+        self.assertEqual(mock_obs.status, observations.STATUS_OK)
+        self.assertEqual(len(mock_obs.data.stops), 2)
+
+        now = datetime(2026, 10, 12, 8, 0, tzinfo=NY_TZ)
+
+        prov_dv = NJTransitBusProvider(
+            username="u", password="p", cache_dir=os.path.join(self._td.name, "dv")
+        )
+        tok_r = MagicMock()
+        tok_r.status_code = 200
+        tok_r.json.return_value = {"Authenticated": "True", "UserToken": "tok-bus"}
+        dv_r = MagicMock()
+        dv_r.status_code = 200
+        dv_r.json.return_value = {
+            "DVTrip": [
+                {
+                    "public_route": "126",
+                    "header": "126 NEW YORK",
+                    "departuretime": "08:07 AM",
+                    "departurestatus": "7 MIN",
+                    "vehicle_id": "5510",
+                }
+            ]
+        }
+        with patch.object(
+            prov_dv._gtfs,
+            "fetch",
+            return_value=observations.Observation(
+                data=None, status=observations.STATUS_ERROR
+            ),
+        ):
+            with patch.object(prov_dv.session, "post", side_effect=[tok_r, dv_r, dv_r]):
+                obs_dv = prov_dv.fetch(
+                    self.site, is_mock=False, allow_realtime=True, now=now
+                )
+        self.assertEqual(obs_dv.status, observations.STATUS_OK)
+
+        gql_resp = MagicMock()
+        gql_resp.status_code = 200
+        gql_resp.json.return_value = {
+            "data": {
+                "getBusArrivalsByStopID": [
+                    {
+                        "publicRoute": "126",
+                        "header": "126 New York",
+                        "departuretime": "08:10 AM",
+                        "departurestatus": "10 MIN",
+                        "vehicleId": "5520",
+                        "passload": "Light",
+                    }
+                ]
+            }
+        }
+        with patch.object(prov.session, "post", return_value=gql_resp):
+            obs = prov.fetch(self.site, is_mock=False, allow_realtime=True, now=now)
+        self.assertEqual(obs.status, observations.STATUS_OK)
+        self.assertTrue(len(obs.data.stops[0].departures) >= 1)
+
+        # Explicit stop config + _NJTGTFSBackend token/download + warm_up + cache hit + stale fallback
+        prov_explicit = NJTransitBusProvider(
+            stops=[
+                {"id": "20496", "name": "Willow & 11th", "walk_min": 2},
+                {"id": "20512"},
+            ],
+            username="u",
+            password="p",
+            cache_dir=os.path.join(self._td.name, "exp"),
+        )
+        self.assertEqual(len(prov_explicit.resolve_stops(self.site)), 2)
+        gtfs_tok = MagicMock()
+        gtfs_tok.raise_for_status.return_value = None
+        gtfs_tok.json.return_value = {"Authenticated": "True", "UserToken": "gtfs-tok"}
+        gtfs_zip_r = MagicMock()
+        gtfs_zip_r.raise_for_status.return_value = None
+        gtfs_zip_r.content = _make_sample_gtfs_zip()
+        gtfs_rt_r = MagicMock()
+        gtfs_rt_r.raise_for_status.return_value = None
+        gtfs_rt_r.content = b""
+        with patch.object(
+            prov_explicit._gtfs.session, "post", side_effect=[gtfs_tok, gtfs_zip_r]
+        ):
+            self.assertEqual(prov_explicit._gtfs._get_token(), "gtfs-tok")
+            self.assertTrue(len(prov_explicit._gtfs._download_static_zip()) > 0)
+        with patch.object(prov_explicit._gtfs.session, "get", return_value=gtfs_rt_r):
+            self.assertEqual(
+                prov_explicit._gtfs._download_rt_bytes("https://njt/rt", 5), b""
+            )
+        # Auth failure branch on _NJTGTFSBackend
+        bad_tok = MagicMock()
+        bad_tok.raise_for_status.return_value = None
+        bad_tok.json.return_value = {"Authenticated": "False"}
+        prov_explicit._gtfs._token = None
+        with patch.object(prov_explicit._gtfs.session, "post", return_value=bad_tok):
+            with self.assertRaises(RuntimeError):
+                prov_explicit._gtfs._get_token()
+        # GTFS primary success short-circuit on NJTransitBusProvider.fetch
+        gtfs_ok = observations.Observation(
+            data=observations.TransitSnapshot(
+                agency="NJ Transit",
+                mode="bus",
+                title="126",
+                stops=(
+                    observations.TransitStopSchedule(
+                        stop=observations.TransitStop("20496", "Willow & 11th"),
+                        departures=(
+                            observations.Departure(
+                                route="126",
+                                headsign="NYC",
+                                stop_id="20496",
+                                eta_text="4 MIN",
+                                minutes=4,
+                                is_live=True,
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            status=observations.STATUS_OK,
+            as_of=now.timestamp(),
+            source="gtfs:njt_bus",
+            is_live=True,
+        )
+        with patch.object(prov_explicit._gtfs, "fetch", return_value=gtfs_ok):
+            self.assertEqual(
+                prov_explicit.fetch(self.site, is_mock=False, now=now).status,
+                observations.STATUS_OK,
+            )
+        with patch.object(prov_explicit._gtfs, "warm_up"):
+            prov_explicit.warm_up(self.site)
+
+        # Cache hit then honest STATUS_ERROR after TTL expiry when all upstreams fail
+        self.assertEqual(
+            prov_dv.fetch(self.site, is_mock=False, now=now).status,
+            observations.STATUS_OK,
+        )
+        prov_dv._cache_at -= 120
+        with patch.object(
+            prov_dv._gtfs,
+            "fetch",
+            return_value=observations.Observation(
+                data=None, status=observations.STATUS_ERROR
+            ),
+        ):
+            with patch.object(
+                prov_dv.session, "post", side_effect=RuntimeError("all down")
+            ):
+                obs_err_dv = prov_dv.fetch(self.site, is_mock=False, now=now)
+        self.assertEqual(obs_err_dv.status, observations.STATUS_ERROR)
+
+        prov.invalidate()
+        with patch.object(prov.session, "post", side_effect=RuntimeError("gql down")):
+            obs_err = prov.fetch(self.site, is_mock=False, allow_realtime=True, now=now)
+        self.assertEqual(obs_err.status, observations.STATUS_ERROR)
+
+    def test_njt_rail_station_selection_mock_raildata_and_graphql(self):
+        nearest = select_nearest_rail_station(40.7353, -74.0294)
+        self.assertEqual(nearest[0].id, "HB")
+
+        dep = _normalize_rail_item(
+            {
+                "LINEABBREVIATION": "M&E",
+                "DESTINATION": "Dover",
+                "SCHED_DEP_DATE": "08:15 AM",
+                "STATUS": "Boarding",
+                "TRACK": "4",
+                "TRAIN_ID": "6615",
+            },
+            "HB",
+            datetime(2026, 10, 12, 8, 5, tzinfo=NY_TZ).timestamp(),
+        )
+        self.assertIsNotNone(dep)
+        assert dep is not None
+        self.assertEqual(dep.route, "M&E")
+        self.assertEqual(dep.track, "Trk 4")
+        self.assertEqual(dep.train_id, "#6615")
+
+        prov = NJTransitRailProvider(
+            stations=[{"code": "HB", "name": "Hoboken Terminal"}],
+            lines=["M&E", "MCL", "PVL", "BC"],
+        )
+        mock_obs = prov.fetch(self.site, is_mock=True)
+        self.assertEqual(mock_obs.status, observations.STATUS_OK)
+        self.assertEqual(mock_obs.data.mode, "rail")
+        self.assertTrue(any(d.track for d in mock_obs.data.stops[0].departures))
+
+        prov_live = NJTransitRailProvider(
+            stations=[{"code": "HB", "name": "Hoboken Terminal"}],
+            lines=["M&E"],
+            username="u",
+            password="p",
+        )
+        tok_resp = MagicMock()
+        tok_resp.status_code = 200
+        tok_resp.json.return_value = {
+            "Authenticated": "True",
+            "UserToken": "tok-rail-1",
+        }
+        rail_resp = MagicMock()
+        rail_resp.status_code = 200
+        rail_resp.json.return_value = {
+            "ITEMS": [
+                {
+                    "LINEABBREVIATION": "M&E",
+                    "DESTINATION": "Summit",
+                    "SCHED_DEP_DATE": "08:22 AM",
+                    "STATUS": "On Time",
+                    "TRACK": "6",
+                    "TRAIN_ID": "6617",
+                },
+                {
+                    "LINEABBREVIATION": "PVL",
+                    "DESTINATION": "Spring Valley",
+                    "SCHED_DEP_DATE": "08:30 AM",
+                    "STATUS": "On Time",
+                    "TRACK": "2",
+                    "TRAIN_ID": "1611",
+                },
+            ]
+        }
+        now = datetime(2026, 10, 12, 8, 0, tzinfo=NY_TZ)
+        with patch.object(prov_live.session, "post", side_effect=[tok_resp, rail_resp]):
+            obs = prov_live.fetch(self.site, is_mock=False, now=now)
+        self.assertEqual(obs.status, observations.STATUS_OK)
+        self.assertEqual(len(obs.data.stops[0].departures), 1)
+        self.assertEqual(obs.data.stops[0].departures[0].route, "M&E")
+
+        prov_gql = NJTransitRailProvider(stations=[{"code": "HB"}])
+        gql_resp = MagicMock()
+        gql_resp.status_code = 200
+        gql_resp.json.return_value = {
+            "data": {
+                "getTrainStationSchedule": {
+                    "ITEMS": [
+                        {
+                            "LINEABBREVIATION": "MOBO",
+                            "DESTINATION": "Montclair",
+                            "SCHED_DEP_DATE": "08:20 AM",
+                            "STATUS": "On Time",
+                            "TRACK": "7",
+                            "TRAIN_ID": "1005",
+                        }
+                    ]
+                }
+            }
+        }
+        with patch.object(prov_gql.session, "post", return_value=gql_resp):
+            obs_gql = prov_gql.fetch(self.site, is_mock=False, now=now)
+        self.assertEqual(obs_gql.status, observations.STATUS_OK)
+        self.assertEqual(obs_gql.data.stops[0].departures[0].route, "MOBO")
+
+        # Cache hit + error after expiry + auto nearest station resolution + unknown code + empty stations
+        self.assertEqual(
+            prov_live.fetch(self.site, is_mock=False, now=now).status,
+            observations.STATUS_OK,
+        )
+        prov_live._cache_at -= 120
+        with patch.object(
+            prov_live.session, "post", side_effect=RuntimeError("rail down")
+        ):
+            self.assertEqual(
+                prov_live.fetch(self.site, is_mock=False, now=now).status,
+                observations.STATUS_ERROR,
+            )
+        # RAILDATA null ITEMS raises and falls back to GraphQL
+        null_items = MagicMock()
+        null_items.raise_for_status.return_value = None
+        null_items.json.return_value = {"ITEMS": None}
+        empty_gql = MagicMock()
+        empty_gql.raise_for_status.return_value = None
+        empty_gql.json.return_value = {
+            "data": {"getTrainStationSchedule": {"ITEMS": []}}
+        }
+        prov_live._cache_at = 0.0
+        with patch.object(
+            prov_live.session, "post", side_effect=[null_items, empty_gql]
+        ):
+            self.assertEqual(
+                prov_live.fetch(self.site, is_mock=False, now=now).status,
+                observations.STATUS_EMPTY,
+            )
+        prov_auto_rail = NJTransitRailProvider(stations=[])
+        self.assertEqual(prov_auto_rail.resolve_stations(self.site)[0].id, "HB")
+        prov_custom_rail = NJTransitRailProvider(
+            stations=[{"code": ""}, {"code": "ZZ", "walk_min": 5}, {"code": "XX"}]
+        )
+        self.assertEqual(len(prov_custom_rail.resolve_stations(self.site)), 2)
+        with patch.object(prov_auto_rail, "resolve_stations", return_value=[]):
+            self.assertEqual(
+                prov_auto_rail.fetch(self.site, is_mock=False, now=now).status,
+                observations.STATUS_EMPTY,
+            )
+            self.assertEqual(
+                prov_auto_rail.fetch(self.site, is_mock=True, now=now).status,
+                observations.STATUS_OK,
+            )
+
+        prov_gql.invalidate()
+        with patch.object(prov_gql.session, "post", side_effect=RuntimeError("down")):
+            obs_fail = prov_gql.fetch(self.site, is_mock=False, now=now)
+        self.assertEqual(obs_fail.status, observations.STATUS_ERROR)
+
+
+if __name__ == "__main__":
+    unittest.main()

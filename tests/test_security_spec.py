@@ -1,9 +1,9 @@
 """
-Comprehensive tests for security architecture:
-- Ed25519 identity and response signing against vectors.json (§2, §3)
-- Release manifest validation and TOCTOU-safe OTA binary loading (§1, §4)
-- Control auth, token requirements, rate/body caps, input validation (§9)
-- Paths, log sanitization, and discovery network safety (§6, §7)
+Comprehensive tests for FolioCast v2 security architecture:
+- Ed25519 identity and response signing against vectors.json (foliocast-*-v2)
+- Release manifest validation and TOCTOU-safe OTA binary loading
+- Control auth (X-FolioCast-Token), POST-only mutations, body caps, input validation
+- Paths, log sanitization, and LAN discovery safety
 """
 
 import base64
@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -18,29 +19,52 @@ import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 
+import discovery
+import identity as identity_mod
 import ota
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
+from device_registry import get_device_registry
 from identity import (
+    AUTH_HEADER,
     CERT_FORMAT,
+    CERT_HEADER,
+    CERT_NAME,
+    KEY_NAME,
+    NONCE_HEADER,
     RESP_FORMAT,
     SIGNED_HEADERS,
     IdentityError,
     ServerIdentity,
     b64decode_strict,
     build_response_message,
+    cert_message,
     is_valid_nonce,
     load_identity,
+    parse_cert,
+    verify_cert,
 )
 from logsafe import redact, safe_log_lines, strip_controls
-from paths import artifact_candidates, find_artifact, resolve_cache_dir
-from test_server_http import _http, _http_get
+from paths import (
+    artifact_candidates,
+    find_artifact,
+    resolve_cache_dir,
+    resolve_config_dir,
+    resolve_dashboards_dir,
+    resolve_data_dir,
+    resolve_feeds_config_path,
+    resolve_schedule_config_path,
+    resolve_site_config_path,
+)
 
 import server
 from server import DashboardHandler
+from tests import IsolatedConfigMixin, http_get, http_request
 
 
 class TestVectorsAndCrypto(unittest.TestCase):
@@ -58,6 +82,34 @@ class TestVectorsAndCrypto(unittest.TestCase):
         with open(vec_path, encoding="utf-8") as f:
             cls.vectors = json.load(f)
 
+    def test_constants_and_signed_headers(self):
+        self.assertEqual(KEY_NAME, "server_identity.key")
+        self.assertEqual(CERT_NAME, "server_identity.cert.json")
+        self.assertEqual(CERT_FORMAT, "foliocast-server-v2")
+        self.assertEqual(RESP_FORMAT, "foliocast-resp-v2")
+        self.assertEqual(NONCE_HEADER, "X-FolioCast-Nonce")
+        self.assertEqual(CERT_HEADER, "X-FolioCast-Cert")
+        self.assertEqual(AUTH_HEADER, "X-FolioCast-Auth")
+        self.assertEqual(len(SIGNED_HEADERS), 13)
+        self.assertEqual(
+            SIGNED_HEADERS,
+            (
+                "etag",
+                "x-foliocast-poll-interval",
+                "x-foliocast-presentation",
+                "x-foliocast-mode",
+                "x-foliocast-action",
+                "x-foliocast-diag",
+                "x-foliocast-brightness",
+                "x-foliocast-warmth",
+                "x-foliocast-version",
+                "x-foliocast-sha256",
+                "x-foliocast-resolved-view",
+                "x-foliocast-view",
+                "x-foliocast-policy",
+            ),
+        )
+
     def test_response_message_builder_against_vectors(self):
         vec_resp = self.vectors["response"]
         msg = build_response_message(
@@ -68,10 +120,10 @@ class TestVectorsAndCrypto(unittest.TestCase):
             headers=vec_resp["headers"],
         )
         self.assertEqual(msg.decode("utf-8"), vec_resp["message"])
-        self.assertTrue(vec_resp["message"].startswith(RESP_FORMAT + "\n"))
+        self.assertTrue(vec_resp["message"].startswith("foliocast-resp-v2\n"))
         self.assertTrue(
             vec_resp["message"].endswith(
-                "\nx-tracker-policy=" + vec_resp["headers"]["x-tracker-policy"]
+                "\nx-foliocast-policy=" + vec_resp["headers"]["x-foliocast-policy"]
             )
         )
         priv = Ed25519PrivateKey.from_private_bytes(
@@ -81,156 +133,115 @@ class TestVectorsAndCrypto(unittest.TestCase):
             base64.b64encode(priv.sign(msg)).decode("ascii"), vec_resp["signature"]
         )
 
-    def test_response_format_covers_policy(self):
-        self.assertEqual(RESP_FORMAT, "transit-tracker-resp-v2")
-        self.assertEqual(len(SIGNED_HEADERS), 13)
-        self.assertIn("x-tracker-policy", SIGNED_HEADERS)
-        vec = self.vectors["response"]
+    def test_response_message_case_insensitive_headers_and_crlf_guards(self):
+        nonce = "0123456789abcdef0123456789abcdef"
         msg = build_response_message(
-            nonce=vec["nonce"],
-            path=vec["path"],
-            status=vec["status"],
-            body=vec["body"].encode("utf-8"),
-            headers=vec["headers"],
-        )
-        self.assertEqual(msg.decode("utf-8"), vec["message"])
+            nonce=nonce,
+            path="/dashboard.png",
+            status=200,
+            body=b"PNG",
+            headers={
+                "ETag": '"abc"',
+                "X-FolioCast-Poll-Interval": "60",
+                "X-FolioCast-Policy": "v=2;phase=peak",
+            },
+        ).decode("utf-8")
+        lines = msg.split("\n")
+        self.assertEqual(lines[0], "foliocast-resp-v2")
+        self.assertEqual(lines[1], f"nonce={nonce}")
+        self.assertEqual(lines[2], "path=/dashboard.png")
+        self.assertEqual(lines[3], "status=200")
+        self.assertEqual(lines[4], f"body-sha256={hashlib.sha256(b'PNG').hexdigest()}")
+        self.assertIn('etag="abc"', lines)
+        self.assertIn("x-foliocast-poll-interval=60", lines)
+        self.assertIn("x-foliocast-policy=v=2;phase=peak", lines)
+        self.assertIn("x-foliocast-action=", lines)
+        self.assertEqual(len(lines), 5 + 13)
 
-    def test_response_format_v1_and_v2_backward_compatibility(self):
-        from identity import (
-            RESP_FORMAT_V1,
-            RESP_FORMAT_V2,
-            SIGNED_HEADERS_V1,
-            SIGNED_HEADERS_V2,
-        )
-
-        self.assertEqual(len(SIGNED_HEADERS_V1), 12)
-        self.assertNotIn("x-tracker-policy", SIGNED_HEADERS_V1)
-        self.assertEqual(len(SIGNED_HEADERS_V2), 13)
-        self.assertIn("x-tracker-policy", SIGNED_HEADERS_V2)
-
-        nonce = "000102030405060708090a0b0c0d0e0f"
-        headers = {
-            "etag": '"abc"',
-            "x-kindle-poll-interval": "60",
-            "x-tracker-policy": "v=1;phase=peak",
-        }
-
-        # v1 message
-        msg_v1 = build_response_message(
-            nonce, "/dashboard.png", 200, b"PNG", headers, resp_format=RESP_FORMAT_V1
-        )
-        lines_v1 = msg_v1.decode("utf-8").split("\n")
-        self.assertEqual(lines_v1[0], "transit-tracker-resp-v1")
-        self.assertEqual(len(lines_v1), 5 + 12)  # 5 preamble + 12 headers
-        self.assertFalse(any(line.startswith("x-tracker-policy=") for line in lines_v1))
-
-        # v2 message
-        msg_v2 = build_response_message(
-            nonce, "/dashboard.png", 200, b"PNG", headers, resp_format=RESP_FORMAT_V2
-        )
-        lines_v2 = msg_v2.decode("utf-8").split("\n")
-        self.assertEqual(lines_v2[0], "transit-tracker-resp-v2")
-        self.assertEqual(len(lines_v2), 5 + 13)  # 5 preamble + 13 headers
-        self.assertIn("x-tracker-policy=v=1;phase=peak", lines_v2)
-
-    def test_server_resolves_v1_format_for_legacy_clients(self):
-        h = DashboardHandler.__new__(DashboardHandler)
-        h.headers = {"X-Tracker-Client-Version": "1.35.10"}
-        self.assertEqual(h._resolve_resp_format(), "transit-tracker-resp-v1")
-
-        h.headers = {"X-Tracker-Client-Version": "1.35.0"}
-        self.assertEqual(h._resolve_resp_format(), "transit-tracker-resp-v1")
-
-        h.headers = {"X-Tracker-Client-Version": "1.36.0"}
-        self.assertEqual(h._resolve_resp_format(), "transit-tracker-resp-v2")
-
-        h.headers = {"X-Tracker-Client-Version": "1.37.0"}
-        self.assertEqual(h._resolve_resp_format(), "transit-tracker-resp-v2")
-
-        # Modern client must not be downgraded to v1 by untrusted X-Tracker-Resp-Format
-        h.headers = {
-            "X-Tracker-Client-Version": "1.42.13",
-            "X-Tracker-Resp-Format": "transit-tracker-resp-v1",
-        }
-        self.assertEqual(h._resolve_resp_format(), "transit-tracker-resp-v2")
-
-        h.headers = {"X-Tracker-Resp-Format": "transit-tracker-resp-v1"}
-        self.assertEqual(h._resolve_resp_format(), "transit-tracker-resp-v1")
-
-        h.headers = {"X-Tracker-Resp-Format": "transit-tracker-resp-v2"}
-        self.assertEqual(h._resolve_resp_format(), "transit-tracker-resp-v2")
-
-        h.headers = {}
-        self.assertEqual(h._resolve_resp_format(), "transit-tracker-resp-v2")
-
-    def test_response_signature_against_vectors(self):
-        vec_resp = self.vectors["response"]
-        server_seed = bytes.fromhex(self.vectors["server_seed_hex"])
-        server_priv = Ed25519PrivateKey.from_private_bytes(server_seed)
-
-        msg = vec_resp["message"].encode("utf-8")
-        sig = server_priv.sign(msg)
-        sig_b64 = base64.b64encode(sig).decode("ascii")
-        self.assertEqual(sig_b64, vec_resp["signature"])
-
-        # Also verify with public key
-        pub_bytes = b64decode_strict(self.vectors["server_public_key"])
-        pub_key = Ed25519PublicKey.from_public_bytes(pub_bytes)
-        pub_key.verify(sig, msg)
+        for bad_nonce in ("abc\rdef", "abc\ndef"):
+            with self.assertRaises(IdentityError):
+                build_response_message(bad_nonce, "/p", 200, b"", {})
+        for bad_path in ("/p\r", "/p\n"):
+            with self.assertRaises(IdentityError):
+                build_response_message(nonce, bad_path, 200, b"", {})
+        for bad_name in ("etag\r", "etag\n"):
+            with self.assertRaises(IdentityError):
+                build_response_message(nonce, "/p", 200, b"", {bad_name: "v"})
+        for bad_val in ("v\r", "v\n"):
+            with self.assertRaises(IdentityError):
+                build_response_message(nonce, "/p", 200, b"", {"etag": bad_val})
 
     def test_cert_and_manifest_signatures_against_vectors(self):
         release_pub_bytes = b64decode_strict(self.vectors["release_public_key"])
         release_pub = Ed25519PublicKey.from_public_bytes(release_pub_bytes)
 
-        # Cert
-        cert_msg = self.vectors["cert"]["message"].encode("utf-8")
-        cert_sig = b64decode_strict(self.vectors["cert"]["signature"])
-        release_pub.verify(cert_sig, cert_msg)
+        cert_vec = self.vectors["cert"]
+        server_pub_b64 = self.vectors["server_public_key"]
+        built = cert_message(server_pub_b64, cert_vec["issued_at"])
+        self.assertEqual(built.decode("utf-8"), cert_vec["message"])
 
-        # Manifest
+        cert_sig = b64decode_strict(cert_vec["signature"])
+        release_pub.verify(cert_sig, built)
+
+        cert_obj = {
+            "format": CERT_FORMAT,
+            "public_key": server_pub_b64,
+            "issued_at": cert_vec["issued_at"],
+            "signature": cert_vec["signature"],
+        }
+        parsed = parse_cert(json.dumps(cert_obj).encode("utf-8"))
+        self.assertTrue(verify_cert(parsed, self.vectors["release_public_key"]))
+        tampered_cert = dict(parsed, issued_at=parsed["issued_at"] + 1)
+        self.assertFalse(verify_cert(tampered_cert, self.vectors["release_public_key"]))
+        self.assertFalse(verify_cert(parsed, server_pub_b64))
+
         man_msg = self.vectors["manifest"]["message"].encode("utf-8")
         man_sig = b64decode_strict(self.vectors["manifest"]["signature"])
         release_pub.verify(man_sig, man_msg)
 
     def test_is_valid_nonce(self):
         self.assertTrue(is_valid_nonce("0123456789abcdef0123456789abcdef"))
-        self.assertFalse(
-            is_valid_nonce("0123456789ABCDEF0123456789ABCDEF")
-        )  # uppercase rejected
+        self.assertFalse(is_valid_nonce("0123456789ABCDEF0123456789ABCDEF"))
+        self.assertFalse(is_valid_nonce("0123456789abcdef0123456789abcde"))
+        self.assertFalse(is_valid_nonce("0123456789abcdef0123456789abcdef0"))
+        self.assertFalse(is_valid_nonce("0123456789abcdef0123456789abcdef\n"))
         self.assertFalse(is_valid_nonce("short"))
-        self.assertFalse(
-            is_valid_nonce("0123456789abcdef0123456789abcdef0")
-        )  # 33 chars
         self.assertFalse(is_valid_nonce(None))
         self.assertFalse(is_valid_nonce(123))
 
     def test_b64decode_strict(self):
         good = base64.b64encode(b"hello world").decode("ascii")
         self.assertEqual(b64decode_strict(good), b"hello world")
-        with self.assertRaises(IdentityError):
-            b64decode_strict("")
-        with self.assertRaises(IdentityError):
-            b64decode_strict(None)
-        with self.assertRaises(IdentityError):
-            b64decode_strict("not base64!!!")
+        for bad in ("", None, 123, "not base64!!!", "éééé", good.rstrip("=")):
+            with self.assertRaises(IdentityError):
+                b64decode_strict(bad)
 
 
 class TestIdentityModule(unittest.TestCase):
-    def test_server_identity_lifecycle(self):
-        seed = bytes(range(32))
-        priv = Ed25519PrivateKey.from_private_bytes(seed)
-        pub_b64 = base64.b64encode(priv.public_key().public_bytes_raw()).decode("ascii")
-
+    def _make_keypair_and_cert(self, release_priv=None):
+        if release_priv is None:
+            release_priv = Ed25519PrivateKey.generate()
+        server_priv = Ed25519PrivateKey.generate()
+        pub_b64 = base64.b64encode(server_priv.public_key().public_bytes_raw()).decode(
+            "ascii"
+        )
+        issued_at = 1760000000
+        sig = release_priv.sign(cert_message(pub_b64, issued_at))
         cert_dict = {
             "format": CERT_FORMAT,
             "public_key": pub_b64,
-            "issued_at": int(time.time()),
-            "signature": base64.b64encode(b"\x11" * 64).decode("ascii"),
+            "issued_at": issued_at,
+            "signature": base64.b64encode(sig).decode("ascii"),
         }
-        cert_json = json.dumps(cert_dict).encode("utf-8")
+        return release_priv, server_priv, json.dumps(cert_dict).encode("utf-8")
 
-        identity = ServerIdentity(priv, cert_json)
-        self.assertEqual(identity.public_key_b64, pub_b64)
+    def test_server_identity_lifecycle(self):
+        _, priv, cert_json = self._make_keypair_and_cert()
+        identity = ServerIdentity(priv, b"  " + cert_json + b"\n")
+        self.assertEqual(identity.cert_bytes, cert_json)
+        self.assertEqual(
+            identity.cert_header, base64.b64encode(cert_json).decode("ascii")
+        )
 
         hdrs = dict(
             identity.sign_response(
@@ -241,12 +252,11 @@ class TestIdentityModule(unittest.TestCase):
                 headers={"etag": '"xyz"'},
             )
         )
-        self.assertIn("X-Tracker-Cert", hdrs)
-        self.assertIn("X-Tracker-Auth", hdrs)
-        self.assertEqual(hdrs["X-Tracker-Cert"], identity.cert_header)
+        self.assertIn(CERT_HEADER, hdrs)
+        self.assertIn(AUTH_HEADER, hdrs)
+        self.assertEqual(hdrs[CERT_HEADER], identity.cert_header)
 
-        # Verify signature
-        auth_bytes = b64decode_strict(hdrs["X-Tracker-Auth"])
+        auth_bytes = b64decode_strict(hdrs[AUTH_HEADER])
         expected_msg = build_response_message(
             nonce="0123456789abcdef0123456789abcdef",
             path="/dashboard.png",
@@ -256,38 +266,203 @@ class TestIdentityModule(unittest.TestCase):
         )
         priv.public_key().verify(auth_bytes, expected_msg)
 
-    def test_load_identity_missing_files(self):
+    def test_parse_cert_validation_matrix(self):
+        good_pub = base64.b64encode(b"\x01" * 32).decode("ascii")
+        good_sig = base64.b64encode(b"\x02" * 64).decode("ascii")
+
+        valid = parse_cert(
+            json.dumps(
+                {
+                    "format": CERT_FORMAT,
+                    "public_key": good_pub,
+                    "issued_at": 0,
+                    "signature": good_sig,
+                }
+            ).encode("utf-8")
+        )
+        self.assertEqual(valid["issued_at"], 0)
+
+        bad_inputs = [
+            b"\xff\xfe",
+            b"not-json",
+            b"[]",
+            b'{"format": "wrong"}',
+            json.dumps(
+                {
+                    "format": CERT_FORMAT,
+                    "public_key": base64.b64encode(b"short").decode("ascii"),
+                    "issued_at": 1,
+                    "signature": good_sig,
+                }
+            ).encode(),
+            json.dumps(
+                {
+                    "format": CERT_FORMAT,
+                    "public_key": good_pub,
+                    "issued_at": -1,
+                    "signature": good_sig,
+                }
+            ).encode(),
+            json.dumps(
+                {
+                    "format": CERT_FORMAT,
+                    "public_key": good_pub,
+                    "issued_at": True,
+                    "signature": good_sig,
+                }
+            ).encode(),
+            json.dumps(
+                {
+                    "format": CERT_FORMAT,
+                    "public_key": good_pub,
+                    "issued_at": "10",
+                    "signature": good_sig,
+                }
+            ).encode(),
+            json.dumps(
+                {
+                    "format": CERT_FORMAT,
+                    "public_key": good_pub,
+                    "issued_at": 100,
+                    "signature": base64.b64encode(b"short").decode("ascii"),
+                }
+            ).encode(),
+        ]
+        for payload in bad_inputs:
+            with self.assertRaises(IdentityError):
+                parse_cert(payload)
+
+        self.assertFalse(verify_cert({}, good_pub))
+        self.assertFalse(verify_cert(valid, "not-valid-base64"))
+
+        priv = Ed25519PrivateKey.generate()
+        with self.assertRaises(IdentityError):
+            ServerIdentity(
+                priv,
+                json.dumps(
+                    {
+                        "format": CERT_FORMAT,
+                        "public_key": base64.b64encode(b"\x99" * 32).decode("ascii"),
+                        "issued_at": 100,
+                        "signature": good_sig,
+                    }
+                ).encode("utf-8"),
+            )
+
+    def test_load_identity_all_branches(self):
+        with patch.object(identity_mod, "CRYPTO_AVAILABLE", False):
+            ident, status = load_identity()
+            self.assertIsNone(ident)
+            self.assertIn("cryptography", status)
+
         with tempfile.TemporaryDirectory() as td:
+            key_path = os.path.join(td, "server_identity.key")
+            cert_path = os.path.join(td, "server_identity.cert.json")
+
             with patch.dict(
                 "os.environ",
-                {
-                    "IDENTITY_KEY_PATH": os.path.join(td, "nonexistent.key"),
-                    "IDENTITY_CERT_PATH": os.path.join(td, "nonexistent.cert"),
-                },
+                {"IDENTITY_KEY_PATH": key_path, "IDENTITY_CERT_PATH": cert_path},
+                clear=False,
             ):
                 ident, status = load_identity()
                 self.assertIsNone(ident)
-                self.assertIn("not found", status)
+                self.assertIn(KEY_NAME, status)
 
-    def test_load_identity_invalid_key_or_cert(self):
-        with tempfile.TemporaryDirectory() as td:
-            key_path = os.path.join(td, "bad.key")
-            cert_path = os.path.join(td, "bad.cert")
+            release_priv, server_priv, cert_json = self._make_keypair_and_cert()
+            key_pem = server_priv.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
             with open(key_path, "wb") as f:
-                f.write(b"NOT A PEM KEY")
-            with open(cert_path, "wb") as f:
-                f.write(b'{"bad": "cert"}')
+                f.write(key_pem)
+            os.chmod(key_path, 0o600)
 
+            with patch.dict(
+                "os.environ",
+                {"IDENTITY_KEY_PATH": key_path, "IDENTITY_CERT_PATH": cert_path},
+                clear=False,
+            ):
+                ident, status = load_identity()
+                self.assertIsNone(ident)
+                self.assertIn(CERT_NAME, status)
+
+            with open(cert_path, "wb") as f:
+                f.write(cert_json)
+            release_pub_b64 = base64.b64encode(
+                release_priv.public_key().public_bytes_raw()
+            ).decode("ascii")
             with patch.dict(
                 "os.environ",
                 {
                     "IDENTITY_KEY_PATH": key_path,
                     "IDENTITY_CERT_PATH": cert_path,
+                    "OTA_PUBLIC_KEY": release_pub_b64,
                 },
+                clear=False,
+            ):
+                ident, status = load_identity()
+                self.assertIsNotNone(ident)
+                self.assertIn(key_path, status)
+                self.assertNotIn("WARNING", status)
+
+            os.chmod(key_path, 0o644)
+            with patch.dict(
+                "os.environ",
+                {
+                    "IDENTITY_KEY_PATH": key_path,
+                    "IDENTITY_CERT_PATH": cert_path,
+                    "OTA_PUBLIC_KEY": release_pub_b64,
+                },
+                clear=False,
+            ):
+                ident, status = load_identity()
+                self.assertIsNotNone(ident)
+                self.assertIn("WARNING", status)
+            os.chmod(key_path, 0o600)
+
+            wrong_pub = base64.b64encode(b"\x55" * 32).decode("ascii")
+            with patch.dict(
+                "os.environ",
+                {
+                    "IDENTITY_KEY_PATH": key_path,
+                    "IDENTITY_CERT_PATH": cert_path,
+                    "OTA_PUBLIC_KEY": wrong_pub,
+                },
+                clear=False,
             ):
                 ident, status = load_identity()
                 self.assertIsNone(ident)
-                self.assertIn("unusable", status)
+                self.assertIn("OTA_PUBLIC_KEY", status)
+
+            rsa_key = generate_private_key(public_exponent=65537, key_size=2048)
+            rsa_pem = rsa_key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+            rsa_path = os.path.join(td, "rsa.key")
+            with open(rsa_path, "wb") as f:
+                f.write(rsa_pem)
+            ident, status = load_identity(key_path=rsa_path, cert_path=cert_path)
+            self.assertIsNone(ident)
+            self.assertIn("not an Ed25519 key", status)
+
+            bad_path = os.path.join(td, "bad.key")
+            with open(bad_path, "wb") as f:
+                f.write(b"NOT A PEM KEY")
+            ident, status = load_identity(key_path=bad_path, cert_path=cert_path)
+            self.assertIsNone(ident)
+            self.assertIn("unusable", status)
+
+            with patch.dict(
+                "os.environ",
+                {"IDENTITY_KEY_PATH": "", "IDENTITY_CERT_PATH": ""},
+                clear=False,
+            ):
+                with patch.object(identity_mod, "find_artifact", return_value=None):
+                    ident, status = load_identity()
+                    self.assertIsNone(ident)
 
 
 class TestOTAManifestAndBinary(unittest.TestCase):
@@ -299,65 +474,49 @@ class TestOTAManifestAndBinary(unittest.TestCase):
 
     def test_parse_manifest_validation(self):
         valid = {
-            "format": "transit-tracker-ota-v1",
-            "version": "1.0.0",
+            "format": "foliocast-ota-v2",
+            "version": "2.0.0",
             "sha256": "a" * 64,
             "size": 1024,
             "signature": base64.b64encode(b"\x00" * 64).decode("ascii"),
         }
         info = ota.parse_manifest(json.dumps(valid).encode("utf-8"))
-        self.assertEqual(info.version, "1.0.0")
+        self.assertEqual(info.version, "2.0.0")
         self.assertEqual(info.sha256, "a" * 64)
         self.assertEqual(info.size, 1024)
 
-        # Oversized
         with self.assertRaises(ota.ManifestError):
             ota.parse_manifest(b"{" + b" " * 5000 + b"}")
-
-        # Invalid JSON
         with self.assertRaises(ota.ManifestError):
             ota.parse_manifest(b"not json")
-
-        # Wrong format
-        bad = dict(valid, format="bad-format")
         with self.assertRaises(ota.ManifestError):
-            ota.parse_manifest(json.dumps(bad).encode("utf-8"))
+            ota.parse_manifest(b"[]")
+        for mut in (
+            {"format": "transit-tracker-ota-v1"},
+            {"version": "2.0"},
+            {"sha256": "abc"},
+            {"size": 0},
+            {"size": True},
+            {"signature": "short"},
+        ):
+            bad = dict(valid, **mut)
+            with self.assertRaises(ota.ManifestError):
+                ota.parse_manifest(json.dumps(bad).encode("utf-8"))
 
-        # Bad version regex
-        bad = dict(valid, version="1.0")
-        with self.assertRaises(ota.ManifestError):
-            ota.parse_manifest(json.dumps(bad).encode("utf-8"))
-
-        # Bad sha256
-        bad = dict(valid, sha256="abc")
-        with self.assertRaises(ota.ManifestError):
-            ota.parse_manifest(json.dumps(bad).encode("utf-8"))
-
-        # Bad size
-        bad = dict(valid, size=0)
-        with self.assertRaises(ota.ManifestError):
-            ota.parse_manifest(json.dumps(bad).encode("utf-8"))
-        bad = dict(valid, size=True)
-        with self.assertRaises(ota.ManifestError):
-            ota.parse_manifest(json.dumps(bad).encode("utf-8"))
-
-        # Bad signature
-        bad = dict(valid, signature="short")
-        with self.assertRaises(ota.ManifestError):
-            ota.parse_manifest(json.dumps(bad).encode("utf-8"))
-
-    def test_load_binary_and_manifest_mismatch(self):
+    def test_load_binary_and_manifest_matching(self):
         with tempfile.TemporaryDirectory() as td:
-            bin_path = os.path.join(td, "tracker-arm")
-            man_path = os.path.join(td, "tracker-arm.manifest.json")
+            bin_path = os.path.join(td, "foliocast-arm")
+            man_path = os.path.join(td, "foliocast-arm.manifest.json")
             with open(bin_path, "wb") as f:
                 f.write(b"REALBINARY")
             real_sha = hashlib.sha256(b"REALBINARY").hexdigest()
 
-            # Manifest with mismatched SHA
+            self.assertEqual(ota.sha256_file(bin_path), real_sha)
+            self.assertEqual(ota.manifest_path_for(bin_path), man_path)
+
             man_data = {
-                "format": "transit-tracker-ota-v1",
-                "version": "1.0.0",
+                "format": "foliocast-ota-v2",
+                "version": "2.0.0",
                 "sha256": "f" * 64,
                 "size": len(b"REALBINARY"),
                 "signature": base64.b64encode(b"\x00" * 64).decode("ascii"),
@@ -366,33 +525,59 @@ class TestOTAManifestAndBinary(unittest.TestCase):
                 json.dump(man_data, f)
 
             with patch.object(ota, "BINARY_SEARCH_PATHS", [bin_path]):
-                # Manifest is rejected because of sha mismatch
+                self.assertEqual(ota.find_binary_path(), bin_path)
                 self.assertIsNone(ota.get_valid_manifest(bin_path))
 
-                # Now fix sha
+                # Size mismatch also rejected
                 man_data["sha256"] = real_sha
+                man_data["size"] = 9999
+                with open(man_path, "w") as f:
+                    json.dump(man_data, f)
+                ota.clear_caches()
+                self.assertIsNone(ota.get_valid_manifest(bin_path))
+
+                # Invalid manifest JSON rejected
+                with open(man_path, "w") as f:
+                    f.write("{bad json")
+                ota.clear_caches()
+                self.assertIsNone(ota.get_valid_manifest(bin_path))
+
+                # Valid manifest matches and caches
+                man_data["size"] = len(b"REALBINARY")
                 with open(man_path, "w") as f:
                     json.dump(man_data, f)
                 ota.clear_caches()
                 val_man = ota.get_valid_manifest(bin_path)
                 self.assertIsNotNone(val_man)
-                self.assertEqual(val_man.version, "1.0.0")
+                assert val_man is not None
+                self.assertEqual(val_man.version, "2.0.0")
+                self.assertEqual(ota.get_valid_manifest(bin_path), val_man)
 
-    def test_load_binary_oversized(self):
+                binfo = ota.get_binary_info(bin_path)
+                self.assertTrue(binfo.exists)
+                self.assertEqual(binfo.sha256, real_sha)
+                # Cached get_binary_info hit
+                self.assertEqual(ota.get_binary_info(bin_path), binfo)
+
+    def test_load_binary_oversized_and_missing(self):
+        self.assertIsNone(ota.load_binary("/nonexistent/foliocast-arm"))
+        self.assertFalse(ota.get_binary_info("/nonexistent/foliocast-arm").exists)
+        self.assertIsNone(ota.get_valid_manifest("/nonexistent/foliocast-arm"))
         with tempfile.TemporaryDirectory() as td:
-            bin_path = os.path.join(td, "tracker-arm")
+            bin_path = os.path.join(td, "foliocast-arm")
             with open(bin_path, "wb") as f:
                 f.write(b"X" * 100)
             with patch("os.fstat") as mock_fstat:
                 st = MagicMock()
-                st.st_size = 40 * 1024 * 1024  # > 32 MiB
+                st.st_size = 40 * 1024 * 1024
                 st.st_mtime = time.time()
+                st.st_mode = stat.S_IFREG
                 mock_fstat.return_value = st
                 self.assertIsNone(ota.load_binary(bin_path))
 
 
-class TestPathsAndLogsafe(unittest.TestCase):
-    def test_resolve_cache_dir(self):
+class TestPathsLogsafeAndDiscovery(unittest.TestCase):
+    def test_paths_resolvers(self):
         with patch.dict("os.environ", {"CACHE_DIR": "/custom/cache"}):
             self.assertEqual(resolve_cache_dir(), "/custom/cache")
 
@@ -402,11 +587,79 @@ class TestPathsAndLogsafe(unittest.TestCase):
                     self.assertEqual(resolve_cache_dir(), "/app/cache")
                 with patch("os.access", return_value=False):
                     self.assertTrue(resolve_cache_dir().endswith("cache"))
+            with patch("os.makedirs", side_effect=OSError("ro")):
+                self.assertTrue(resolve_cache_dir().endswith("cache"))
 
-    def test_artifact_candidates_and_find(self):
-        cands = artifact_candidates("test_art")
-        self.assertEqual(len(cands), 2)
+        with patch.dict(
+            "os.environ",
+            {
+                "CONFIG_DIR": "/tmp/fc-cfg",
+                "DASHBOARDS_DIR": "/tmp/fc-dash",
+                "SITE_CONFIG": "/tmp/fc-site.json",
+                "FEEDS_CONFIG": "/tmp/fc-feeds.json",
+                "SCHEDULE_CONFIG": "/tmp/fc-sched.json",
+            },
+        ):
+            self.assertEqual(resolve_config_dir(), "/tmp/fc-cfg")
+            self.assertEqual(resolve_dashboards_dir(), "/tmp/fc-dash")
+            self.assertEqual(resolve_site_config_path(), "/tmp/fc-site.json")
+            self.assertEqual(resolve_feeds_config_path(), "/tmp/fc-feeds.json")
+            self.assertEqual(resolve_schedule_config_path(), "/tmp/fc-sched.json")
+
+        # Default fallbacks when env vars are unset
+        with patch.dict(
+            "os.environ",
+            {
+                "CONFIG_DIR": "",
+                "DASHBOARDS_DIR": "",
+                "SITE_CONFIG": "",
+                "FEEDS_CONFIG": "",
+                "SCHEDULE_CONFIG": "",
+            },
+        ):
+            self.assertTrue(resolve_config_dir().endswith("config"))
+            self.assertTrue(resolve_dashboards_dir().endswith("dashboards"))
+            self.assertTrue(resolve_site_config_path().endswith("site.json"))
+            self.assertTrue(resolve_feeds_config_path().endswith("feeds.json"))
+            self.assertTrue(resolve_schedule_config_path().endswith("schedule.json"))
+            with patch(
+                "os.path.isdir", side_effect=lambda p: p in ("/app/config", "/app/data")
+            ):
+                self.assertEqual(resolve_config_dir(), "/app/config")
+                self.assertEqual(resolve_data_dir(), "/app/data")
+                with patch("os.makedirs"):
+                    with patch("os.access", return_value=True):
+                        self.assertEqual(
+                            resolve_dashboards_dir(), "/app/config/dashboards"
+                        )
+                    with patch("os.access", return_value=False):
+                        self.assertTrue(resolve_dashboards_dir().endswith("dashboards"))
+            with patch.dict("os.environ", {"DATA_DIR": "/custom/data"}):
+                self.assertEqual(resolve_data_dir(), "/custom/data")
+            # Fallback config file in CACHE_DIR when primary is absent
+            with tempfile.TemporaryDirectory() as td_fb:
+                fb_file = os.path.join(td_fb, "site.json")
+                with open(fb_file, "w", encoding="utf-8") as f:
+                    f.write("{}")
+                with patch.dict(
+                    "os.environ",
+                    {
+                        "CACHE_DIR": td_fb,
+                        "CONFIG_DIR": os.path.join(td_fb, "empty_cfg"),
+                        "SITE_CONFIG": "",
+                    },
+                ):
+                    self.assertEqual(resolve_site_config_path(), fb_file)
+
+        self.assertTrue(resolve_data_dir().endswith("data"))
+        self.assertEqual(len(artifact_candidates("test_art")), 2)
         self.assertIsNone(find_artifact("definitely_does_not_exist_xyz"))
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "art.bin")
+            with open(fp, "wb") as f:
+                f.write(b"1")
+            with patch("paths.artifact_candidates", return_value=[fp]):
+                self.assertEqual(find_artifact("art.bin"), fp)
 
     def test_logsafe_redact_and_strip(self):
         self.assertEqual(
@@ -417,20 +670,76 @@ class TestPathsAndLogsafe(unittest.TestCase):
             redact("http://host/?foo=1&token=abc&bar=2"),
             "http://host/?foo=1&token=REDACTED&bar=2",
         )
-
         dirty = "\x1b[31mRed text\x1b[0m\x07\x08clean"
         clean = strip_controls(dirty)
         self.assertNotIn("\x1b", clean)
         self.assertNotIn("\x07", clean)
-
         lines = safe_log_lines("a\nb\r\nc\n" + "x\n" * 1500, max_lines=50)
         self.assertLessEqual(len(lines), 51)
+        self.assertEqual(safe_log_lines("", max_lines=10), [])
+
+    def test_discovery_helpers_and_mdns(self):
+        self.assertTrue(discovery.is_private_address("127.0.0.1"))
+        self.assertTrue(discovery.is_private_address("192.168.1.5"))
+        self.assertTrue(discovery.is_private_address("169.254.1.2"))
+        self.assertFalse(discovery.is_private_address("8.8.8.8"))
+        self.assertFalse(discovery.is_private_address("not-an-ip"))
+        self.assertEqual(
+            discovery.format_http_url("10.0.0.5", 8000), "http://10.0.0.5:8000"
+        )
+        self.assertEqual(discovery.format_http_url("::1", 8000), "http://[::1]:8000")
+        self.assertIsNone(discovery._usable_ip("0.0.0.0"))
+        self.assertIsNone(discovery._usable_ip("224.0.0.1"))
+        self.assertIsNone(discovery._usable_ip("bogus"))
+        self.assertEqual(discovery.local_ip_for_peer("127.0.0.1"), "127.0.0.1")
+        with patch("socket.socket", side_effect=OSError("no net")):
+            self.assertIsNone(discovery.get_local_ip())
+            self.assertIsNone(discovery.local_ip_for_peer("127.0.0.1"))
+
+        # UDP responder
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", 0))
+        udp_port = s.getsockname()[1]
+        s.close()
+
+        discovery.start_discovery_responder(
+            http_port=8123, version="2.0.0", port=udp_port
+        )
+        time.sleep(0.05)
+        cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cli.settimeout(2.0)
+        try:
+            cli.sendto(b"IGNORED_MSG", ("127.0.0.1", udp_port))
+            cli.sendto(b"FOLIOCAST_DISCOVER", ("127.0.0.1", udp_port))
+            data, _ = cli.recvfrom(1024)
+            reply = data.decode("utf-8")
+            self.assertIn("FOLIOCAST_OFFER http://127.0.0.1:8123 2.0.0", reply)
+        finally:
+            cli.close()
+
+        # mDNS paths
+        with patch.object(discovery, "ZEROCONF_AVAILABLE", False):
+            self.assertEqual(discovery.start_mdns_advertiser(), (None, None))
+        with patch.object(discovery, "ZEROCONF_AVAILABLE", True):
+            with patch.object(discovery, "get_local_ip", return_value=None):
+                self.assertEqual(discovery.start_mdns_advertiser(), (None, None))
+            fake_zc = MagicMock()
+            fake_si = MagicMock()
+            with patch.object(discovery, "get_local_ip", return_value="192.168.1.10"):
+                with patch.object(discovery, "Zeroconf", return_value=fake_zc):
+                    with patch.object(discovery, "ServiceInfo", return_value=fake_si):
+                        zc, info = discovery.start_mdns_advertiser(8000, "2.0.0")
+                        self.assertIs(zc, fake_zc)
+                        self.assertIs(info, fake_si)
+                with patch.object(
+                    discovery, "Zeroconf", side_effect=RuntimeError("zc fail")
+                ):
+                    self.assertEqual(discovery.start_mdns_advertiser(), (None, None))
 
 
-class TestAuthenticatedEndpoints(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        # Create a mock identity for server
+class TestAuthenticatedEndpoints(IsolatedConfigMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
         seed = bytes(range(32))
         priv = Ed25519PrivateKey.from_private_bytes(seed)
         pub_b64 = base64.b64encode(priv.public_key().public_bytes_raw()).decode("ascii")
@@ -440,93 +749,28 @@ class TestAuthenticatedEndpoints(unittest.TestCase):
             "issued_at": int(time.time()),
             "signature": base64.b64encode(b"\x22" * 64).decode("ascii"),
         }
-        cert_json = json.dumps(cert_dict).encode("utf-8")
-        cls.test_identity = ServerIdentity(priv, cert_json)
-        server._identity = cls.test_identity
-
+        self.test_identity = ServerIdentity(priv, json.dumps(cert_dict).encode("utf-8"))
+        self._orig_identity = server._identity
+        self._orig_token = server.CONTROL_TOKEN
+        server._identity = self.test_identity
         server.CONTROL_TOKEN = "sec-tok"
-        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), DashboardHandler)
-        cls.port = cls.httpd.server_address[1]
-        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
-        cls.thread.start()
+        server.invalidate_render_cache()
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.httpd.shutdown()
-        cls.httpd.server_close()
-        cls.thread.join(timeout=5)
-        server._identity = None
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), DashboardHandler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
 
-    def test_identity_endpoint(self):
-        # Without nonce -> 200 but no X-Tracker-Auth
-        status, headers, body = _http_get(self.port, "/identity")
-        self.assertEqual(status, 200)
-        self.assertNotIn("X-Tracker-Auth", headers)
-        data = json.loads(body)
-        self.assertEqual(data["service"], "foliocast")
-
-        # Valid nonce -> 200 with signed auth header
-        nonce = "aabbccddeeff00112233445566778899"
-        status, headers, body = _http_get(
-            self.port, "/identity", headers={"X-Tracker-Nonce": nonce}
-        )
-        self.assertEqual(status, 200)
-        self.assertIn("X-Tracker-Cert", headers)
-        self.assertIn("X-Tracker-Auth", headers)
-
-        data = json.loads(body)
-        self.assertEqual(data["service"], "foliocast")
-        self.assertEqual(data["version"], server.SERVER_VERSION)
-
-        # Verify signature
-        sig = b64decode_strict(headers["X-Tracker-Auth"])
-        expected_msg = build_response_message(
-            nonce=nonce,
-            path="/identity",
-            status=200,
-            body=body,
-            headers={},
-        )
-        pub = Ed25519PublicKey.from_public_bytes(
-            b64decode_strict(self.test_identity.public_key_b64)
-        )
-        pub.verify(sig, expected_msg)
-
-    def test_signed_dashboard_200_and_304(self):
-        nonce = "11223344556677889900aabbccddeeff"
-        status, headers, body = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Nonce": nonce},
-        )
-        self.assertEqual(status, 200)
-        self.assertIn("X-Tracker-Auth", headers)
-        etag = headers.get("ETag")
-
-        # 304 Not Modified
-        nonce304 = "99887766554433221100ffeeddccbbaa"
-        status304, headers304, body304 = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Nonce": nonce304, "If-None-Match": etag},
-        )
-        self.assertEqual(status304, 304)
-        self.assertIn("X-Tracker-Auth", headers304)
-
-    def test_signed_dashboard_205_when_stopped(self):
-        server.tracker_stopped = True
-        try:
-            nonce = "00112233445566778899aabbccddeeff"
-            status, headers, body = _http_get(
-                self.port, "/dashboard.png?mock=1", headers={"X-Tracker-Nonce": nonce}
-            )
-            self.assertEqual(status, 205)
-            self.assertIn("X-Tracker-Auth", headers)
-        finally:
-            server.tracker_stopped = False
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+        server._identity = self._orig_identity
+        server.CONTROL_TOKEN = self._orig_token
+        server.invalidate_render_cache()
+        super().tearDown()
 
     def _verify(self, nonce, path, status, body, headers):
-        """Rebuilds the message from the received headers and verifies it."""
         hdr_map = {k.lower(): v for k, v in headers.items()}
         msg = build_response_message(
             nonce=nonce,
@@ -538,86 +782,149 @@ class TestAuthenticatedEndpoints(unittest.TestCase):
         pub = Ed25519PublicKey.from_public_bytes(
             b64decode_strict(self.test_identity.public_key_b64)
         )
-        pub.verify(b64decode_strict(headers["X-Tracker-Auth"]), msg)
+        pub.verify(b64decode_strict(headers[AUTH_HEADER]), msg)
 
-    def test_dashboard_signs_policy_200_and_304(self):
-        nonce = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
-        status, headers, body = _http_get(
-            self.port,
-            "/dashboard.png?mock=1&kindle=pw5",
-            headers={"X-Tracker-Nonce": nonce},
+    def test_identity_endpoint_signed_and_unsigned(self):
+        status, headers, body = http_get(self.port, "/identity")
+        self.assertEqual(status, 200)
+        self.assertNotIn(AUTH_HEADER, headers)
+        data = json.loads(body)
+        self.assertEqual(data["service"], "foliocast")
+        self.assertEqual(data["version"], server.SERVER_VERSION)
+
+        nonce = "aabbccddeeff00112233445566778899"
+        status, headers, body = http_get(
+            self.port, "/identity", headers={NONCE_HEADER: nonce}
         )
         self.assertEqual(status, 200)
-        self.assertIn("X-Tracker-Policy", headers)
+        self.assertIn(CERT_HEADER, headers)
+        self.assertIn(AUTH_HEADER, headers)
+        self._verify(nonce, "/identity", 200, body, headers)
+
+    def test_signed_dashboard_200_304_205_and_tamper(self):
+        nonce = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+        status, headers, body = http_get(
+            self.port,
+            "/dashboard.png?mock=1&kindle=pw5",
+            headers={NONCE_HEADER: nonce, "X-FolioCast-Client-ID": "sec-kindle-1"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("X-FolioCast-Policy", headers)
+        self.assertTrue(headers["X-FolioCast-Policy"].startswith("v=2;"))
         self._verify(nonce, "/dashboard.png", 200, body, headers)
-        # Tampering with the policy breaks the signature.
+
         tampered = dict(headers)
-        tampered["X-Tracker-Policy"] = headers["X-Tracker-Policy"].replace(
+        tampered["X-FolioCast-Policy"] = headers["X-FolioCast-Policy"].replace(
             "session=", "session=9"
         )
         with self.assertRaises(InvalidSignature):
             self._verify(nonce, "/dashboard.png", 200, body, tampered)
 
         nonce304 = "f0e1d2c3b4a5968778695a4b3c2d1e0f"
-        status, headers304, body304 = _http_get(
+        status304, headers304, body304 = http_get(
             self.port,
             "/dashboard.png?mock=1&kindle=pw5",
             headers={
-                "X-Tracker-Nonce": nonce304,
+                NONCE_HEADER: nonce304,
                 "If-None-Match": headers["ETag"],
+                "X-FolioCast-Client-ID": "sec-kindle-1",
             },
         )
-        self.assertEqual(status, 304)
-        self.assertIn("X-Tracker-Policy", headers304)
+        self.assertEqual(status304, 304)
         self._verify(nonce304, "/dashboard.png", 304, body304, headers304)
 
-    def test_205_and_identity_signed(self):
-        server.tracker_stopped = True
-        try:
-            nonce = "abcdefabcdefabcdefabcdefabcdefab"
-            status, headers, body = _http_get(
-                self.port,
-                "/dashboard.png?mock=1",
-                headers={"X-Tracker-Nonce": nonce},
-            )
-            self.assertEqual(status, 205)
-            self._verify(nonce, "/dashboard.png", 205, b"", {**headers})
-        finally:
-            server.tracker_stopped = False
-
-        nonce = "fedcbafedcbafedcbafedcbafedcbafe"
-        status, headers, body = _http_get(
-            self.port, "/identity", headers={"X-Tracker-Nonce": nonce}
+        get_device_registry().set_stopped("sec-kindle-1", True)
+        nonce205 = "abcdefabcdefabcdefabcdefabcdefab"
+        status205, headers205, body205 = http_get(
+            self.port,
+            "/dashboard.png?mock=1",
+            headers={NONCE_HEADER: nonce205, "X-FolioCast-Client-ID": "sec-kindle-1"},
         )
-        self.assertEqual(status, 200)
-        sig_headers = {
-            "X-Tracker-Auth": headers["X-Tracker-Auth"],
-            "content-type": "application/json",
-            "content-length": str(len(body)),
-        }
-        self._verify(nonce, "/identity", 200, body, sig_headers)
+        self.assertEqual(status205, 205)
+        self._verify(nonce205, "/dashboard.png", 205, body205, headers205)
 
-    def test_rotate_validation_400(self):
-        status, _, _ = _http_get(self.port, "/dashboard.png?mock=1&rotate=45")
+    def test_post_only_mutations_and_strict_validation(self):
+        # GET /stop, /resume, /diag/request, /diag/probe return 405
+        for path in ("/stop", "/resume", "/diag/request", "/diag/probe"):
+            status, _, _ = http_get(
+                self.port, path, headers={"X-FolioCast-Token": "sec-tok"}
+            )
+            self.assertEqual(status, 405)
+
+        # GET /mode?set=sleep and /action?do=reboot are strictly read-only (never mutate!)
+        st_m, _, _ = http_get(
+            self.port, "/mode?set=oneshot", headers={"X-FolioCast-Token": "sec-tok"}
+        )
+        self.assertEqual(st_m, 200)
+        self.assertNotEqual(get_device_registry().get_pending_mode("all"), "oneshot")
+
+        st_a, _, _ = http_get(
+            self.port, "/action?do=reboot", headers={"X-FolioCast-Token": "sec-tok"}
+        )
+        self.assertEqual(st_a, 200)
+        self.assertEqual(get_device_registry().get_pending_action("all"), "")
+
+        # Missing/wrong token returns 403
+        status, _, _ = http_request("POST", self.port, "/stop", body=b"{}")
+        self.assertEqual(status, 403)
+        status, _, _ = http_request(
+            "POST",
+            self.port,
+            "/stop",
+            headers={"X-FolioCast-Token": "wrong"},
+            body=b"{}",
+        )
+        self.assertEqual(status, 403)
+
+        tok_hdr = {"X-FolioCast-Token": "sec-tok", "Content-Type": "application/json"}
+        for path, payload in (
+            ("/mode", b'{"mode":"warp-speed"}'),
+            ("/action", b'{"action":"rm-rf"}'),
+            ("/action", b'{"action":"probe-lipc"}'),
+            ("/diag/request", b'{"level":"invalid"}'),
+            ("/diag/probe", b'{"probe":"not-a-probe"}'),
+        ):
+            status, _, _ = http_request(
+                "POST", self.port, path, headers=tok_hdr, body=payload
+            )
+            self.assertEqual(status, 400, f"expected 400 for {path} {payload}")
+
+        form_hdr = {
+            "X-FolioCast-Token": "sec-tok",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        s1, _, _ = http_request(
+            "POST", self.port, "/mode", headers=form_hdr, body=b"set=oneshot"
+        )
+        self.assertEqual(s1, 200)
+        s2, _, _ = http_request(
+            "POST", self.port, "/action", headers=form_hdr, body=b"do=restart"
+        )
+        self.assertEqual(s2, 200)
+        s3, _, _ = http_request(
+            "POST", self.port, "/diag/request", headers=form_hdr, body=b"level=full"
+        )
+        self.assertEqual(s3, 200)
+        s4, _, _ = http_request(
+            "POST", self.port, "/diag/probe", headers=form_hdr, body=b"probe=probe-lipc"
+        )
+        self.assertEqual(s4, 200)
+
+    def test_rotate_validation_view_sanitization_and_body_limits(self):
+        status, _, _ = http_get(self.port, "/dashboard.png?mock=1&rotate=45")
         self.assertEqual(status, 400)
 
-    def test_view_sanitization(self):
-        status, headers, _ = _http_get(
+        status, headers, _ = http_get(
             self.port, "/dashboard.png?mock=1&view=<script>alert(1)</script>"
         )
         self.assertEqual(status, 200)
-        self.assertEqual(headers.get("X-Tracker-View"), "auto")
+        self.assertEqual(headers.get("X-FolioCast-View"), "auto")
 
-    def test_post_log_and_diag_body_limits(self):
-        # 413 on payload > 64 KiB
         oversized = b"A" * (65536 + 10)
-        status, _, _ = _http("POST", self.port, "/log", body=oversized)
-        self.assertEqual(status, 413)
+        for path in ("/log", "/diag"):
+            status, _, _ = http_request("POST", self.port, path, body=oversized)
+            self.assertEqual(status, 413)
 
-        status, _, _ = _http("POST", self.port, "/diag", body=oversized)
-        self.assertEqual(status, 413)
-
-        # Missing Content-Length -> 411
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.connect(("127.0.0.1", self.port))
         try:
@@ -627,60 +934,18 @@ class TestAuthenticatedEndpoints(unittest.TestCase):
         finally:
             s.close()
 
-    def test_post_urlencoded_bodies(self):
-        # Mode urlencoded
-        status, _, body = _http(
-            "POST",
-            self.port,
-            "/mode",
-            headers={
-                "X-Tracker-Token": server.CONTROL_TOKEN,
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-            body=b"set=oneshot",
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(server._mode_requested, "oneshot")
-
-        # Action urlencoded
-        status, _, body = _http(
-            "POST",
-            self.port,
-            "/action",
-            headers={
-                "X-Tracker-Token": server.CONTROL_TOKEN,
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-            body=b"do=disable-ads",
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(server._device_action, "disable-ads")
-
-        # Diag request urlencoded
-        status, _, body = _http(
-            "POST",
-            self.port,
-            "/diag/request",
-            headers={
-                "X-Tracker-Token": server.CONTROL_TOKEN,
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-            body=b"level=full",
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(server._diag_requested, "full")
-
-    def test_tracker_arm_manifest_endpoint(self):
+    def test_foliocast_arm_manifest_and_binary_endpoints(self):
         with tempfile.TemporaryDirectory() as td:
-            bin_path = os.path.join(td, "tracker-arm")
-            man_path = os.path.join(td, "tracker-arm.manifest.json")
+            bin_path = os.path.join(td, "foliocast-arm")
+            man_path = os.path.join(td, "foliocast-arm.manifest.json")
             with open(bin_path, "wb") as f:
-                f.write(b"SAMPLE")
+                f.write(b"SAMPLE_ELF")
+            sha = hashlib.sha256(b"SAMPLE_ELF").hexdigest()
             man_data = {
-                "format": "transit-tracker-ota-v1",
+                "format": "foliocast-ota-v2",
                 "version": "2.0.0",
-                "sha256": hashlib.sha256(b"SAMPLE").hexdigest(),
-                "size": 6,
+                "sha256": sha,
+                "size": 10,
                 "signature": base64.b64encode(b"\x00" * 64).decode("ascii"),
             }
             with open(man_path, "w") as f:
@@ -688,75 +953,29 @@ class TestAuthenticatedEndpoints(unittest.TestCase):
 
             with patch.object(ota, "BINARY_SEARCH_PATHS", [bin_path]):
                 ota.clear_caches()
-                status, headers, body = _http_get(self.port, "/tracker-arm.manifest")
+                status, headers, body = http_get(self.port, "/foliocast-arm.manifest")
                 self.assertEqual(status, 200)
                 self.assertEqual(headers.get("Content-Type"), "application/json")
-                resp_json = json.loads(body)
-                self.assertEqual(resp_json["version"], "2.0.0")
+                self.assertEqual(json.loads(body)["version"], "2.0.0")
 
-    def test_parse_cert_errors_and_verify(self):
-        from identity import parse_cert, verify_cert
+                status_b, headers_b, body_b = http_get(self.port, "/foliocast-arm")
+                self.assertEqual(status_b, 200)
+                self.assertEqual(body_b, b"SAMPLE_ELF")
+                self.assertEqual(headers_b.get("X-FolioCast-SHA256"), sha)
 
-        # Invalid JSON
-        with self.assertRaises(IdentityError):
-            parse_cert(b"not-json")
+                # If-Modified-Since -> 304
+                status_ims, _, _ = http_get(
+                    self.port,
+                    "/foliocast-arm",
+                    headers={"If-Modified-Since": headers_b["Last-Modified"]},
+                )
+                self.assertEqual(status_ims, 304)
 
-        # Non-dict
-        with self.assertRaises(IdentityError):
-            parse_cert(b"[]")
-
-        # Wrong format
-        with self.assertRaises(IdentityError):
-            parse_cert(b'{"format": "wrong"}')
-
-        # Bad public key
-        with self.assertRaises(IdentityError):
-            parse_cert(
-                b'{"format": "transit-tracker-server-v1", "public_key": "short"}'
-            )
-
-        # Bad issued_at
-        good_pub = base64.b64encode(b"\x00" * 32).decode("ascii")
-        with self.assertRaises(IdentityError):
-            parse_cert(
-                json.dumps(
-                    {
-                        "format": "transit-tracker-server-v1",
-                        "public_key": good_pub,
-                        "issued_at": -1,
-                    }
-                ).encode("utf-8")
-            )
-
-        # Bad signature length
-        with self.assertRaises(IdentityError):
-            parse_cert(
-                json.dumps(
-                    {
-                        "format": "transit-tracker-server-v1",
-                        "public_key": good_pub,
-                        "issued_at": 100,
-                        "signature": "short",
-                    }
-                ).encode("utf-8")
-            )
-
-        # Verify cert helper failure
-        self.assertFalse(verify_cert({}, good_pub))
-
-        # ServerIdentity mismatched pubkey
-        priv = Ed25519PrivateKey.generate()
-        other_pub = base64.b64encode(b"\x99" * 32).decode("ascii")
-        bad_cert = json.dumps(
-            {
-                "format": "transit-tracker-server-v1",
-                "public_key": other_pub,
-                "issued_at": 100,
-                "signature": base64.b64encode(b"\x00" * 64).decode("ascii"),
-            }
-        ).encode("utf-8")
-        with self.assertRaises(IdentityError):
-            ServerIdentity(priv, bad_cert)
+                status_h, headers_h, _ = http_request(
+                    "HEAD", self.port, "/foliocast-arm"
+                )
+                self.assertEqual(status_h, 200)
+                self.assertEqual(headers_h.get("X-FolioCast-SHA256"), sha)
 
 
 if __name__ == "__main__":

@@ -144,10 +144,6 @@ echo "📂 Copying launcher to ${DOCUMENTS_DIR}/FolioCast.sh..."
 cp client-go/launcher/FolioCast.sh "${DOCUMENTS_DIR}/FolioCast.sh"
 chmod +x "${DOCUMENTS_DIR}/FolioCast.sh" 2>/dev/null || true
 
-# Also create TransitTracker.sh compatibility copy in documents
-cp client-go/launcher/FolioCast.sh "${DOCUMENTS_DIR}/TransitTracker.sh"
-chmod +x "${DOCUMENTS_DIR}/TransitTracker.sh" 2>/dev/null || true
-
 # 3. Stage the binary in documents (both primary and backup for immediate offline boot)
 echo "📦 Staging binary at ${DOCUMENTS_DIR}/foliocast-arm..."
 cp build/foliocast-arm "${DOCUMENTS_DIR}/foliocast-arm"
@@ -172,5 +168,5 @@ echo "Next steps:"
 echo "  1. Safely eject the Kindle from your system:"
 echo "     eject ${KINDLE_DIR} (or click Eject in file manager)"
 echo "  2. Unplug the USB cable."
-echo "  3. Open your Kindle Library and tap 'FolioCast' (or 'Transit Tracker')."
+echo "  3. Open your Kindle Library and tap 'FolioCast'."
 echo "======================================================================"

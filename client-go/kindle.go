@@ -62,12 +62,6 @@ func (tc *TrackerClient) cleanup() {
 	lipcSet("com.lab126.appmgrd", "start", "app://com.lab126.booklet.home")
 }
 
-// releaseScreenSaver lets the device sleep again (used by oneshot/sleep modes
-// so we don't hold the SoC awake between renders).
-func (tc *TrackerClient) releaseScreenSaver() {
-	lipcSet("com.lab126.powerd", "preventScreenSaver", "0")
-}
-
 // prepareDisplayForSleep stops the Amazon UI framework and unloads the blanket
 // screensaver so nothing repaints over our dashboard and the device can suspend.
 // Idempotent. Only appropriate for a dedicated dashboard.

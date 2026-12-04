@@ -339,7 +339,7 @@ func gatherLauncherInfo() string {
 			// Show only files that mention something custom-looking, or that are
 			// not obviously a stock Amazon job, to keep the dump readable.
 			low := strings.ToLower(content)
-			if strings.Contains(low, "tracker") || strings.Contains(low, "kmc") ||
+			if strings.Contains(low, "foliocast") || strings.Contains(low, "kmc") ||
 				strings.Contains(low, "bridge") || strings.Contains(low, "custom") ||
 				strings.Contains(low, "mnt/us") {
 				fmt.Fprintf(&b, "  %s:\n%s\n", f, indent(truncate(content, 1200)))
@@ -390,8 +390,8 @@ var schedulerProbeFiles = []string{
 	"/var/local/kmc/sbin/kmclog.sh",
 	"/var/local/kmc/sbin/kpm.sh",
 	"/var/local/kmc/kindlehf/bin",
-	"/mnt/us/documents/BusTracker.sh",      // our bootstrap launcher
-	"/mnt/us/documents/tracker_server.txt", // persisted server URL
+	"/mnt/us/documents/FolioCast.sh",         // our bootstrap launcher
+	"/mnt/us/documents/foliocast_server.txt", // persisted server URL
 }
 
 func truncate(s string, n int) string {

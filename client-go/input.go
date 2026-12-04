@@ -8,10 +8,22 @@ import (
 	"time"
 )
 
-// configureGestureHandlers wires every gesture callback onto the detector.
-// Extracted from startInputListeners so the callback behavior can be tested
-// without opening real input devices.
+func (tc *TrackerClient) activeButtonViews() []string {
+	views := tc.currentPolicy().Views
+	if len(views) == 0 {
+		return []string{"transit_bus", "micromobility", "weather"}
+	}
+	if len(views) > 3 {
+		return views[:3]
+	}
+	return views
+}
+
+// configureGestureHandlers wires dynamic view-slot and interactive-gated handlers.
 func (tc *TrackerClient) configureGestureHandlers(gd *GestureDetector, cancel context.CancelFunc) {
+	isInteractive := func() bool {
+		return tc.getPresentation() == "interactive" || tc.inSession()
+	}
 	refresh := func() {
 		tc.noteTouch()
 		select {
@@ -23,77 +35,85 @@ func (tc *TrackerClient) configureGestureHandlers(gd *GestureDetector, cancel co
 	gd.OnLog = func(msg string) { tc.logRemote(msg) }
 
 	gd.OnSingleTap = func(x, y int32) {
-		// Taps in the main content area are deliberately inert: the frontlight
-		// has its own LIGHT button, and cycling it on every tap was confusing
-		// ("only brightness changed"). Still acknowledge the touch so an awake
-		// interaction session doesn't expire while the user is poking around.
 		tc.noteTouch()
 	}
 	gd.OnDoubleTap = func(x, y int32) {
-		// A double tap is trivially easy to trigger accidentally; do NOT exit.
-		// It forces a refresh, the least-surprising safe action.
+		if !isInteractive() {
+			tc.noteTouch()
+			return
+		}
 		tc.dataInteraction()
 		tc.logRemote(fmt.Sprintf("Double tap at (%d, %d)! Refreshing...", x, y))
 		refresh()
 	}
 	gd.OnTopRightTap = func(x, y int32) {
-		// Like the double tap, this corner must not exit accidentally.
+		if !isInteractive() {
+			tc.noteTouch()
+			return
+		}
 		tc.dataInteraction()
 		tc.logRemote(fmt.Sprintf("Top-Right corner tapped at (%d, %d)! Refreshing...", x, y))
 		refresh()
 	}
 	gd.OnTopLeftTap = func(x, y int32) {
+		if !isInteractive() {
+			tc.noteTouch()
+			return
+		}
 		tc.dataInteraction()
 		tc.logRemote(fmt.Sprintf("Top-Left corner tapped at (%d, %d)! Refreshing...", x, y))
 		refresh()
 	}
 	gd.OnBottomLeftTap = func(x, y int32) {
-		// The view choice itself arms the hold and fast poll (EvViewTap).
+		if !isInteractive() {
+			tc.noteTouch()
+			return
+		}
 		newMode := tc.cycleViewMode()
-		tc.logRemote(fmt.Sprintf("Bottom-Left corner tapped at (%d, %d)! View mode cycled to: %s. Refreshing...", x, y, newMode))
+		tc.logRemote(fmt.Sprintf("Bottom-Left corner tapped at (%d, %d)! View cycled to: %s.", x, y, newMode))
 		refresh()
 	}
-	gd.OnBusesTap = func(x, y int32) {
-		// The view choice itself arms the hold and fast poll (EvViewTap).
-		newMode := tc.setExplicitViewMode("evening")
-		tc.logRemote(fmt.Sprintf("BUSES button tapped at (%d, %d)! View set to: %s. Refreshing...", x, y, newMode))
+	gd.OnViewSlotTap = func(slotIdx int, x, y int32) {
+		if !isInteractive() {
+			tc.noteTouch()
+			return
+		}
+		views := tc.activeButtonViews()
+		if slotIdx < 0 || slotIdx >= len(views) {
+			return
+		}
+		target := views[slotIdx]
+		newMode := tc.setExplicitViewMode(target)
+		tc.logRemote(fmt.Sprintf("Slot %d tapped at (%d, %d)! View set to: %s.", slotIdx, x, y, newMode))
 		refresh()
 	}
-	gd.OnBikesTap = func(x, y int32) {
-		// The view choice itself arms the hold and fast poll (EvViewTap).
-		newMode := tc.setExplicitViewMode("morning")
-		tc.logRemote(fmt.Sprintf("CITI BIKE button tapped at (%d, %d)! View set to: %s. Refreshing...", x, y, newMode))
-		refresh()
-	}
-	gd.OnWeatherTap = func(x, y int32) {
-		// The view choice itself arms the hold and fast poll (EvViewTap).
-		tc.dataInteraction()
-		newMode := tc.setExplicitViewMode("weather")
-		tc.logRemote(fmt.Sprintf("WEATHER button tapped at (%d, %d)! View set to: %s. Refreshing...", x, y, newMode))
-		refresh()
-	}
-	brightnessHandler := func(x, y int32) {
-		// Screen-only action: no fast-poll hold (see OnSingleTap). The lipc calls
-		// inside are individually bounded by lipcCallTimeout, so a slow powerd
-		// can stall the dispatcher at most briefly.
+	gd.OnBrightnessTap = func(x, y int32) {
+		if !isInteractive() {
+			tc.noteTouch()
+			return
+		}
 		tc.noteTouch()
 		tc.logRemote(fmt.Sprintf("BRIGHTNESS button tapped at (%d, %d)! Cycling frontlight...", x, y))
 		tc.cycleFrontlight()
 	}
-	gd.OnBrightnessTap = brightnessHandler
-	gd.OnLightTap = brightnessHandler
 	gd.OnRefreshTap = func(x, y int32) {
+		if !isInteractive() {
+			tc.noteTouch()
+			return
+		}
 		tc.dataInteraction()
 		tc.logRemote(fmt.Sprintf("REFRESH button tapped at (%d, %d)! Refreshing...", x, y))
 		refresh()
 	}
 }
 
-// runEventLoop dispatches multiplexed input events to the gesture detector
-// until the context is cancelled.
+// runEventLoop dispatches multiplexed input events to the gesture detector.
 func (tc *TrackerClient) runEventLoop(ctx context.Context, cancel context.CancelFunc, eventCh <-chan RawEventMsg) {
-	cfg := DefaultGestureConfig()
+	cfg := GestureConfigForHeight(DesignHeightForPanel(tc.getPanelSize()))
 	cfg.Transform = tc.rawTouchToDesign
+	cfg.SlotCount = func() int {
+		return len(tc.activeButtonViews()) + 1
+	}
 	gd := NewGestureDetector(cfg)
 	defer gd.Stop()
 	tc.configureGestureHandlers(gd, cancel)
@@ -109,8 +129,6 @@ func (tc *TrackerClient) runEventLoop(ctx context.Context, cancel context.Cancel
 					cancel()
 					return
 				}
-				// Low-power dashboard mode: the power key is a wake source, not
-				// an exit. Ignore it so pressing power to wake doesn't kill us.
 				tc.logRemote("Power key ignored (dedicated dashboard mode).")
 				continue
 			}
@@ -119,11 +137,8 @@ func (tc *TrackerClient) runEventLoop(ctx context.Context, cancel context.Cancel
 	}
 }
 
-// startInputListeners opens ALL /dev/input/event* devices and multiplexes events into eventCh
+// startInputListeners opens ALL /dev/input/event* devices and multiplexes events into eventCh.
 func (tc *TrackerClient) startInputListeners(ctx context.Context, cancel context.CancelFunc) {
-	// Prime the panel size once here, on the caller's goroutine, so the event
-	// goroutine's coordinate transform reads a cached value and never touches
-	// the filesystem (also avoids a data race with test seam restoration).
 	_ = tc.getPanelSize()
 
 	matches, err := globInputs("/dev/input/event*")
@@ -132,7 +147,6 @@ func (tc *TrackerClient) startInputListeners(ctx context.Context, cancel context
 	}
 
 	tc.logRemote(fmt.Sprintf("Found input devices: %v", matches))
-
 	eventCh := make(chan RawEventMsg, 128)
 
 	for _, devPath := range matches {
@@ -188,8 +202,7 @@ func (tc *TrackerClient) startInputListeners(ctx context.Context, cancel context
 				}
 				consecutiveErrs = 0
 
-				events := ParseInputEvents(buf, n, path)
-				for _, ev := range events {
+				for _, ev := range ParseInputEvents(buf, n, path) {
 					select {
 					case eventCh <- ev:
 					default:
@@ -199,7 +212,6 @@ func (tc *TrackerClient) startInputListeners(ctx context.Context, cancel context
 		}(devPath, f)
 	}
 
-	// Dispatcher goroutine: processes all events from all devices
 	tc.wg.Add(1)
 	go func() {
 		defer tc.wg.Done()
@@ -207,7 +219,7 @@ func (tc *TrackerClient) startInputListeners(ctx context.Context, cancel context
 	}()
 }
 
-// startPowerListener watches for power button sleep events via lipc
+// startPowerListener watches for power button sleep events via lipc.
 func (tc *TrackerClient) startPowerListener(ctx context.Context, exitCancel context.CancelFunc) {
 	for {
 		select {

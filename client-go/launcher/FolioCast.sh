@@ -11,9 +11,6 @@ exec 2>>"$LOG_FILE" || true
 SERVER="${SERVER:-}"
 SERVER_CONFIG="${SERVER_CONFIG:-/mnt/us/documents/foliocast_server.txt}"
 FALLBACK_CONFIG="${FALLBACK_CONFIG:-/tmp/foliocast_server.txt}"
-if [ ! -f "$SERVER_CONFIG" ] && [ -f "/mnt/us/documents/tracker_server.txt" ]; then
-    SERVER_CONFIG="/mnt/us/documents/tracker_server.txt"
-fi
 BINARY="${BINARY:-/tmp/foliocast-arm}"
 BACKUP="${BACKUP:-/mnt/us/documents/foliocast_backup}"
 DL_TMP="${BINARY}.dl.$$"
@@ -68,10 +65,10 @@ verify_server() {
     esac
     cand_url="${cand_url%/}"
 
-    # 1. Primary probe: /identity (strict foliocast / transit-tracker service identifier)
+    # 1. Primary probe: /identity (strict foliocast service identifier)
     res_id="$(curl -fs -m 1 "$cand_url/identity" 2>/dev/null || true)"
     if [ -n "$res_id" ]; then
-        if echo "$res_id" | grep -Eq '"service"[[:space:]]*:[[:space:]]*"(foliocast|transit-tracker)"'; then
+        if echo "$res_id" | grep -Eq '"service"[[:space:]]*:[[:space:]]*"foliocast"'; then
             return 0
         fi
     fi
@@ -79,14 +76,12 @@ verify_server() {
     # 2. Secondary probe: /healthz
     res_hz="$(curl -fs -m 1 "$cand_url/healthz" 2>/dev/null || true)"
     if [ -n "$res_hz" ]; then
-        # If an explicit service field is returned, it must be foliocast or transit-tracker
         if echo "$res_hz" | grep -q '"service"'; then
-            if echo "$res_hz" | grep -Eq '"service"[[:space:]]*:[[:space:]]*"(foliocast|transit-tracker)"'; then
+            if echo "$res_hz" | grep -Eq '"service"[[:space:]]*:[[:space:]]*"foliocast"'; then
                 return 0
             fi
             return 1
         fi
-        # Transit tracker health signature: status ok combined with version
         if echo "$res_hz" | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"' && \
            echo "$res_hz" | grep -q '"version"'; then
             return 0
@@ -171,7 +166,7 @@ find_active_subnet_prefix() {
 }
 
 probe_tier1() {
-    hosts="${MDNS_HOST:-foliocast.local transittracker.local}"
+    hosts="${MDNS_HOST:-foliocast.local}"
     for host in $hosts; do
         [ -n "$host" ] || continue
         target="http://${host}:${PORT}"
@@ -291,7 +286,7 @@ persist_server_url() {
     discovered="$1"
     [ -n "$discovered" ] || return 0
 
-    # 1. Primary config: /mnt/us/documents/foliocast_server.txt (or legacy tracker_server.txt)
+    # 1. Primary config: /mnt/us/documents/foliocast_server.txt
     prim_dir="$(dirname "$SERVER_CONFIG")"
     if [ -d "$prim_dir" ] || mkdir -p "$prim_dir" 2>/dev/null; then
         tmp_p="${SERVER_CONFIG}.tmp.$$"
@@ -356,15 +351,13 @@ if [ -n "$SERVER" ]; then
         echo "Downloading foliocast-arm from $SERVER..." >&2
         manifest_fetched=0
         exp_sha=""
-        if curl -fs -m 10 "$SERVER/foliocast-arm.manifest" -o "$MANIFEST_TMP" 2>/dev/null || \
-           curl -fs -m 10 "$SERVER/tracker-arm.manifest" -o "$MANIFEST_TMP" 2>/dev/null; then
+        if curl -fs -m 10 "$SERVER/foliocast-arm.manifest" -o "$MANIFEST_TMP" 2>/dev/null; then
             exp_sha="$(tr -d '\n\r' < "$MANIFEST_TMP" 2>/dev/null | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([a-fA-F0-9]\{64\}\)".*/\1/p' | head -n 1 || true)"
             manifest_fetched=1
         fi
         rm -f "$MANIFEST_TMP" 2>/dev/null || true
 
-        if curl -fs -m 30 --max-filesize 33554432 "$SERVER/foliocast-arm" -o "$DL_TMP" 2>/dev/null || \
-           curl -fs -m 30 --max-filesize 33554432 "$SERVER/tracker-arm" -o "$DL_TMP" 2>/dev/null; then
+        if curl -fs -m 30 --max-filesize 33554432 "$SERVER/foliocast-arm" -o "$DL_TMP" 2>/dev/null; then
             if ! is_elf "$DL_TMP"; then
                 echo "Downloaded binary failed ELF check" >&2
                 rm -f "$DL_TMP"
@@ -400,9 +393,6 @@ if [ -n "$SERVER" ]; then
     if is_elf "$BINARY" && [ -x "$BINARY" ]; then
         if [ -n "$DISCOVERED_SERVER" ]; then
             persist_server_url "$SERVER"
-        fi
-        if [ "$BINARY" != "/tmp/tracker" ]; then
-            ln -sf "$BINARY" /tmp/tracker 2>/dev/null || cp "$BINARY" /tmp/tracker 2>/dev/null || true
         fi
         exec "$BINARY" -server "$SERVER" -launcher "$0"
     fi

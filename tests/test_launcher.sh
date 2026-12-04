@@ -117,24 +117,24 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif self.path == "/identity":
-            body = b'{"service": "transit-tracker", "version": "1.0.0-test"}'
+            body = b'{"service": "foliocast", "version": "1.0.0-test"}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        elif self.path == "/tracker-arm.manifest":
+        elif self.path == "/foliocast-arm.manifest":
             if mode in ("--missing-arm", "--missing-manifest"):
                 self.send_response(404)
                 self.end_headers()
                 return
-            m_body = f'{{"format":"transit-tracker-ota-v1","version":"1.0.0-test","sha256":"{manifest_sha}","size":{len(bin_data)}}}'.encode("utf-8")
+            m_body = f'{{"format":"foliocast-ota-v2","version":"1.0.0-test","sha256":"{manifest_sha}","size":{len(bin_data)}}}'.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(m_body)))
             self.end_headers()
             self.wfile.write(m_body)
-        elif self.path == "/tracker-arm":
+        elif self.path == "/foliocast-arm":
             if mode == "--missing-arm":
                 self.send_response(404)
                 self.end_headers()
@@ -199,10 +199,10 @@ fi
 echo "==> Test 1: Tier 1 LAN discovery (mDNS hostname probe)..."
 TEST1_DIR="$TEST_TMP/test1"
 mkdir -p "$TEST1_DIR"
-CONFIG_FILE1="$TEST1_DIR/tracker_server.txt"
-FALLBACK_FILE1="$TEST1_DIR/fallback_tracker_server.txt"
-BIN_TARGET1="$TEST1_DIR/tracker-arm"
-BACKUP_TARGET1="$TEST1_DIR/tracker_backup"
+CONFIG_FILE1="$TEST1_DIR/foliocast_server.txt"
+FALLBACK_FILE1="$TEST1_DIR/fallback_foliocast_server.txt"
+BIN_TARGET1="$TEST1_DIR/foliocast-arm"
+BACKUP_TARGET1="$TEST1_DIR/foliocast_backup"
 LOG_TARGET1="$TEST1_DIR/bootstrap.log"
 SENTINEL_FILE1="$TEST1_DIR/sentinel.txt"
 
@@ -221,7 +221,7 @@ SENTINEL_FILE1="$TEST1_DIR/sentinel.txt"
 )
 
 if [ ! -f "$CONFIG_FILE1" ]; then
-    echo "ERROR: tracker_server.txt not created in Test 1" >&2
+    echo "ERROR: foliocast_server.txt not created in Test 1" >&2
     exit 1
 fi
 PERSISTED_URL1="$(tr -d '[:space:]' < "$CONFIG_FILE1")"
@@ -244,10 +244,10 @@ EOF
 touch "$MOCK_ARP"
 
 SENTINEL_FILE="$TEST2_DIR/sentinel.txt"
-CONFIG_FILE="$TEST2_DIR/tracker_server.txt"
-FALLBACK_FILE="$TEST2_DIR/fallback_tracker_server.txt"
-BIN_TARGET="$TEST2_DIR/tracker-arm"
-BACKUP_TARGET="$TEST2_DIR/tracker_backup"
+CONFIG_FILE="$TEST2_DIR/foliocast_server.txt"
+FALLBACK_FILE="$TEST2_DIR/fallback_foliocast_server.txt"
+BIN_TARGET="$TEST2_DIR/foliocast-arm"
+BACKUP_TARGET="$TEST2_DIR/foliocast_backup"
 LOG_TARGET="$TEST2_DIR/bootstrap.log"
 
 # Verify config does NOT exist initially
@@ -273,9 +273,9 @@ fi
     sh "$LAUNCHER"
 )
 
-# 1. Verify dynamic discovery persisted URL into tracker_server.txt
+# 1. Verify dynamic discovery persisted URL into foliocast_server.txt
 if [ ! -f "$CONFIG_FILE" ]; then
-    echo "ERROR: tracker_server.txt was not created" >&2
+    echo "ERROR: foliocast_server.txt was not created" >&2
     cat "$LOG_TARGET" 2>/dev/null || true
     exit 1
 fi
@@ -288,7 +288,7 @@ if [ "$PERSISTED_URL" != "$EXPECTED_URL" ]; then
 fi
 echo "  [PASS] Discovered and persisted server URL: $PERSISTED_URL"
 
-# 2. Verify fallback tracker_server.txt also persisted
+# 2. Verify fallback foliocast_server.txt also persisted
 if [ ! -f "$FALLBACK_FILE" ]; then
     echo "ERROR: Fallback config was not created" >&2
     exit 1
@@ -333,16 +333,16 @@ fi
 echo "  [PASS] Binary executed with correct arguments: $SENTINEL_CONTENT"
 
 # -----------------------------------------------------------------------------
-# TEST 3: Skip Discovery when tracker_server.txt already exists
+# TEST 3: Skip Discovery when foliocast_server.txt already exists
 # -----------------------------------------------------------------------------
-echo "==> Test 3: Skip discovery when tracker_server.txt already contains valid URL..."
+echo "==> Test 3: Skip discovery when foliocast_server.txt already contains valid URL..."
 TEST3_DIR="$TEST_TMP/test3"
 mkdir -p "$TEST3_DIR"
-CONFIG_FILE3="$TEST3_DIR/tracker_server.txt"
+CONFIG_FILE3="$TEST3_DIR/foliocast_server.txt"
 echo "http://127.0.0.1:${MOCK_PORT}" > "$CONFIG_FILE3"
 SENTINEL_FILE3="$TEST3_DIR/sentinel.txt"
-BIN_TARGET3="$TEST3_DIR/tracker-arm"
-BACKUP_TARGET3="$TEST3_DIR/tracker_backup"
+BIN_TARGET3="$TEST3_DIR/foliocast-arm"
+BACKUP_TARGET3="$TEST3_DIR/foliocast_backup"
 LOG_TARGET3="$TEST3_DIR/bootstrap.log"
 
 # Point PROC_NET_ROUTE to empty file so discovery would fail if attempted
@@ -377,10 +377,10 @@ echo "  [PASS] Preconfigured URL used without executing discovery"
 echo "==> Test 4: Tier 3 LAN discovery (parallel /24 subnet sweep)..."
 TEST4_DIR="$TEST_TMP/test4"
 mkdir -p "$TEST4_DIR"
-CONFIG_FILE4="$TEST4_DIR/tracker_server.txt"
+CONFIG_FILE4="$TEST4_DIR/foliocast_server.txt"
 SENTINEL_FILE4="$TEST4_DIR/sentinel.txt"
-BIN_TARGET4="$TEST4_DIR/tracker-arm"
-BACKUP_TARGET4="$TEST4_DIR/tracker_backup"
+BIN_TARGET4="$TEST4_DIR/foliocast-arm"
+BACKUP_TARGET4="$TEST4_DIR/foliocast_backup"
 LOG_TARGET4="$TEST4_DIR/bootstrap.log"
 
 # Route with no default gateway
@@ -407,7 +407,7 @@ EOF
 )
 
 if [ ! -f "$CONFIG_FILE4" ]; then
-    echo "ERROR: Test 4 failed: tracker_server.txt not created via subnet sweep" >&2
+    echo "ERROR: Test 4 failed: foliocast_server.txt not created via subnet sweep" >&2
     exit 1
 fi
 echo "  [PASS] Server discovered via /24 subnet sweep and persisted"
@@ -434,11 +434,11 @@ MOCK_PORT5="$(tr -d '[:space:]' < "$READY_FILE5")"
 
 TEST5_DIR="$TEST_TMP/test5"
 mkdir -p "$TEST5_DIR"
-CONFIG_FILE5="$TEST5_DIR/tracker_server.txt"
+CONFIG_FILE5="$TEST5_DIR/foliocast_server.txt"
 echo "http://127.0.0.1:${MOCK_PORT5}" > "$CONFIG_FILE5"
 SENTINEL_FILE5="$TEST5_DIR/sentinel.txt"
-BIN_TARGET5="$TEST5_DIR/tracker-arm"
-BACKUP_TARGET5="$TEST5_DIR/tracker_backup"
+BIN_TARGET5="$TEST5_DIR/foliocast-arm"
+BACKUP_TARGET5="$TEST5_DIR/foliocast_backup"
 LOG_TARGET5="$TEST5_DIR/bootstrap.log"
 
 set +e
@@ -488,10 +488,10 @@ MOCK_PORT6="$(tr -d '[:space:]' < "$READY_FILE6")"
 
 TEST6_DIR="$TEST_TMP/test6"
 mkdir -p "$TEST6_DIR"
-CONFIG_FILE6="$TEST6_DIR/tracker_server.txt"
+CONFIG_FILE6="$TEST6_DIR/foliocast_server.txt"
 SENTINEL_FILE6="$TEST6_DIR/sentinel.txt"
-BIN_TARGET6="$TEST6_DIR/tracker-arm"
-BACKUP_TARGET6="$TEST6_DIR/tracker_backup"
+BIN_TARGET6="$TEST6_DIR/foliocast-arm"
+BACKUP_TARGET6="$TEST6_DIR/foliocast_backup"
 LOG_TARGET6="$TEST6_DIR/bootstrap.log"
 
 set +e
@@ -577,10 +577,10 @@ MOCK_PORT7="$(tr -d '[:space:]' < "$READY_FILE7")"
 
 TEST7_DIR="$TEST_TMP/test7"
 mkdir -p "$TEST7_DIR"
-CONFIG_FILE7="$TEST7_DIR/tracker_server.txt"
+CONFIG_FILE7="$TEST7_DIR/foliocast_server.txt"
 SENTINEL_FILE7="$TEST7_DIR/sentinel.txt"
-BIN_TARGET7="$TEST7_DIR/tracker-arm"
-BACKUP_TARGET7="$TEST7_DIR/tracker_backup"
+BIN_TARGET7="$TEST7_DIR/foliocast-arm"
+BACKUP_TARGET7="$TEST7_DIR/foliocast_backup"
 LOG_TARGET7="$TEST7_DIR/bootstrap.log"
 
 set +e
@@ -601,11 +601,11 @@ EXIT_CODE7_RUN1=$?
 set -e
 
 if [ "$EXIT_CODE7_RUN1" -eq 0 ]; then
-    echo "ERROR: Run 1 unexpectedly succeeded when tracker-arm was missing" >&2
+    echo "ERROR: Run 1 unexpectedly succeeded when foliocast-arm was missing" >&2
     exit 1
 fi
 if [ -f "$CONFIG_FILE7" ]; then
-    echo "ERROR: Premature persistence bug: tracker_server.txt created before binary validation!" >&2
+    echo "ERROR: Premature persistence bug: foliocast_server.txt created before binary validation!" >&2
     exit 1
 fi
 
@@ -670,10 +670,10 @@ MOCK_PORT8="$(tr -d '[:space:]' < "$READY_FILE8")"
 
 TEST8_DIR="$TEST_TMP/test8"
 mkdir -p "$TEST8_DIR"
-CONFIG_FILE8="$TEST8_DIR/tracker_server.txt"
+CONFIG_FILE8="$TEST8_DIR/foliocast_server.txt"
 SENTINEL_FILE8="$TEST8_DIR/sentinel.txt"
-BIN_TARGET8="$TEST8_DIR/tracker-arm"
-BACKUP_TARGET8="$TEST8_DIR/tracker_backup"
+BIN_TARGET8="$TEST8_DIR/foliocast-arm"
+BACKUP_TARGET8="$TEST8_DIR/foliocast_backup"
 LOG_TARGET8="$TEST8_DIR/bootstrap.log"
 
 EMPTY_ROUTE8="$TEST8_DIR/empty_route"
@@ -704,7 +704,7 @@ if [ "$EXIT_CODE8" -eq 0 ]; then
     exit 1
 fi
 if [ -f "$CONFIG_FILE8" ]; then
-    echo "ERROR: Foreign IoT device was falsely persisted to tracker_server.txt" >&2
+    echo "ERROR: Foreign IoT device was falsely persisted to foliocast_server.txt" >&2
     exit 1
 fi
 echo "  [PASS] Foreign IoT device rejected by strict service verification"
@@ -730,10 +730,10 @@ MOCK_PORT9="$(tr -d '[:space:]' < "$READY_FILE9")"
 
 TEST9_DIR="$TEST_TMP/test9"
 mkdir -p "$TEST9_DIR"
-CONFIG_FILE9="$TEST9_DIR/tracker_server.txt"
+CONFIG_FILE9="$TEST9_DIR/foliocast_server.txt"
 SENTINEL_FILE9="$TEST9_DIR/sentinel.txt"
-BIN_TARGET9="$TEST9_DIR/tracker-arm"
-BACKUP_TARGET9="$TEST9_DIR/tracker_backup"
+BIN_TARGET9="$TEST9_DIR/foliocast-arm"
+BACKUP_TARGET9="$TEST9_DIR/foliocast_backup"
 LOG_TARGET9="$TEST9_DIR/bootstrap.log"
 
 set +e
@@ -788,10 +788,10 @@ MOCK_PORT10="$(tr -d '[:space:]' < "$READY_FILE10")"
 
 TEST10_DIR="$TEST_TMP/test10"
 mkdir -p "$TEST10_DIR"
-CONFIG_FILE10="$TEST10_DIR/tracker_server.txt"
+CONFIG_FILE10="$TEST10_DIR/foliocast_server.txt"
 SENTINEL_FILE10="$TEST10_DIR/sentinel.txt"
-BIN_TARGET10="$TEST10_DIR/tracker-arm"
-BACKUP_TARGET10="$TEST10_DIR/tracker_backup"
+BIN_TARGET10="$TEST10_DIR/foliocast-arm"
+BACKUP_TARGET10="$TEST10_DIR/foliocast_backup"
 LOG_TARGET10="$TEST10_DIR/bootstrap.log"
 
 set +e

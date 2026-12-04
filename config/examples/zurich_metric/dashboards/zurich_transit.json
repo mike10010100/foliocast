@@ -1,0 +1,39 @@
+{
+  "id": "zurich_transit",
+  "title": "Zürich HB Transit",
+  "button_label": "ZÜRICH",
+  "description": "Metric European transit & micromobility dashboard for Zürich HB",
+  "version": 2,
+  "layout": {
+    "type": "vstack",
+    "padding_x": 20,
+    "padding_y": 8,
+    "gap": 10,
+    "children": [
+      {
+        "type": "header",
+        "badge": "SBB",
+        "title": "{site.name}",
+        "subtitle": "{site.region} • Live Departures",
+        "height": 60
+      },
+      {
+        "type": "transit_departures",
+        "feed": "ch_transit",
+        "style": "hero",
+        "max_departures": 6,
+        "flex": 3.0
+      },
+      {
+        "type": "micromobility",
+        "feed": "publibike",
+        "style": "bar",
+        "height": 68
+      },
+      {
+        "type": "button_bar",
+        "height": 42
+      }
+    ]
+  }
+}

@@ -1,6 +1,6 @@
 # Hardware & Kindle Paperwhite Guide
 
-This guide covers deployment, hardware interfacing, touch controls, frontlight/power management, and troubleshooting for **FolioCast** on jailbroken Amazon Kindle devices, focusing on the **Kindle Paperwhite 5 (PW5, 11th Generation)**.
+This guide covers deployment, hardware interfacing, touch controls, frontlight/power management, and troubleshooting for **FolioCast v2** on jailbroken Amazon Kindle devices, focusing on the **Kindle Paperwhite 5 (PW5, 11th Generation)**.
 
 ---
 
@@ -41,8 +41,8 @@ Connect your Kindle over USB and run:
 What the installer does automatically:
 1. Detects the Kindle USB block device (`/dev/disk/by-label/Kindle` or `usb-Kindle*`), checks active mounts (`findmnt` and common Linux/macOS mount points), and attempts `udisksctl mount` if unmounted.
 2. Verifies write permissions on `<KINDLE_DIR>/documents` (providing exact FAT32 `uid`/`gid` remount commands if mounted root-only).
-3. Cross-compiles `client-go` for `linux/arm` (`GOARM=7`) with `VERSION` and the Ed25519 release public key from `secrets/ota_ed25519.key` (if present) into `build/foliocast-arm`.
-4. Copies [`client-go/launcher/FolioCast.sh`](../client-go/launcher/FolioCast.sh) to `documents/FolioCast.sh` (plus a `documents/TransitTracker.sh` compatibility copy).
+3. Fails closed if `secrets/ota_ed25519.key` is absent (unless `ALLOW_UNSIGNED_OTA=1` is passed), then cross-compiles `client-go` for `linux/arm` (`GOARM=7`) with `VERSION` and the base64 Ed25519 release public key into `build/foliocast-arm`.
+4. Copies [`client-go/launcher/FolioCast.sh`](../client-go/launcher/FolioCast.sh) to `documents/FolioCast.sh` and removes legacy `TransitTracker.sh` copies if present.
 5. Stages `build/foliocast-arm` to both `documents/foliocast-arm` and `documents/foliocast_backup` for immediate offline boot, and optionally writes `documents/foliocast_server.txt` when a second argument is supplied:
    ```bash
    ./scripts/install_kindle_usb.sh /media/$USER/Kindle http://192.168.1.100:8000
@@ -51,15 +51,11 @@ What the installer does automatically:
 
 ### 3.2 Option B: Manual Launcher Copy
 
-The POSIX bootstrap script [`client-go/launcher/FolioCast.sh`](../client-go/launcher/FolioCast.sh) supports zero-touch network onboarding on its own:
-
-1. Connect the Kindle to your computer over USB.
-2. Copy the launcher script to the documents directory:
+1. Connect the Kindle over USB and copy the launcher script:
    ```bash
    cp client-go/launcher/FolioCast.sh /Volumes/Kindle/documents/
    ```
-3. Safely eject the Kindle and unplug USB.
-4. Open your Kindle Library and tap **"FolioCast"**.
+2. Safely eject the Kindle, unplug USB, open your Library, and tap **"FolioCast"**.
 
 ### 3.3 First-Run Boot Sequence
 
@@ -73,14 +69,13 @@ sequenceDiagram
     K->>W: Wait for network route / interface (up to 15s)
     K->>S: Cascading LAN Discovery (foliocast.local mDNS -> Gateway & ARP -> /24 Sweep)
     S-->>K: 200 OK (Verified service=foliocast via /identity or /healthz)
-    K->>S: Fetch /foliocast-arm.manifest (fallback /tracker-arm.manifest)
+    K->>S: Fetch /foliocast-arm.manifest (foliocast-ota-v2)
     K->>S: Download /foliocast-arm (verify ELF magic, size >= 1000B, SHA-256)
     K->>K: Save /mnt/us/documents/foliocast_backup & foliocast_server.txt
-    K->>K: Symlink /tmp/tracker -> /tmp/foliocast-arm
     K->>B: exec /tmp/foliocast-arm -server http://... -launcher FolioCast.sh
 ```
 
-Once running, `foliocast-arm` also embeds `FolioCast.sh` via `//go:embed` (`client-go/launcher.go`) and atomically self-updates the launcher script on disk whenever an OTA binary ships a newer launcher (including upgrading legacy `TransitTracker.sh` files).
+Once running, `foliocast-arm` embeds `FolioCast.sh` via `//go:embed` (`client-go/launcher.go`) and atomically self-updates the launcher script on disk whenever an OTA binary ships a newer launcher.
 
 ---
 
@@ -88,15 +83,13 @@ Once running, `foliocast-arm` also embeds `FolioCast.sh` via `//go:embed` (`clie
 
 The Go client reads raw Linux evdev input streams across `/dev/input/event*` (`client-go/input.go`, `client-go/events.go`) and transforms raw portrait coordinates into the renderer's 800px landscape design space (`client-go/kindle.go`, `client-go/gesture.go`).
 
-### 4.1 On-Screen Tactile Button Bar
+### 4.1 Dynamic On-Screen Tactile Button Bar
 
-During interactive phases or power-button sessions, four touch zones span the bottom edge of the landscape display (`y >= 556` on a 600-tall design layout):
+During interactive phases or power-button sessions, bottom-edge touch zones (`y >= 556` on a 600-tall design layout) map dynamically to the `views=<v1,v2,v3>` list sent in `X-FolioCast-Policy`, plus the rightmost refresh button:
 
 | Button | Action | Behavior |
 |---|---|---|
-| **BUSES** | Switch View | Activates Route 126 Bus departures view (`evening`) and arms manual view/fast-poll hold. |
-| **CITI BIKE** | Switch View | Activates Citi Bike dock & e-bike availability view (`morning`) and arms hold. |
-| **WEATHER** | Switch View | Activates local weather & 4-day forecast view (`weather`) and arms hold. |
+| **View Slot 1–3** | Switch View | Activates the corresponding dashboard ID from `X-FolioCast-Policy` (default: `transit_bus`, `micromobility`, `weather`; customizable to `transit_rail` or any custom dashboard ID) and arms manual view/fast-poll hold. |
 | **↻ REFRESH** | Immediate Fetch | Bypasses remaining poll countdown and forces an immediate refresh. |
 
 *(During non-interactive `idle` or `dormant` phases, the server replaces the button bar with an inert status strip—e.g. `PRESS POWER BUTTON TO INTERACT`—because touch rails are powered off during kernel suspend.)*
@@ -108,18 +101,16 @@ During interactive phases or power-button sessions, four touch zones span the bo
   - **Cozy**: `flIntensity = 8`, `schedAmberLevel = 12`
   - **Bright**: `flIntensity = 18`, `schedAmberLevel = 8`
   - Loops back to **Off**.
-  *(Screen-only action: keeps an active session alive without arming fast-poll hold.)*
-- **Single Tap (Main Content Area)**: Deliberately inert visually; acknowledges touch to reset the active interaction session timeout.
-- **Double Tap (< 380ms)**: Forces an immediate data refresh (deliberately does **not** exit to avoid accidental exits).
-- **Top-Left Corner Tap** (`x < 160, y < 120`): Forces an immediate refresh.
-- **Top-Right Corner Tap** (`x > 660, y < 120`): Forces an immediate refresh.
-- **Bottom-Left Corner Tap** (`x < 160, y > 480`): Cycles across assigned policy views (or toggles between `morning` and `evening`).
+- **Single Tap (Main Content Area)**: Acknowledges touch to reset the active interaction session timeout without altering the view or frontlight.
+- **Double Tap (< 380ms)**: Forces an immediate data refresh (deliberately does **not** exit).
+- **Top-Left / Top-Right Corner Tap**: Forces an immediate refresh.
+- **Bottom-Left Corner Tap** (`x < 160, y > 480`): Cycles across assigned policy views.
 
 ### 4.3 Hardware Power Button
 
 Pressing the physical Kindle power button emits `KEY_POWER` (`116`) on `/dev/input/event0`:
 - **In Dedicated Low-Power Mode (`sleep` / `sleep-suspend`, the Docker default)**:
-  - **While suspended**: Wakes the SoC (detected via a still-armed RTC wakealarm) and starts a 90-second interactive session with session lighting and live touch buttons.
+  - **While suspended**: Wakes the SoC (detected via a still-armed RTC wakealarm) and starts a 90-second interactive session with session lighting and live touch buttons (switching to `interaction_view`, e.g. `transit_bus`, if configured on overnight/dormant phases).
   - **While already awake**: Ignored (`exitOnPowerKey = false`) so pressing power to check the dashboard never accidentally kills the wall monitor.
 - **In `resident` Mode**: Pressing the power button cleanly exits FolioCast, restarts `lab126_gui`, and returns to Kindle Home.
 
@@ -129,19 +120,13 @@ Pressing the physical Kindle power button emits `KEY_POWER` (`116`) on `/dev/inp
 
 ### 5.1 Hardware `lipc` Commands
 
-The Go client communicates with the Kindle power daemon (`powerd`) and wireless controller over `lipc`:
-
 ```bash
-# Query current battery percentage (0-100)
+# Query current battery percentage (0-100) and charging state (1/0)
 lipc-get-prop com.lab126.powerd battLevel
-
-# Query charging state (1 = charging, 0 = discharging)
 lipc-get-prop com.lab126.powerd isCharging
 
-# Set frontlight intensity (0 to 24)
+# Set frontlight intensity (0 to 24) and amber warmth (0 to 24)
 lipc-set-prop -i com.lab126.powerd flIntensity 8
-
-# Set frontlight amber color warmth (0 = cool white, 24 = deep amber)
 lipc-set-prop -i com.lab126.powerd schedAmberLevel 12
 
 # Inhibit powerd userland screensaver / deep hibernation timer
@@ -154,29 +139,29 @@ lipc-set-prop -i com.lab126.cmd wirelessEnable 0
 ### 5.2 Kernel Suspend, RTC Wakealarms & `powerd` Hibernation Safety
 
 In `sleep-suspend` mode (`client-go/power.go`):
-1. Stops `lab126_gui` and unloads `blanket` screensaver/splash overlays once so Amazon UI never paints over the dashboard.
-2. Clamps the sleep duration to the next schedule phase boundary (`min(poll_interval, until - now)`). Intervals under `minSuspendInterval` (120s) stay awake on wall-clock timers.
+1. Stops `lab126_gui` and unloads `blanket` screensaver overlays once so Amazon UI never paints over the dashboard.
+2. Clamps sleep/awake durations to the next schedule phase boundary (`min(poll_interval, until - now)`). Intervals under `minSuspendInterval` (120s) stay awake on wall-clock timers.
 3. Clears and arms `/sys/class/rtc/rtc0/wakealarm` (`0` then `+<seconds>`), disables Wi-Fi (`wirelessEnable 0`), settles for 2s, and writes `mem` to `/sys/power/state`.
-4. Keeps `preventScreenSaver=1` asserted across kernel suspends (it holds no kernel wakelock) and re-asserts it after post-resume `waitForNetwork`, preventing `powerd`'s 10-minute inactivity timer from hijacking the device into native screensaver sleep and deep hibernation.
+4. Keeps `preventScreenSaver=1` asserted across kernel suspends and re-asserts it after post-resume `waitForNetwork`, preventing `powerd`'s inactivity timer from hijacking the device into deep hibernation.
 
 ### 5.3 Bounded Timeouts & Persistent Device Identity
 
-- Every `lipc` call is bounded by a **2-second timeout** (`lipcCallTimeout`), killing stalled child processes so a sluggish `powerd` after resume never freezes touch input.
-- If `lipc` serial lookup (`com.lab126.system serialNumber`) is unavailable, the client persists an RFC 4122 v4 UUID at `/mnt/us/documents/.tracker_client_id.txt` (hidden dotfile ignored by Kindle's library indexer, migrating legacy unhidden files automatically).
+- Every `lipc` call is bounded by a **2-second timeout** (`lipcCallTimeout`).
+- If `lipc` serial lookup (`com.lab126.system serialNumber`) is unavailable, the client persists an RFC 4122 v4 UUID at `/mnt/us/documents/.foliocast_client_id.txt` (hidden dotfile ignored by Kindle's library indexer).
 
 ---
 
 ## 6. E-Ink Framebuffer Pipeline
 
-1. **Resolution Detection (`client-go/panel.go`)**: Reads `/sys/class/graphics/fb0/modes` first, then falls back to `/sys/class/graphics/fb0/virtual_size`, and finally defaults to PW5 landscape `1648×1236`.
-2. **Server-Side Native Rendering**: The client reports `w` and `h` on `/dashboard.png?kindle=pw5&w=1648&h=1236...`. The server renders natively at full panel resolution via `ScaledDraw` and rotates 90° counter-clockwise for the portrait framebuffer.
+1. **Resolution Detection (`client-go/panel.go`)**: Reads `/sys/class/graphics/fb0/modes`, falls back to `/sys/class/graphics/fb0/virtual_size`, and defaults to PW5 landscape `1648×1236`.
+2. **Server-Side Native Rendering**: The client reports `w` and `h` on `/dashboard.png?kindle=pw5&w=1648&h=1236...`. The server renders natively via `ScaledDraw` and rotates 90° counter-clockwise for the portrait framebuffer.
 3. **Atomic Staging & Hardware Waveform Render (`client-go/dashboard.go`)**:
-   - The PNG is written atomically into the private `0700` directory `/tmp/transit-tracker/dashboard.png`.
-   - Rendered via Kindle's native `eips` full-flash waveform command to eliminate e-ink ghosting:
+   - The PNG is written atomically into the private `0700` directory `/tmp/foliocast/dashboard.png`.
+   - Rendered via Kindle's native full-flash waveform command to eliminate e-ink ghosting:
      ```bash
-     eips -f -g /tmp/transit-tracker/dashboard.png
+     eips -f -g /tmp/foliocast/dashboard.png
      ```
-   - The client commits `ETag` only after `eips` returns exit status `0`.
+   - `ETag` is committed only after `eips` exits `0`.
 
 ---
 
@@ -185,18 +170,13 @@ In `sleep-suspend` mode (`client-go/power.go`):
 ### The Kindle cannot locate the server automatically
 If mDNS, gateway/ARP probing, UDP discovery, and `/24` subnet sweeps fail (e.g. AP client isolation or separate VLANs):
 1. Connect the Kindle over USB.
-2. Create `/Volumes/Kindle/documents/foliocast_server.txt` (or `/media/$USER/Kindle/documents/foliocast_server.txt` on Linux; legacy `tracker_server.txt` is also read).
-3. Write your server URL on a single line:
-   ```text
-   http://192.168.1.100:8000
-   ```
-4. Safely eject the Kindle and tap **"FolioCast"** again.
+2. Create `documents/foliocast_server.txt` containing your server URL on a single line (e.g. `http://192.168.1.100:8000`).
+3. Safely eject and tap **"FolioCast"** again.
 
 ### The screen does not flash every minute
-This is intentional. The client sends `If-None-Match` with the last rendered `ETag`. When dashboard pixels haven't changed, the server returns `304 Not Modified` and the client skips `eips` to preserve battery and avoid unnecessary e-ink flashing (while still applying policy updates, control commands, and OTA checks).
+This is intentional. The client sends `If-None-Match` with the last rendered `ETag`. When dashboard pixels haven't changed, the server returns `304 Not Modified` and the client skips `eips` while still applying lighting, policy, command, and OTA headers.
 
 ### How do I exit FolioCast and return to Kindle Home?
-Behavior depends on the active run mode:
-- **In `sleep` / `sleep-suspend` mode (Docker default)**: Open the FolioCast Web UI (`http://<server>:8000`), enter your control token, and click **Stop Kindle Tracker** (or send `POST /stop` with `X-Tracker-Token`). On the device's next poll (press the power button if it is currently suspended to trigger an immediate poll), the server replies `205 Reset Content`, and FolioCast cleanly restarts `lab126_gui` and returns to Kindle Home. *(Click **Resume Tracker** before relaunching FolioCast.)*
+- **In `sleep` / `sleep-suspend` mode (Docker default)**: Open the Web UI (`http://<server>:8000`), enter `FOLIOCAST_CONTROL_TOKEN`, and click **Stop Kindle Tracker** (or send `POST /stop` with `X-FolioCast-Token`). On the next poll (press the power button if suspended), the server replies `205 Reset Content` and FolioCast cleanly restarts `lab126_gui`. *(Click **Resume** before relaunching FolioCast.)*
 - **In `resident` mode**: Press the physical **power button** once to exit cleanly back to Kindle Home.
-- **Emergency recovery**: Hold the physical power button for ~15 seconds to force a hardware reboot, or switch the device to `resident` mode / queue `start-framework` or `reboot` from the Web UI fleet table.
+- **Emergency recovery**: Hold the physical power button for ~15 seconds to force a hardware reboot.

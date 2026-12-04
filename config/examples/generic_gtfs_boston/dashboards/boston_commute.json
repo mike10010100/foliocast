@@ -1,0 +1,39 @@
+{
+  "id": "boston_commute",
+  "title": "Boston South Station",
+  "button_label": "MBTA",
+  "description": "MBTA GTFS Static+RT departures with Bluebikes GBFS micromobility bar",
+  "version": 2,
+  "layout": {
+    "type": "vstack",
+    "padding_x": 20,
+    "padding_y": 8,
+    "gap": 10,
+    "children": [
+      {
+        "type": "header",
+        "badge": "MBTA",
+        "title": "{site.name}",
+        "subtitle": "{site.region} • Live Transit & Bluebikes",
+        "height": 60
+      },
+      {
+        "type": "transit_departures",
+        "feed": "mbta_transit",
+        "style": "hero",
+        "max_departures": 5,
+        "flex": 3.0
+      },
+      {
+        "type": "micromobility",
+        "feed": "bluebikes",
+        "style": "bar",
+        "height": 68
+      },
+      {
+        "type": "button_bar",
+        "height": 42
+      }
+    ]
+  }
+}

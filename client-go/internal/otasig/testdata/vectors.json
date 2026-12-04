@@ -1,18 +1,18 @@
 {
   "cert": {
-    "header": "eyJmb3JtYXQiOiJ0cmFuc2l0LXRyYWNrZXItc2VydmVyLXYxIiwicHVibGljX2tleSI6IjUvRmlvUXZzVlpyK29aWGszT2hMYVZhTlhTeXdsajYwUnNCb1hpc1g4dkE9IiwiaXNzdWVkX2F0IjoxNzAwMDAwMDAwLCJzaWduYXR1cmUiOiI4U1h6SVZkcFB3MmYzejhORit6RTB2QTd4SzJtV2FMcEpzVWJSdytnVUJtdHNkOWFXalh2cGdPMko5dEkzVGdmckJxSVpzSmpZZDJUc0dlWThCRWRDZz09In0=",
+    "header": "eyJmb3JtYXQiOiJmb2xpb2Nhc3Qtc2VydmVyLXYyIiwicHVibGljX2tleSI6IjUvRmlvUXZzVlpyK29aWGszT2hMYVZhTlhTeXdsajYwUnNCb1hpc1g4dkE9IiwiaXNzdWVkX2F0IjoxNzAwMDAwMDAwLCJzaWduYXR1cmUiOiJEVVlYL1lodlJwTmEySG1aRFF1STgraG02UTRJOWV4aUgyVU1pbE1iNDUxRzMycTlXemg4Y3J2MlhVUmp6SVZPY0Z3TUxPeEIwS3lNdHRxVFAyQUhEUT09In0=",
     "issued_at": 1700000000,
-    "json": "{\"format\":\"transit-tracker-server-v1\",\"public_key\":\"5/FioQvsVZr+oZXk3OhLaVaNXSywlj60RsBoXisX8vA=\",\"issued_at\":1700000000,\"signature\":\"8SXzIVdpPw2f3z8NF+zE0vA7xK2mWaLpJsUbRw+gUBmtsd9aWjXvpgO2J9tI3TgfrBqIZsJjYd2TsGeY8BEdCg==\"}",
-    "message": "transit-tracker-server-v1\npublic_key=5/FioQvsVZr+oZXk3OhLaVaNXSywlj60RsBoXisX8vA=\nissued_at=1700000000",
-    "signature": "8SXzIVdpPw2f3z8NF+zE0vA7xK2mWaLpJsUbRw+gUBmtsd9aWjXvpgO2J9tI3TgfrBqIZsJjYd2TsGeY8BEdCg=="
+    "json": "{\"format\":\"foliocast-server-v2\",\"public_key\":\"5/FioQvsVZr+oZXk3OhLaVaNXSywlj60RsBoXisX8vA=\",\"issued_at\":1700000000,\"signature\":\"DUYX/YhvRpNa2HmZDQuI8+hm6Q4I9exiH2UMilMb451G32q9Wzh8crv2XURjzIVOcFwMLOxB0KyMttqTP2AHDQ==\"}",
+    "message": "foliocast-server-v2\npublic_key=5/FioQvsVZr+oZXk3OhLaVaNXSywlj60RsBoXisX8vA=\nissued_at=1700000000",
+    "signature": "DUYX/YhvRpNa2HmZDQuI8+hm6Q4I9exiH2UMilMb451G32q9Wzh8crv2XURjzIVOcFwMLOxB0KyMttqTP2AHDQ=="
   },
   "manifest": {
-    "json": "{\"format\":\"transit-tracker-ota-v1\",\"version\":\"1.2.3\",\"sha256\":\"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\",\"size\":5,\"signature\":\"DPxNpfGDeGkS9TH6DoE5+qgWG12pq86C4upgfcPJRHwbl6vaiuyk8T6qvejHCtv3PpFIf4fkitMatrEfA0ZJDg==\"}",
-    "message": "transit-tracker-ota-v1\nversion=1.2.3\nsha256=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\nsize=5",
+    "json": "{\"format\":\"foliocast-ota-v2\",\"version\":\"2.0.0\",\"sha256\":\"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\",\"size\":5,\"signature\":\"3BcHi1RFx0Nyqsh3eH6kd/qbQahkvRBlr2MYQOYWmmFnrGjfaUkNDdJ7jd1QIHiwXU/6TuZmbcVTfuQ6LPMMBA==\"}",
+    "message": "foliocast-ota-v2\nversion=2.0.0\nsha256=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\nsize=5",
     "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-    "signature": "DPxNpfGDeGkS9TH6DoE5+qgWG12pq86C4upgfcPJRHwbl6vaiuyk8T6qvejHCtv3PpFIf4fkitMatrEfA0ZJDg==",
+    "signature": "3BcHi1RFx0Nyqsh3eH6kd/qbQahkvRBlr2MYQOYWmmFnrGjfaUkNDdJ7jd1QIHiwXU/6TuZmbcVTfuQ6LPMMBA==",
     "size": 5,
-    "version": "1.2.3"
+    "version": "2.0.0"
   },
   "release_public_key": "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ=",
   "release_seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
@@ -20,30 +20,30 @@
     "body": "PNG",
     "headers": {
       "etag": "\"abc\"",
-      "x-kindle-poll-interval": "60",
-      "x-resolved-view": "evening",
-      "x-tracker-policy": "v=1;phase=peak;until=1760103000;suspend=0;session=90;fast=600;hold=2700;sl=8,12",
-      "x-tracker-presentation": "interactive",
-      "x-tracker-view": "auto"
+      "x-foliocast-policy": "v=2;phase=peak;until=1760103000;suspend=0;session=90;fast=600;hold=2700;sl=8,12;views=transit_bus,micromobility,weather",
+      "x-foliocast-poll-interval": "60",
+      "x-foliocast-presentation": "interactive",
+      "x-foliocast-resolved-view": "transit_bus",
+      "x-foliocast-view": "auto"
     },
-    "message": "transit-tracker-resp-v2\nnonce=000102030405060708090a0b0c0d0e0f\npath=/dashboard.png\nstatus=200\nbody-sha256=796120837694d3f3f29259cfeb25091698c2a0aa87873658d840b4993ee889b3\netag=\"abc\"\nx-kindle-poll-interval=60\nx-tracker-presentation=interactive\nx-tracker-mode=\nx-tracker-action=\nx-tracker-diag=\nx-kindle-brightness=\nx-kindle-warmth=\nx-tracker-version=\nx-tracker-sha256=\nx-resolved-view=evening\nx-tracker-view=auto\nx-tracker-policy=v=1;phase=peak;until=1760103000;suspend=0;session=90;fast=600;hold=2700;sl=8,12",
+    "message": "foliocast-resp-v2\nnonce=000102030405060708090a0b0c0d0e0f\npath=/dashboard.png\nstatus=200\nbody-sha256=796120837694d3f3f29259cfeb25091698c2a0aa87873658d840b4993ee889b3\netag=\"abc\"\nx-foliocast-poll-interval=60\nx-foliocast-presentation=interactive\nx-foliocast-mode=\nx-foliocast-action=\nx-foliocast-diag=\nx-foliocast-brightness=\nx-foliocast-warmth=\nx-foliocast-version=\nx-foliocast-sha256=\nx-foliocast-resolved-view=transit_bus\nx-foliocast-view=auto\nx-foliocast-policy=v=2;phase=peak;until=1760103000;suspend=0;session=90;fast=600;hold=2700;sl=8,12;views=transit_bus,micromobility,weather",
     "nonce": "000102030405060708090a0b0c0d0e0f",
     "path": "/dashboard.png",
-    "signature": "Z15Rb/uIfyDzfuIwJnEKOaKjWDokpwI7v1bfwym0EERi7uMgvIWZPolkG9AvRu4UtNuA3Luvrn5d3QUE648YBg==",
+    "signature": "YrxBUTHOHvXvd8NIleIC1eb9MOGiJS3pAjEd8RWAIBcGNdu3ZT9xj53XswytQWZoPNxy6gNTULBnwVGv8ZK7AA==",
     "signed_headers": [
       "etag",
-      "x-kindle-poll-interval",
-      "x-tracker-presentation",
-      "x-tracker-mode",
-      "x-tracker-action",
-      "x-tracker-diag",
-      "x-kindle-brightness",
-      "x-kindle-warmth",
-      "x-tracker-version",
-      "x-tracker-sha256",
-      "x-resolved-view",
-      "x-tracker-view",
-      "x-tracker-policy"
+      "x-foliocast-poll-interval",
+      "x-foliocast-presentation",
+      "x-foliocast-mode",
+      "x-foliocast-action",
+      "x-foliocast-diag",
+      "x-foliocast-brightness",
+      "x-foliocast-warmth",
+      "x-foliocast-version",
+      "x-foliocast-sha256",
+      "x-foliocast-resolved-view",
+      "x-foliocast-view",
+      "x-foliocast-policy"
     ],
     "status": 200
   },

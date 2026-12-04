@@ -6,55 +6,30 @@ import (
 	"time"
 )
 
-func TestGestureDetectorSingleTap(t *testing.T) {
-	cfg := DefaultGestureConfig()
-	cfg.SingleTapDelay = 30 * time.Millisecond
-	cfg.InactivityTimeout = 15 * time.Millisecond
-	cfg.DebounceDuration = 10 * time.Millisecond
-
-	gd := NewGestureDetector(cfg)
-	defer gd.Stop()
-
-	var (
-		singleTaps int
-		mu         sync.Mutex
-	)
-	gd.OnSingleTap = func(x, y int32) {
-		mu.Lock()
-		singleTaps++
-		mu.Unlock()
+func TestDesignHeightForPanel(t *testing.T) {
+	if h := DesignHeightForPanel(PanelSize{LandscapeW: 1648, LandscapeH: 1236}); h != 600 {
+		t.Errorf("PW5 design height = %d, want 600", h)
 	}
-
-	now := time.Now()
-	gd.curX = 500
-	gd.curY = 500
-
-	gd.TriggerTap(now)
-
-	time.Sleep(60 * time.Millisecond)
-
-	mu.Lock()
-	count := singleTaps
-	mu.Unlock()
-
-	if count != 1 {
-		t.Errorf("Expected 1 single tap, got %d", count)
+	if h := DesignHeightForPanel(PanelSize{LandscapeW: 800, LandscapeH: 480}); h != 480 {
+		t.Errorf("800x480 design height = %d, want 480", h)
+	}
+	if h := DesignHeightForPanel(PanelSize{}); h != 600 {
+		t.Errorf("zero panel design height = %d, want 600", h)
 	}
 }
 
-func TestGestureDetectorDoubleTap(t *testing.T) {
+func TestGestureDetectorSingleAndDoubleTap(t *testing.T) {
 	cfg := DefaultGestureConfig()
 	cfg.DoubleTapWindow = 100 * time.Millisecond
-	cfg.SingleTapDelay = 80 * time.Millisecond
+	cfg.SingleTapDelay = 30 * time.Millisecond
 	cfg.DebounceDuration = 10 * time.Millisecond
 
 	gd := NewGestureDetector(cfg)
 	defer gd.Stop()
 
 	var (
-		singleTaps int
-		doubleTaps int
-		mu         sync.Mutex
+		singleTaps, doubleTaps int
+		mu                     sync.Mutex
 	)
 	gd.OnSingleTap = func(x, y int32) {
 		mu.Lock()
@@ -67,444 +42,144 @@ func TestGestureDetectorDoubleTap(t *testing.T) {
 		mu.Unlock()
 	}
 
-	gd.curX = 500
-	gd.curY = 500
-
+	gd.curX, gd.curY = 400, 300
 	t0 := time.Now()
 	gd.TriggerTap(t0)
+	time.Sleep(55 * time.Millisecond)
 
-	// Second tap arrives 50ms later (well within DoubleTapWindow of 100ms)
-	t1 := t0.Add(50 * time.Millisecond)
+	// Double tap
+	t1 := t0.Add(150 * time.Millisecond)
 	gd.TriggerTap(t1)
-
-	time.Sleep(120 * time.Millisecond)
+	gd.TriggerTap(t1.Add(40 * time.Millisecond))
+	time.Sleep(55 * time.Millisecond)
 
 	mu.Lock()
-	sCount := singleTaps
-	dCount := doubleTaps
-	mu.Unlock()
-
-	if dCount != 1 {
-		t.Errorf("Expected 1 double tap, got %d", dCount)
-	}
-	if sCount != 0 {
-		t.Errorf("Expected 0 single taps on double-tap, got %d", sCount)
+	defer mu.Unlock()
+	if singleTaps != 1 || doubleTaps != 1 {
+		t.Errorf("single=%d double=%d, want 1, 1", singleTaps, doubleTaps)
 	}
 }
 
-func TestGestureDetectorSlowTapsDoNotDoubleTap(t *testing.T) {
+func TestGestureDetectorCornerAndBrightnessTaps(t *testing.T) {
 	cfg := DefaultGestureConfig()
-	cfg.DoubleTapWindow = 50 * time.Millisecond
-	cfg.SingleTapDelay = 20 * time.Millisecond
-	cfg.DebounceDuration = 10 * time.Millisecond
-
+	cfg.DebounceDuration = 5 * time.Millisecond
 	gd := NewGestureDetector(cfg)
 	defer gd.Stop()
 
-	var (
-		singleTaps int
-		doubleTaps int
-		mu         sync.Mutex
-	)
-	gd.OnSingleTap = func(x, y int32) {
-		mu.Lock()
-		singleTaps++
-		mu.Unlock()
-	}
-	gd.OnDoubleTap = func(x, y int32) {
-		mu.Lock()
-		doubleTaps++
-		mu.Unlock()
-	}
-
-	gd.curX = 500
-	gd.curY = 500
+	var tr, tl, bl, bright int
+	gd.OnTopRightTap = func(x, y int32) { tr++ }
+	gd.OnTopLeftTap = func(x, y int32) { tl++ }
+	gd.OnBottomLeftTap = func(x, y int32) { bl++ }
+	gd.OnBrightnessTap = func(x, y int32) { bright++ }
 
 	t0 := time.Now()
+	gd.curX, gd.curY = 720, 40
 	gd.TriggerTap(t0)
+	gd.curX, gd.curY = 50, 40
+	gd.TriggerTap(t0.Add(20 * time.Millisecond))
+	gd.curX, gd.curY = 50, 520
+	gd.TriggerTap(t0.Add(40 * time.Millisecond))
+	gd.curX, gd.curY = 620, 30
+	gd.TriggerTap(t0.Add(60 * time.Millisecond))
 
-	time.Sleep(30 * time.Millisecond) // First single tap fires
-
-	// Second tap arrives 70ms after first (outside DoubleTapWindow of 50ms)
-	t1 := t0.Add(70 * time.Millisecond)
-	gd.TriggerTap(t1)
-
-	time.Sleep(40 * time.Millisecond) // Second single tap fires
-
-	mu.Lock()
-	sCount := singleTaps
-	dCount := doubleTaps
-	mu.Unlock()
-
-	if dCount != 0 {
-		t.Errorf("Slow taps should not trigger double tap, got %d", dCount)
-	}
-	if sCount != 2 {
-		t.Errorf("Expected 2 separate single taps, got %d", sCount)
+	if tr != 1 || tl != 1 || bl != 1 || bright != 1 {
+		t.Errorf("tr=%d tl=%d bl=%d bright=%d, want all 1", tr, tl, bl, bright)
 	}
 }
 
-func TestGestureDetectorCornerTaps(t *testing.T) {
+func TestGestureDetectorDynamicBottomBarSlots(t *testing.T) {
 	cfg := DefaultGestureConfig()
-	cfg.DebounceDuration = 10 * time.Millisecond
-
+	cfg.DebounceDuration = 5 * time.Millisecond
+	slots := 4
+	cfg.SlotCount = func() int { return slots }
 	gd := NewGestureDetector(cfg)
 	defer gd.Stop()
 
-	var (
-		topRightTaps   int
-		topLeftTaps    int
-		bottomLeftTaps int
-		mu             sync.Mutex
-	)
-	gd.OnTopRightTap = func(x, y int32) {
-		mu.Lock()
-		topRightTaps++
-		mu.Unlock()
-	}
-	gd.OnTopLeftTap = func(x, y int32) {
-		mu.Lock()
-		topLeftTaps++
-		mu.Unlock()
-	}
-	gd.OnBottomLeftTap = func(x, y int32) {
-		mu.Lock()
-		bottomLeftTaps++
-		mu.Unlock()
-	}
+	var gotSlots []int
+	var refreshCount int
+	gd.OnViewSlotTap = func(slot int, x, y int32) { gotSlots = append(gotSlots, slot) }
+	gd.OnRefreshTap = func(x, y int32) { refreshCount++ }
 
-	gd.curX = 700
-	gd.curY = 50
 	t0 := time.Now()
-	gd.TriggerTap(t0)
-
-	gd.curX = 50
-	gd.curY = 50
-	t1 := t0.Add(50 * time.Millisecond)
-	gd.TriggerTap(t1)
-
-	gd.curX = 50
-	gd.curY = 550
-	t2 := t1.Add(50 * time.Millisecond)
-	gd.TriggerTap(t2)
-
-	mu.Lock()
-	trCount := topRightTaps
-	tlCount := topLeftTaps
-	blCount := bottomLeftTaps
-	mu.Unlock()
-
-	if trCount != 1 {
-		t.Errorf("Expected 1 top-right tap, got %d", trCount)
+	for i, x := range []int32{80, 300, 490, 700} {
+		gd.curX, gd.curY = x, 580
+		gd.TriggerTap(t0.Add(time.Duration(i*20) * time.Millisecond))
 	}
-	if tlCount != 1 {
-		t.Errorf("Expected 1 top-left tap, got %d", tlCount)
+	if len(gotSlots) != 3 || gotSlots[0] != 0 || gotSlots[1] != 1 || gotSlots[2] != 2 || refreshCount != 1 {
+		t.Errorf("4-slot bar: slots=%v refresh=%d", gotSlots, refreshCount)
 	}
-	if blCount != 1 {
-		t.Errorf("Expected 1 bottom-left tap, got %d", blCount)
+
+	// Dynamic 3-slot bar (2 views + 1 refresh)
+	slots = 3
+	gotSlots = nil
+	refreshCount = 0
+	t1 := t0.Add(200 * time.Millisecond)
+	for i, x := range []int32{120, 400, 700} {
+		gd.curX, gd.curY = x, 580
+		gd.TriggerTap(t1.Add(time.Duration(i*20) * time.Millisecond))
+	}
+	if len(gotSlots) != 2 || gotSlots[0] != 0 || gotSlots[1] != 1 || refreshCount != 1 {
+		t.Errorf("3-slot bar: slots=%v refresh=%d", gotSlots, refreshCount)
 	}
 }
 
-func TestGestureDetectorInactivityFallback(t *testing.T) {
+func TestGestureDetectorProcessEventTransformAndInactivity(t *testing.T) {
 	cfg := DefaultGestureConfig()
 	cfg.InactivityTimeout = 20 * time.Millisecond
 	cfg.SingleTapDelay = 20 * time.Millisecond
 	cfg.DebounceDuration = 5 * time.Millisecond
-
-	gd := NewGestureDetector(cfg)
-	defer gd.Stop()
-
-	var (
-		taps int
-		mu   sync.Mutex
-	)
-	gd.OnSingleTap = func(x, y int32) {
-		mu.Lock()
-		taps++
-		mu.Unlock()
-	}
-
-	// Send EV_ABS position with NO explicit release event (pt_mt driver behavior).
-	// Use a main-area point (design space) so it lands on a single tap.
-	gd.ProcessEvent(RawEventMsg{EvType: EV_ABS, EvCode: ABS_MT_POSITION_X, EvValue: 400})
-	gd.ProcessEvent(RawEventMsg{EvType: EV_ABS, EvCode: ABS_MT_POSITION_Y, EvValue: 300})
-
-	// Wait for inactivity timer (20ms) + single tap delay (20ms)
-	time.Sleep(60 * time.Millisecond)
-
-	mu.Lock()
-	count := taps
-	mu.Unlock()
-
-	if count != 1 {
-		t.Errorf("Inactivity fallback should have triggered 1 tap, got %d", count)
-	}
-}
-
-func TestGestureDetectorProcessEventTransformMaintainsRawState(t *testing.T) {
-	cfg := DefaultGestureConfig()
-	// Transform mapping Kindle PW5 raw touch (1236x1648) to 800x600 design space:
-	// px (0..1235) -> dy (0..600), py (0..1647) -> dx (0..800)
 	cfg.Transform = func(px, py int32) (int32, int32) {
 		scale := 1648.0 / 800.0
 		return int32((1648.0-1.0-float64(py))/scale + 0.5), int32(float64(px)/scale + 0.5)
 	}
-
 	gd := NewGestureDetector(cfg)
 	defer gd.Stop()
 
-	var (
-		bikesTapped int
-		tapX, tapY  int32
-	)
-	gd.OnBikesTap = func(x, y int32) {
-		bikesTapped++
-		tapX, tapY = x, y
-	}
-
-	// Simulate touch on Citi Bike button: raw px=1197 (bottom edge), raw py=1032 (center-left)
-	// Sent as two distinct sequential EV_ABS events
+	slotHit := -1
+	gd.OnViewSlotTap = func(slot int, x, y int32) { slotHit = slot }
 	gd.ProcessEvent(RawEventMsg{EvType: EV_ABS, EvCode: ABS_MT_POSITION_X, EvValue: 1197})
 	gd.ProcessEvent(RawEventMsg{EvType: EV_ABS, EvCode: ABS_MT_POSITION_Y, EvValue: 1032})
 	gd.ProcessEvent(RawEventMsg{EvType: EV_KEY, EvCode: BTN_TOUCH, EvValue: 0})
+	if slotHit != 1 {
+		t.Fatalf("expected slot 1 hit, got %d", slotHit)
+	}
 
-	if bikesTapped != 1 {
-		t.Fatalf("expected OnBikesTap to be called once, got %d (tap at %d, %d)", bikesTapped, tapX, tapY)
+	// Inactivity fallback on main area
+	var mu sync.Mutex
+	single := 0
+	gd.OnSingleTap = func(x, y int32) {
+		mu.Lock()
+		single++
+		mu.Unlock()
 	}
-	if tapX < 290 || tapX > 305 || tapY < 556 || tapY > 590 {
-		t.Errorf("tap coords = (%d, %d), expected Citi Bike zone ~(298, 581)", tapX, tapY)
+	gd.ProcessEvent(RawEventMsg{EvType: EV_ABS, EvCode: ABS_MT_POSITION_X, EvValue: 600})
+	gd.ProcessEvent(RawEventMsg{EvType: EV_ABS, EvCode: ABS_MT_POSITION_Y, EvValue: 800})
+	time.Sleep(70 * time.Millisecond)
+	mu.Lock()
+	if single != 1 {
+		t.Errorf("expected inactivity single tap, got %d", single)
 	}
-	if gd.rawX != 1197 || gd.rawY != 1032 {
-		t.Errorf("raw coords = (%d, %d), expected (1197, 1032)", gd.rawX, gd.rawY)
-	}
+	mu.Unlock()
 }
 
-func TestGestureDetectorInactivityTimerAfterReleaseIsNoop(t *testing.T) {
+func TestGestureDetectorLogAndNilCallbacks(t *testing.T) {
 	cfg := DefaultGestureConfig()
-	cfg.InactivityTimeout = 25 * time.Millisecond
-	cfg.SingleTapDelay = 10 * time.Millisecond
 	cfg.DebounceDuration = 5 * time.Millisecond
-
-	gd := NewGestureDetector(cfg)
-	defer gd.Stop()
-
-	// Explicit release clears touchActive, so the pending inactivity timer must
-	// find touchActive == false and do nothing (the else branch).
-	gd.ProcessEvent(RawEventMsg{EvType: EV_ABS, EvCode: ABS_MT_POSITION_X, EvValue: 100})
-	gd.ProcessEvent(RawEventMsg{EvType: EV_KEY, EvCode: BTN_TOUCH, EvValue: 0})
-	time.Sleep(50 * time.Millisecond)
-	// No assertion beyond "does not panic / double-fire"; reaching here is success.
-}
-
-func TestGestureDetectorLogCallback(t *testing.T) {
-	cfg := DefaultGestureConfig()
 	gd := NewGestureDetector(cfg)
 	defer gd.Stop()
 
 	var logged []string
 	gd.OnLog = func(msg string) { logged = append(logged, msg) }
 	gd.log("hello")
-	if len(logged) != 1 || logged[0] != "hello" {
-		t.Errorf("expected log callback to receive message, got %v", logged)
+	if len(logged) != 1 {
+		t.Fatal("expected log callback")
 	}
 
-	// Nil-safe when no callback is set.
+	// Nil-safe triggers
 	gd2 := NewGestureDetector(cfg)
-	gd2.log("no panic")
-}
-
-func TestGestureDetectorButtonFallbacks(t *testing.T) {
-	cfg := DefaultGestureConfig()
-	cfg.DebounceDuration = 5 * time.Millisecond
-	gd := NewGestureDetector(cfg)
-	defer gd.Stop()
-
-	var bottomLeft int
-	gd.OnBottomLeftTap = func(x, y int32) { bottomLeft++ }
-
-	// Buses zone with no OnBusesTap falls back to OnBottomLeftTap.
-	gd.curX, gd.curY = 50, 580
-	gd.TriggerTap(time.Now())
-	// Bikes zone with no OnBikesTap also falls back.
-	gd.curX, gd.curY = 250, 580
-	gd.TriggerTap(time.Now().Add(20 * time.Millisecond))
-
-	if bottomLeft != 2 {
-		t.Errorf("expected 2 bottom-left fallback taps, got %d", bottomLeft)
-	}
-}
-
-func TestGestureDetectorLightAndRefreshZones(t *testing.T) {
-	cfg := DefaultGestureConfig()
-	cfg.DebounceDuration = 5 * time.Millisecond
-	gd := NewGestureDetector(cfg)
-	defer gd.Stop()
-
-	var light, refresh int
-	gd.OnLightTap = func(x, y int32) { light++ }
-	gd.OnRefreshTap = func(x, y int32) { refresh++ }
-
-	gd.curX, gd.curY = 490, 580 // light zone 394..586
-	gd.TriggerTap(time.Now())
-	gd.curX, gd.curY = 650, 580 // refresh zone (>= 586)
-	gd.TriggerTap(time.Now().Add(20 * time.Millisecond))
-
-	if light != 1 || refresh != 1 {
-		t.Errorf("expected light=1 refresh=1, got light=%d refresh=%d", light, refresh)
-	}
-}
-
-func TestGestureDetectorNoopZonesWithoutCallbacks(t *testing.T) {
-	cfg := DefaultGestureConfig()
-	cfg.DebounceDuration = 5 * time.Millisecond
-	gd := NewGestureDetector(cfg)
-	defer gd.Stop()
-
-	// No callbacks registered: these paths must simply return without panic.
-	gd.curX, gd.curY = 400, 580 // light zone, nil OnLightTap
-	gd.TriggerTap(time.Now())
-	gd.curX, gd.curY = 700, 580 // refresh zone, nil OnRefreshTap
-	gd.TriggerTap(time.Now().Add(20 * time.Millisecond))
-	gd.curX, gd.curY = 700, 50 // top-right, nil callback
-	gd.TriggerTap(time.Now().Add(40 * time.Millisecond))
-	gd.curX, gd.curY = 50, 50 // top-left, nil callback
-	gd.TriggerTap(time.Now().Add(60 * time.Millisecond))
-	gd.curX, gd.curY = 50, 550 // bottom-left, nil callback
-	gd.TriggerTap(time.Now().Add(80 * time.Millisecond))
-}
-
-func TestGestureDetectorButtonTaps(t *testing.T) {
-	cfg := DefaultGestureConfig()
-	cfg.DebounceDuration = 5 * time.Millisecond
-
-	gd := NewGestureDetector(cfg)
-	defer gd.Stop()
-
-	var (
-		busesTaps   int
-		bikesTaps   int
-		lightTaps   int
-		refreshTaps int
-		mu          sync.Mutex
-	)
-
-	gd.OnBusesTap = func(x, y int32) {
-		mu.Lock()
-		busesTaps++
-		mu.Unlock()
-	}
-	gd.OnBikesTap = func(x, y int32) {
-		mu.Lock()
-		bikesTaps++
-		mu.Unlock()
-	}
-	gd.OnLightTap = func(x, y int32) {
-		mu.Lock()
-		lightTaps++
-		mu.Unlock()
-	}
-	gd.OnRefreshTap = func(x, y int32) {
-		mu.Lock()
-		refreshTaps++
-		mu.Unlock()
-	}
-
-	t0 := time.Now()
-
-	gd.curX = 50
-	gd.curY = 580
-	gd.TriggerTap(t0)
-
-	gd.curX = 300
-	gd.curY = 580
-	t1 := t0.Add(20 * time.Millisecond)
-	gd.TriggerTap(t1)
-
-	gd.curX = 490
-	gd.curY = 580
-	t2 := t1.Add(20 * time.Millisecond)
-	gd.TriggerTap(t2)
-
-	gd.curX = 700
-	gd.curY = 580
-	t3 := t2.Add(20 * time.Millisecond)
-	gd.TriggerTap(t3)
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	if busesTaps != 1 {
-		t.Errorf("Expected 1 buses button tap, got %d", busesTaps)
-	}
-	if bikesTaps != 1 {
-		t.Errorf("Expected 1 bikes button tap, got %d", bikesTaps)
-	}
-	if lightTaps != 1 {
-		t.Errorf("Expected 1 light button tap, got %d", lightTaps)
-	}
-	if refreshTaps != 1 {
-		t.Errorf("Expected 1 refresh button tap, got %d", refreshTaps)
-	}
-}
-
-func TestGestureDetectorWeatherAndBrightnessButtons(t *testing.T) {
-	cfg := DefaultGestureConfig()
-	cfg.DebounceDuration = 5 * time.Millisecond
-	gd := NewGestureDetector(cfg)
-	defer gd.Stop()
-
-	var (
-		weatherTaps    int
-		brightnessTaps int
-		topRightTaps   int
-		mu             sync.Mutex
-	)
-
-	gd.OnWeatherTap = func(x, y int32) {
-		mu.Lock()
-		weatherTaps++
-		mu.Unlock()
-	}
-	gd.OnBrightnessTap = func(x, y int32) {
-		mu.Lock()
-		brightnessTaps++
-		mu.Unlock()
-	}
-	gd.OnTopRightTap = func(x, y int32) {
-		mu.Lock()
-		topRightTaps++
-		mu.Unlock()
-	}
-
-	t0 := time.Now()
-
-	// 1. Weather button in bottom bar (zone 394..586, y >= 556)
-	gd.curX = 490
-	gd.curY = 580
-	gd.TriggerTap(t0)
-
-	// 2. Brightness button in top-right (zone 580..660, y <= 70)
-	gd.curX = 620
-	gd.curY = 30
-	t1 := t0.Add(20 * time.Millisecond)
-	gd.TriggerTap(t1)
-
-	// 3. Top-right corner (zone > 660, y < 120)
-	gd.curX = 720
-	gd.curY = 30
-	t2 := t1.Add(20 * time.Millisecond)
-	gd.TriggerTap(t2)
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	if weatherTaps != 1 {
-		t.Errorf("expected 1 weather tap, got %d", weatherTaps)
-	}
-	if brightnessTaps != 1 {
-		t.Errorf("expected 1 brightness tap, got %d", brightnessTaps)
-	}
-	if topRightTaps != 1 {
-		t.Errorf("expected 1 top-right tap, got %d", topRightTaps)
+	gd2.log("ok")
+	for i, pt := range [][2]int32{{100, 580}, {700, 580}, {620, 30}, {720, 40}, {50, 40}, {50, 520}} {
+		gd2.curX, gd2.curY = pt[0], pt[1]
+		gd2.TriggerTap(time.Now().Add(time.Duration(i*20) * time.Millisecond))
 	}
 }

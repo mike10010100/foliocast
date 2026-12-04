@@ -21,7 +21,7 @@ import (
 	"github.com/mike10010100/foliocast/client-go/internal/otasig"
 )
 
-// otaServer serves the binary at /tracker-arm with a signed manifest at /tracker-arm.manifest.
+// otaServer serves the binary at /foliocast-arm with a signed manifest at /foliocast-arm.manifest.
 func otaServer(t *testing.T, binary []byte, digest string) *httptest.Server {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(nil)
@@ -48,7 +48,7 @@ func otaServer(t *testing.T, binary []byte, digest string) *httptest.Server {
 
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/tracker-arm.manifest":
+		case "/foliocast-arm.manifest":
 			if len(manifestBytes) == 0 {
 				w.WriteHeader(http.StatusNotFound)
 				return
@@ -56,8 +56,8 @@ func otaServer(t *testing.T, binary []byte, digest string) *httptest.Server {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			w.Write(manifestBytes)
-		case "/tracker-arm":
-			w.Header().Set("X-Tracker-SHA256", digest)
+		case "/foliocast-arm":
+			w.Header().Set("X-FolioCast-SHA256", digest)
 			w.WriteHeader(http.StatusOK)
 			w.Write(binary)
 		default:
@@ -165,11 +165,11 @@ func TestFetchAndDrawDashboard_Success(t *testing.T) {
 	var receivedClientID string
 	var receivedClientVer string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		receivedClientID = r.Header.Get("X-Tracker-Client-ID")
-		receivedClientVer = r.Header.Get("X-Tracker-Client-Version")
-		w.Header().Set("X-Kindle-Poll-Interval", "45")
-		w.Header().Set("X-Tracker-View", r.Header.Get("X-Tracker-View"))
-		w.Header().Set("X-Resolved-View", "morning")
+		receivedClientID = r.Header.Get("X-FolioCast-Client-ID")
+		receivedClientVer = r.Header.Get("X-FolioCast-Client-Version")
+		w.Header().Set("X-FolioCast-Poll-Interval", "45")
+		w.Header().Set("X-FolioCast-View", r.Header.Get("X-FolioCast-View"))
+		w.Header().Set("X-FolioCast-Resolved-View", "transit_bus")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -185,14 +185,14 @@ func TestFetchAndDrawDashboard_Success(t *testing.T) {
 	if got := tc.fetchAndDrawDashboard(ctx, cancel); got != 45 {
 		t.Errorf("expected poll interval 45, got %d", got)
 	}
-	if tc.lastRenderedView != "morning" {
+	if tc.lastRenderedView != "transit_bus" {
 		t.Errorf("expected resolved view captured, got %q", tc.lastRenderedView)
 	}
 	if receivedClientID != "test-client-id-1234" {
-		t.Errorf("expected X-Tracker-Client-ID %q, got %q", "test-client-id-1234", receivedClientID)
+		t.Errorf("expected X-FolioCast-Client-ID %q, got %q", "test-client-id-1234", receivedClientID)
 	}
 	if receivedClientVer != Version {
-		t.Errorf("expected X-Tracker-Client-Version %q, got %q", Version, receivedClientVer)
+		t.Errorf("expected X-FolioCast-Client-Version %q, got %q", Version, receivedClientVer)
 	}
 }
 
@@ -203,7 +203,7 @@ func TestFetchAndDrawDashboard_ReportsPanelDimensions(t *testing.T) {
 	var gotQuery string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotQuery = r.URL.RawQuery
-		w.Header().Set("X-Kindle-Poll-Interval", "45")
+		w.Header().Set("X-FolioCast-Poll-Interval", "45")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -233,7 +233,7 @@ func TestFetchAndDrawDashboard_InteractiveOverride(t *testing.T) {
 	var gotQuery string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotQuery = r.URL.RawQuery
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -271,7 +271,7 @@ func TestFetchAndDrawDashboard_304SkipsRefresh(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sentETag = r.Header.Get("If-None-Match")
 		w.Header().Set("ETag", `"abc123"`)
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
 		w.WriteHeader(http.StatusNotModified)
 	}))
 	defer srv.Close()
@@ -306,7 +306,7 @@ func TestFetchAndDrawDashboard_StoresETag(t *testing.T) {
 	png := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"newtag"`)
-		w.Header().Set("X-Kindle-Poll-Interval", "45")
+		w.Header().Set("X-FolioCast-Poll-Interval", "45")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -331,9 +331,9 @@ func TestFetchAndDrawDashboard_AppliesLightingHeaders(t *testing.T) {
 	patchRuntime(t)
 	png := []byte{0x89, 0x50, 0x4E, 0x47}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
-		w.Header().Set("X-Kindle-Brightness", "8")
-		w.Header().Set("X-Kindle-Warmth", "12")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Brightness", "8")
+		w.Header().Set("X-FolioCast-Warmth", "12")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -375,10 +375,10 @@ func TestFetchAndDrawDashboard_AppliesLightingAndActionOn304(t *testing.T) {
 	patchRuntime(t)
 	var ranAction bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Kindle-Brightness", "15")
-		w.Header().Set("X-Kindle-Warmth", "8")
-		w.Header().Set("X-Tracker-Action", "framework-state")
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Brightness", "15")
+		w.Header().Set("X-FolioCast-Warmth", "8")
+		w.Header().Set("X-FolioCast-Action", "clear_backup")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
 		w.WriteHeader(http.StatusNotModified)
 	}))
 	defer srv.Close()
@@ -418,8 +418,8 @@ func TestFetchAndDrawDashboard_RunsRequestedAction(t *testing.T) {
 	patchRuntime(t)
 	png := []byte{0x89, 0x50, 0x4E, 0x47}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Tracker-Action", "framework-state")
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Action", "clear_backup")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -471,7 +471,7 @@ func TestFetchAndDrawDashboard_IgnoresPrivateServerHeader(t *testing.T) {
 	defer func() { autoDiscover = origDiscover }()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Tracker-Server", "http://10.0.0.55:8000")
+		w.Header().Set("X-FolioCast-Server", "http://10.0.0.55:8000")
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
@@ -489,7 +489,7 @@ func TestFetchAndDrawDashboard_IgnoresPrivateServerHeader(t *testing.T) {
 func TestFetchAndDrawDashboard_IgnoresPublicServerHeader(t *testing.T) {
 	patchRuntime(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Tracker-Server", "http://8.8.8.8:8000")
+		w.Header().Set("X-FolioCast-Server", "http://8.8.8.8:8000")
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
@@ -515,7 +515,7 @@ func TestFetchAndDrawDashboard_SendsDiagnosticsWhenRequested(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		w.Header().Set("X-Tracker-Diag", "1")
+		w.Header().Set("X-FolioCast-Diag", "1")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -535,7 +535,41 @@ func TestFetchAndDrawDashboard_SendsDiagnosticsWhenRequested(t *testing.T) {
 			t.Errorf("expected diagnostics body, got %q", body)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("expected a diagnostics upload when X-Tracker-Diag is set")
+		t.Fatal("expected a diagnostics upload when X-FolioCast-Diag is set")
+	}
+}
+
+func TestFetchAndDrawDashboard_RunsDiagnosticProbe(t *testing.T) {
+	patchRuntime(t)
+	png := []byte{0x89, 0x50, 0x4E, 0x47}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/log" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("X-FolioCast-Diag", "probe:probe-lipc")
+		w.Header().Set("X-FolioCast-Poll-Interval", "60")
+		w.WriteHeader(http.StatusOK)
+		w.Write(png)
+	}))
+	defer srv.Close()
+
+	GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 88} }
+	osCreate = tempFileCreate(t)
+	var ranProbe bool
+	origCtxCmd := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		ranProbe = true
+		return origCtxCmd(ctx, "echo", "lab126_gui")
+	}
+	defer func() { execCommandContext = origCtxCmd }()
+
+	tc := NewTrackerClient(srv.URL, "auto")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tc.fetchAndDrawDashboard(ctx, cancel)
+	if !ranProbe {
+		t.Error("expected probe:probe-lipc header to invoke probe command")
 	}
 }
 
@@ -629,9 +663,9 @@ func TestMaybeUpdateBinary_ErrorBranches(t *testing.T) {
 func TestFetchAndDrawDashboard_ErrorBranches(t *testing.T) {
 	patchRuntime(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Tracker-Action", "totally-unknown-action")
-		w.Header().Set("X-Tracker-Mode", "sleep")
-		w.Header().Set("X-Kindle-Poll-Interval", "60")
+		w.Header().Set("X-FolioCast-Action", "totally-unknown-action")
+		w.Header().Set("X-FolioCast-Mode", "sleep")
+		w.Header().Set("X-FolioCast-Poll-Interval", "60")
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("not-an-image"))
 	}))
@@ -657,7 +691,7 @@ func TestFetchAndDrawDashboard_ErrorBranches(t *testing.T) {
 	}
 
 	srv304 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Tracker-Version", "99.0.0")
+		w.Header().Set("X-FolioCast-Version", "99.0.0")
 		w.WriteHeader(http.StatusNotModified)
 	}))
 	defer srv304.Close()
@@ -700,7 +734,7 @@ func TestParsePollInterval(t *testing.T) {
 }
 
 func TestBuildReexecArgs(t *testing.T) {
-	orig := []string{"tracker", "-server", "http://old:8000", "-view", "morning", "-custom-flag", "val"}
+	orig := []string{"foliocast", "-server", "http://old:8000", "-view", "transit_bus", "-custom-flag", "val"}
 	args := buildReexecArgs(orig, "http://new:8000", "auto", false)
 	joined := strings.Join(args, " ")
 	if !strings.Contains(joined, "-server http://new:8000") {
@@ -714,13 +748,13 @@ func TestBuildReexecArgs(t *testing.T) {
 	}
 
 	// Flag syntax with = and manual view active
-	orig2 := []string{"tracker", "-server=http://old:8000", "--view=evening"}
-	args2 := buildReexecArgs(orig2, "http://new:8000", "evening", true)
+	orig2 := []string{"foliocast", "-server=http://old:8000", "--view=micromobility"}
+	args2 := buildReexecArgs(orig2, "http://new:8000", "micromobility", true)
 	joined2 := strings.Join(args2, " ")
 	if strings.Contains(joined2, "http://old:8000") {
 		t.Errorf("old server should be stripped: %v", args2)
 	}
-	if !strings.Contains(joined2, "-view evening") {
+	if !strings.Contains(joined2, "-view micromobility") {
 		t.Errorf("expected manual view preserved: %v", args2)
 	}
 
@@ -734,8 +768,8 @@ func TestBuildReexecArgs(t *testing.T) {
 	if !strings.Contains(joined3, "-sleep") || !strings.Contains(joined3, "-view weather") || !strings.Contains(joined3, "-launcher FolioCast.sh") {
 		t.Errorf("unexpected mode switch args: %v", args3)
 	}
-	if gotMode := ResolveRunMode(args3); gotMode != ModeSleep || wantsSuspend(args3) {
-		t.Errorf("re-exec args parsed as mode=%v suspend=%v, want sleep/false", gotMode, wantsSuspend(args3))
+	if gotMode := ResolveRunMode(args3); gotMode != ModeSleep {
+		t.Errorf("re-exec args parsed as mode=%v, want sleep", gotMode)
 	}
 	if stripModeFlags(nil) != nil {
 		t.Error("expected nil for empty args")
@@ -751,28 +785,16 @@ func TestUpdateBackup(t *testing.T) {
 	src := filepath.Join(td, "src-binary")
 	_ = os.WriteFile(src, []byte("binary-content"), 0755)
 
-	var wrotePrimary, wroteLegacy bool
-	osStat = func(path string) (os.FileInfo, error) {
-		if path == LegacyBackupPath {
-			return os.Stat(src)
-		}
-		return nil, os.ErrNotExist
-	}
+	var wrotePrimary bool
 	osWriteFile = func(path string, data []byte, perm os.FileMode) error {
 		if strings.Contains(path, "foliocast_backup") {
 			wrotePrimary = true
-		}
-		if strings.Contains(path, "tracker_backup") {
-			wroteLegacy = true
 		}
 		return nil
 	}
 	updateBackup(src)
 	if !wrotePrimary {
 		t.Error("expected foliocast_backup file to be written")
-	}
-	if !wroteLegacy {
-		t.Error("expected existing legacy tracker_backup file to be synced")
 	}
 
 	// Write failure fails silently
@@ -879,7 +901,7 @@ func TestVerifyResponseAuth_Matrix(t *testing.T) {
 	}
 
 	// 7. Tampered policy header fails verification
-	resp.Header.Set("X-Tracker-Policy", "v=1;phase=overnight;suspend=1")
+	resp.Header.Set("X-FolioCast-Policy", "v=2;phase=overnight;suspend=1")
 	if err := verifyResponseAuth(releasePub, nonce, path, resp, body); err == nil {
 		t.Error("expected tampered policy header to fail auth verification")
 	}
@@ -920,7 +942,7 @@ func TestFetchAndDrawDashboard_VerifiedResponseSuccessAndFail(t *testing.T) {
 	bodySHA := otasig.SHA256Hex(png)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Kindle-Poll-Interval", "60")
+		w.Header().Set("X-FolioCast-Poll-Interval", "60")
 		w.Header().Set(otasig.CertHeader, certHdr)
 
 		nonce := r.Header.Get(otasig.NonceHeader)
@@ -945,7 +967,7 @@ func TestFetchAndDrawDashboard_VerifiedResponseSuccessAndFail(t *testing.T) {
 
 	// Now test untrusted response: bad signature => rejected, interval returns 0
 	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Kindle-Poll-Interval", "60")
+		w.Header().Set("X-FolioCast-Poll-Interval", "60")
 		w.Header().Set(otasig.CertHeader, certHdr)
 		w.Header().Set(otasig.AuthHeader, "bad-signature")
 		w.WriteHeader(http.StatusOK)
@@ -1011,7 +1033,7 @@ func TestMaybeUpdateBinary_AllBranches(t *testing.T) {
 	// 5. Manifest invalid verification
 	srvBadMan := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"format":"transit-tracker-ota-v1","signature":"badsig"}`))
+		w.Write([]byte(`{"format":"foliocast-ota-v2","signature":"badsig"}`))
 	}))
 	defer srvBadMan.Close()
 	tcBadMan := NewTrackerClient(srvBadMan.URL, "auto")
@@ -1036,7 +1058,7 @@ func TestMaybeUpdateBinary_AllBranches(t *testing.T) {
 	mValid, _ := otasig.SignManifest(releasePriv, "9.9.9", validSHA, int64(len(binary)))
 	mValidJSON, _ := json.Marshal(mValid)
 	srvBinErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/tracker-arm.manifest" {
+		if r.URL.Path == "/foliocast-arm.manifest" {
 			w.WriteHeader(http.StatusOK)
 			w.Write(mValidJSON)
 			return
@@ -1051,7 +1073,7 @@ func TestMaybeUpdateBinary_AllBranches(t *testing.T) {
 
 	// 8. Size mismatch during binary download
 	srvSizeMismatch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/tracker-arm.manifest" {
+		if r.URL.Path == "/foliocast-arm.manifest" {
 			w.WriteHeader(http.StatusOK)
 			w.Write(mValidJSON)
 			return
@@ -1158,14 +1180,14 @@ func TestMaybeUpdateBinary_SendsClientIDHeader(t *testing.T) {
 	var manifestClientID, binaryClientID string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/tracker-arm.manifest":
-			manifestClientID = r.Header.Get("X-Tracker-Client-ID")
+		case "/foliocast-arm.manifest":
+			manifestClientID = r.Header.Get("X-FolioCast-Client-ID")
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			w.Write(manifestBytes)
-		case "/tracker-arm":
-			binaryClientID = r.Header.Get("X-Tracker-Client-ID")
-			w.Header().Set("X-Tracker-SHA256", digest)
+		case "/foliocast-arm":
+			binaryClientID = r.Header.Get("X-FolioCast-Client-ID")
+			w.Header().Set("X-FolioCast-SHA256", digest)
 			w.WriteHeader(http.StatusOK)
 			w.Write(binary)
 		default:
@@ -1189,9 +1211,9 @@ func TestMaybeUpdateBinary_SendsClientIDHeader(t *testing.T) {
 	}
 
 	if manifestClientID != "ota-custom-client-id-42" {
-		t.Errorf("manifest X-Tracker-Client-ID = %q, want ota-custom-client-id-42", manifestClientID)
+		t.Errorf("manifest X-FolioCast-Client-ID = %q, want ota-custom-client-id-42", manifestClientID)
 	}
 	if binaryClientID != "ota-custom-client-id-42" {
-		t.Errorf("binary X-Tracker-Client-ID = %q, want ota-custom-client-id-42", binaryClientID)
+		t.Errorf("binary X-FolioCast-Client-ID = %q, want ota-custom-client-id-42", binaryClientID)
 	}
 }

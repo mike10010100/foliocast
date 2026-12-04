@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "name": "Zürich HB",
+  "address": "Bahnhofplatz 1",
+  "city": "Zürich",
+  "state": "",
+  "country": "CH",
+  "latitude": 47.3779,
+  "longitude": 8.5402,
+  "units": "metric",
+  "timezone": "Europe/Zurich"
+}
