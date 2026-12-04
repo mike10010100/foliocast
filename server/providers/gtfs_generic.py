@@ -74,7 +74,7 @@ _DUE_RE = re.compile(
     r"\b(approach\w*|due|now|arriving|boarding|board|all aboard)\b", re.IGNORECASE
 )
 _MINS_RE = re.compile(r"\b(\d+)\s*min", re.IGNORECASE)
-_CLOCK_RE = re.compile(r"\b(\d{1,2}):(\d{2})(?:\s*([AaPp])\.?[Mm]\.?)?\b")
+_CLOCK_RE = re.compile(r"\b(\d{1,2}):(\d{2})(?::\d{2})?(?:\s*([AaPp])\.?[Mm]\.?)?\b")
 
 
 def hms_to_secs(value: str) -> int:

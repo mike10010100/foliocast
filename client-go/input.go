@@ -8,13 +8,15 @@ import (
 	"time"
 )
 
+const maxButtonViews = 5
+
 func (tc *TrackerClient) activeButtonViews() []string {
 	views := tc.currentPolicy().Views
 	if len(views) == 0 {
-		return []string{"transit_bus", "micromobility", "weather"}
+		return []string{"transit_bus", "transit_rail", "micromobility", "weather"}
 	}
-	if len(views) > 3 {
-		return views[:3]
+	if len(views) > maxButtonViews {
+		return views[:maxButtonViews]
 	}
 	return views
 }
@@ -112,7 +114,7 @@ func (tc *TrackerClient) runEventLoop(ctx context.Context, cancel context.Cancel
 	cfg := GestureConfigForHeight(DesignHeightForPanel(tc.getPanelSize()))
 	cfg.Transform = tc.rawTouchToDesign
 	cfg.SlotCount = func() int {
-		return len(tc.activeButtonViews()) + 1
+		return len(tc.activeButtonViews())
 	}
 	gd := NewGestureDetector(cfg)
 	defer gd.Stop()

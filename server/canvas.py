@@ -315,6 +315,46 @@ def resolve_departure_badge(
     return "SCHEDULED", "#f0f0f0", "black"
 
 
+def draw_centered_text(
+    draw: Any,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    text: str,
+    font: Any,
+    fill: str = "black",
+) -> None:
+    """Draws text optically centered inside [x0, y0, x1, y1] using true bbox ascent."""
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    tx = x0 + ((x1 - x0) - tw) / 2.0 - bbox[0]
+    ty = y0 + ((y1 - y0) - th) / 2.0 - bbox[1]
+    draw.text((tx, ty), text, fill=fill, font=font)
+
+
+def draw_vector_bolt(
+    draw: Any,
+    x: float,
+    y: float,
+    height: float = 14.0,
+    fill: str = "black",
+) -> float:
+    """Draws a crisp solid e-ink lightning bolt polygon and returns its width."""
+    w = height * 0.62
+    pts = [
+        (x + w * 0.58, y),
+        (x + w * 0.08, y + height * 0.54),
+        (x + w * 0.46, y + height * 0.54),
+        (x + w * 0.24, y + height),
+        (x + w * 0.92, y + height * 0.42),
+        (x + w * 0.52, y + height * 0.42),
+    ]
+    draw.polygon(pts, fill=fill)
+    return w
+
+
 def draw_header_badge(
     draw: Any,
     x0: int,
@@ -327,14 +367,11 @@ def draw_header_badge(
     """Draws an inverted black badge with white text and returns its right edge."""
     bbox = draw.textbbox((0, 0), text, font=font)
     tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
     box_w = tw + 2 * pad_x
-    box_h = 32
+    box_h = 34
     box_x1 = int(round(x0 + box_w))
     draw.rounded_rectangle([x0, y0, box_x1, y0 + box_h], radius=radius, fill="black")
-    text_x = x0 + (box_w - tw) // 2 - bbox[0]
-    text_y = y0 + (box_h - th) // 2 - bbox[1]
-    draw.text((text_x, text_y), text, fill="white", font=font)
+    draw_centered_text(draw, x0, y0, box_x1, y0 + box_h, text, font, fill="white")
     return box_x1
 
 
@@ -358,25 +395,20 @@ def ellipsize_to_width(draw: Any, text: str, font: Any, max_width: int) -> str:
 
 
 def mock_badge_width(draw: Any, font: Any) -> int:
-    bbox = draw.textbbox((0, 0), "MOCK DATA", font=font)
-    return int(round((bbox[2] - bbox[0]) + 16))
+    bbox = draw.textbbox((0, 0), "MOCK", font=font)
+    return int(round((bbox[2] - bbox[0]) + 14))
 
 
 def draw_mock_badge(draw: Any, x: int, y: int, font: Any = None) -> int:
     if font is None:
-        font = get_font(11, bold=True)
-    text = "MOCK DATA"
+        font = get_font(10, bold=True)
+    text = "MOCK"
     bbox = draw.textbbox((0, 0), text, font=font)
     tw = bbox[2] - bbox[0]
-    box_h = 22
-    x1 = int(round(x + tw + 16))
+    box_h = 20
+    x1 = int(round(x + tw + 14))
     draw.rounded_rectangle([x, y, x1, y + box_h], radius=4, fill="black")
-    draw.text(
-        (x + 8 - bbox[0], y + (box_h - (bbox[3] - bbox[1])) // 2 - bbox[1]),
-        text,
-        fill="white",
-        font=font,
-    )
+    draw_centered_text(draw, x, y, x1, y + box_h, text, font, fill="white")
     return x1
 
 
@@ -393,22 +425,15 @@ def draw_battery_indicator(
         return 0
     curr_x = x
     if is_charging:
-        bolt_pts = [
-            (curr_x + 5, y),
-            (curr_x + 1, y + 7),
-            (curr_x + 4, y + 7),
-            (curr_x + 2, y + 13),
-            (curr_x + 8, y + 5),
-            (curr_x + 5, y + 5),
-        ]
-        draw.polygon(bolt_pts, fill="black")
-        curr_x += 12
+        bw_bolt = draw_vector_bolt(draw, curr_x, y + 1, height=14.0, fill="black")
+        curr_x += int(round(bw_bolt)) + 4
 
     label = f"{level}%"
     if font:
         bbox = draw.textbbox((0, 0), label, font=font)
-        draw.text((curr_x, y), label, fill="black", font=font)
-        curr_x += int(round(bbox[2] - bbox[0])) + 6
+        lw = int(round(bbox[2] - bbox[0]))
+        draw_centered_text(draw, curr_x, y, curr_x + lw, y + 16, label, font)
+        curr_x += lw + 6
     else:
         curr_x += 6
 
@@ -440,32 +465,53 @@ def draw_battery_indicator(
 
 
 def draw_brightness_button(
-    draw: Any, x: int, y: int, size: int = 30
+    draw: Any, x: int, y: int, size: int = 34
 ) -> tuple[int, int]:
     """Renders a tactile brightness toggle icon button."""
     x0, y0 = x, y
     x1, y1 = x + size, y + size
     draw.rounded_rectangle(
-        [x0, y0, x1, y1], radius=5, fill="#f4f4f4", outline="black", width=2
+        [x0, y0, x1, y1], radius=6, fill="#f4f4f4", outline="black", width=2
     )
-    cx, cy = x0 + size // 2, y0 + size // 2
-    draw.ellipse([cx - 4, cy - 4, cx + 4, cy + 4], fill="black")
+    cx, cy = x0 + size / 2.0, y0 + size / 2.0
+    r_core = max(4.0, size * 0.14)
+    r_in = r_core + 2.5
+    r_out = r_core + 6.0
+    draw.ellipse([cx - r_core, cy - r_core, cx + r_core, cy + r_core], fill="black")
     for deg in (0, 45, 90, 135, 180, 225, 270, 315):
         rad = math.radians(deg)
         draw.line(
             [
-                (
-                    int(round(cx + math.cos(rad) * 6)),
-                    int(round(cy + math.sin(rad) * 6)),
-                ),
-                (
-                    int(round(cx + math.cos(rad) * 9)),
-                    int(round(cy + math.sin(rad) * 9)),
-                ),
+                (cx + math.cos(rad) * r_in, cy + math.sin(rad) * r_in),
+                (cx + math.cos(rad) * r_out, cy + math.sin(rad) * r_out),
             ],
             fill="black",
-            width=1,
+            width=2,
         )
+    return x0, x1
+
+
+def draw_refresh_button(draw: Any, x: int, y: int, size: int = 34) -> tuple[int, int]:
+    """Renders a matched vector circular-arrow refresh icon button."""
+    x0, y0 = x, y
+    x1, y1 = x + size, y + size
+    draw.rounded_rectangle(
+        [x0, y0, x1, y1], radius=6, fill="#f4f4f4", outline="black", width=2
+    )
+    cx, cy = x0 + size / 2.0, y0 + size / 2.0
+    r = size * 0.27
+    # Draw clockwise ~280° arc leaving an opening at upper-right for the arrowhead
+    draw.arc([cx - r, cy - r, cx + r, cy + r], start=35, end=325, fill="black", width=2)
+    # Crisp triangular arrowhead pointing clockwise at ~325° (upper-right)
+    tip_rad = math.radians(332)
+    tip_x = cx + math.cos(tip_rad) * (r + 0.5)
+    tip_y = cy + math.sin(tip_rad) * (r + 0.5)
+    arrow_pts = [
+        (tip_x + 1.5, tip_y + 1.5),
+        (tip_x - 6.0, tip_y - 1.5),
+        (tip_x - 0.5, tip_y - 6.5),
+    ]
+    draw.polygon(arrow_pts, fill="black")
     return x0, x1
 
 
@@ -479,15 +525,14 @@ def draw_bottom_button_bar(
     active_view: str = "",
     font: Any = None,
 ) -> None:
-    """Renders dynamic equal-width touch buttons inside [x0, y0, x1, y1]."""
+    """Renders dynamic equal-width view tabs inside [x0, y0, x1, y1]."""
     if not buttons:
         return
     if font is None:
         font = get_font(12, bold=True)
-    draw.line([(x0, y0), (x1, y0)], fill="#bbbbbb", width=1)
+    draw.line([(x0, y0), (x1, y0)], fill="#cccccc", width=1)
     btn_y0 = y0 + 6
-    btn_y1 = max(btn_y0 + 20, y1 - 2)
-    btn_h = btn_y1 - btn_y0
+    btn_y1 = max(btn_y0 + 22, y1 - 1)
     gap = 10
     total_w = x1 - x0
     col_w = max(20, (total_w - (len(buttons) - 1) * gap) // len(buttons))
@@ -503,15 +548,7 @@ def draw_bottom_button_bar(
             [bx0, btn_y0, bx1, btn_y1], radius=6, fill=bg, outline="black", width=2
         )
         fit_label = ellipsize_to_width(draw, display_label, font, (bx1 - bx0) - 12)
-        bbox = draw.textbbox((0, 0), fit_label, font=font)
-        tw = bbox[2] - bbox[0]
-        th = bbox[3] - bbox[1]
-        draw.text(
-            (bx0 + ((bx1 - bx0) - tw) // 2, btn_y0 + (btn_h - th) // 2 - 1),
-            fit_label,
-            fill=fg,
-            font=font,
-        )
+        draw_centered_text(draw, bx0, btn_y0, bx1, btn_y1, fit_label, font, fill=fg)
 
 
 def draw_status_strip(
@@ -526,7 +563,7 @@ def draw_status_strip(
     draw.rectangle([x0, y0, x1, y1], fill="white")
     draw.line([(x0, y0), (x1, y0)], fill="#dddddd", width=1)
     btn_y0 = y0 + 6
-    btn_y1 = max(btn_y0 + 20, y1 - 2)
+    btn_y1 = max(btn_y0 + 22, y1 - 1)
     label = note or "PRESS POWER BUTTON TO INTERACT"
     font = get_font(12, bold=True)
     draw.rounded_rectangle(
@@ -537,12 +574,4 @@ def draw_status_strip(
         width=2,
     )
     fit = ellipsize_to_width(draw, label, font, (x1 - x0) - 20)
-    bbox = draw.textbbox((0, 0), fit, font=font)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
-    draw.text(
-        (x0 + ((x1 - x0) - tw) // 2, btn_y0 + ((btn_y1 - btn_y0) - th) // 2 - 1),
-        fit,
-        fill="#666666",
-        font=font,
-    )
+    draw_centered_text(draw, x0, btn_y0, x1, btn_y1, fit, font, fill="#666666")

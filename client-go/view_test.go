@@ -10,6 +10,9 @@ func TestCycleViewMode(t *testing.T) {
 		tc := NewTrackerClient("http://localhost:8000", "auto")
 		tc.lastRenderedView = "transit_bus"
 
+		if got := tc.cycleViewMode(); got != "transit_rail" {
+			t.Errorf("cycleViewMode() = %q, want transit_rail", got)
+		}
 		if got := tc.cycleViewMode(); got != "micromobility" {
 			t.Errorf("cycleViewMode() = %q, want micromobility", got)
 		}

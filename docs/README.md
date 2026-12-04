@@ -58,7 +58,7 @@ Welcome to the **FolioCast v2** technical documentation. This hub covers quick l
 - **Typed `Observation[T]` Envelopes**: Every provider returns an `Observation` carrying `status` (`ok`, `stale`, `empty`, `error`), `as_of`, `source`, `is_live`, `is_mock`, and `error`, allowing widgets to render honest stale or outage cards without fabricating data.
 - **Demand-Driven `FeedManager`**: Only queries feeds referenced by the rendered dashboard (`DashboardSpec.referenced_feeds()`), and automatically invalidates cached provider state whenever `site.json` or `feeds.json` changes.
 - **Unified Declarative Views**: Built-in views (`transit_bus`, `transit_rail`, `micromobility`, `weather`) and custom `config/dashboards/*.json` layouts all render through the same rect-bound DSL (`server/dashboard_dsl.py`).
-- **Dynamic Policy Touch Zones (`X-FolioCast-Policy` `v=2`)**: The server sends `views=<v1,v2,v3>` inside the signed policy header so the Kindle client dynamically maps bottom-bar buttons without hardcoding view names.
+- **Dynamic Policy Touch Zones (`X-FolioCast-Policy` `v=2`)**: The server sends `views=<v1..v5>` (4 tabs by default, up to 5) inside the signed policy header so the Kindle client dynamically maps bottom-bar buttons without hardcoding view names.
 - **Conditional Polling (ETag 304)**: The Kindle sends `If-None-Match`; unchanged renders return `304 Not Modified` (still carrying frontlight, policy, action, and OTA headers) so the panel skips unnecessary e-ink refreshes.
 
 ---

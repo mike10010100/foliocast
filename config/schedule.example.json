@@ -9,7 +9,7 @@
       "lighting": { "brightness": 8, "warmth": 12 },
       "realtime": true,
       "suspend": false,
-      "views": ["transit_bus", "micromobility", "weather"]
+      "views": ["transit_bus", "transit_rail", "micromobility", "weather"]
     },
     "offpeak": {
       "poll_interval": 600,
@@ -18,7 +18,7 @@
       "lighting": { "brightness": 0, "warmth": 0 },
       "realtime": true,
       "suspend": true,
-      "views": ["transit_bus", "micromobility", "weather"]
+      "views": ["transit_bus", "transit_rail", "micromobility", "weather"]
     },
     "overnight": {
       "poll_interval": 3600,
@@ -28,7 +28,7 @@
       "realtime": false,
       "suspend": true,
       "view": "weather",
-      "views": ["transit_bus", "micromobility", "weather"],
+      "views": ["transit_bus", "transit_rail", "micromobility", "weather"],
       "interaction_view": "transit_bus"
     }
   },
@@ -39,7 +39,7 @@
       "start": "07:30",
       "end": "09:30",
       "view": "micromobility",
-      "views": ["micromobility", "transit_bus", "weather"]
+      "views": ["micromobility", "transit_bus", "transit_rail", "weather"]
     },
     {
       "phase": "peak",
@@ -47,7 +47,7 @@
       "start": "16:30",
       "end": "19:00",
       "view": "transit_bus",
-      "views": ["transit_bus", "micromobility", "weather"]
+      "views": ["transit_bus", "transit_rail", "micromobility", "weather"]
     },
     {
       "phase": "overnight",

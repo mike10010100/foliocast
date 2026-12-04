@@ -33,8 +33,10 @@ BUILTIN_VIEWS: tuple[str, ...] = (
     "micromobility",
     "weather",
 )
+MAX_BUTTON_VIEWS = 5
 DEFAULT_BUTTON_VIEWS: tuple[str, ...] = (
     "transit_bus",
+    "transit_rail",
     "micromobility",
     "weather",
 )
@@ -239,7 +241,7 @@ def _default_windows() -> tuple[Window, ...]:
             570,
             WEEKDAYS,
             view="micromobility",
-            views=("micromobility", "transit_bus", "weather"),
+            views=("micromobility", "transit_bus", "transit_rail", "weather"),
         ),  # 07:30-09:30
         Window(
             "peak",
@@ -247,7 +249,7 @@ def _default_windows() -> tuple[Window, ...]:
             1140,
             WEEKDAYS,
             view="transit_bus",
-            views=("transit_bus", "micromobility", "weather"),
+            views=("transit_bus", "transit_rail", "micromobility", "weather"),
         ),  # 16:30-19:00
         Window("overnight", 1320, 360, ALL_DAYS, view="weather"),  # 22:00-06:00
     )
@@ -348,8 +350,10 @@ def _as_view_name(value: Any, where: str) -> str:
 def _as_view_list(value: Any, where: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not value:
         raise ConfigError(f"{where}: expected a non-empty list of view names")
-    if len(value) > 3:
-        raise ConfigError(f"{where}: at most 3 button views are allowed")
+    if len(value) > MAX_BUTTON_VIEWS:
+        raise ConfigError(
+            f"{where}: at most {MAX_BUTTON_VIEWS} button views are allowed"
+        )
     return tuple(_as_view_name(v, f"{where}[{i}]") for i, v in enumerate(value))
 
 
@@ -714,7 +718,7 @@ def format_policy_header(state: ResolvedState, cfg: ScheduleConfig) -> str:
             f"sl={ia.session_lighting.brightness},{ia.session_lighting.warmth}",
         ]
     )
-    views = state.views[:3] if state.views else DEFAULT_BUTTON_VIEWS
+    views = state.views[:MAX_BUTTON_VIEWS] if state.views else DEFAULT_BUTTON_VIEWS
     parts.append(f"views={','.join(views)}")
     return ";".join(parts)
 

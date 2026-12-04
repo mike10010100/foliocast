@@ -81,7 +81,7 @@ func defaultPolicy() Policy {
 		Hold:              45 * time.Minute,
 		SessionBrightness: 8,
 		SessionWarmth:     12,
-		Views:             []string{"transit_bus", "micromobility", "weather"},
+		Views:             []string{"transit_bus", "transit_rail", "micromobility", "weather"},
 	}
 }
 
@@ -106,7 +106,7 @@ func parseClampedSeconds(s string, lo, hi int64) (time.Duration, bool) {
 
 // parsePolicy strictly parses an X-FolioCast-Policy value (v=2):
 //
-//	v=2;phase=<name>;until=<epoch>;suspend=0|1;session=<s>;fast=<s>;hold=<s>;sl=<b>,<w>;views=<v1,v2,v3>
+//	v=2;phase=<name>;until=<epoch>;suspend=0|1;session=<s>;fast=<s>;hold=<s>;sl=<b>,<w>;views=<v1,v2,...>
 //
 // "v" is required and must be 1. Unknown keys are ignored (forward
 // compatible); numeric values are clamped to their documented ranges; a

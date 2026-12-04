@@ -154,7 +154,7 @@ Each phase defines presentation, cadence, lighting, telemetry, suspend, and view
 
 **Signed Policy Header (`v=2`, max 512 bytes)**:
 ```http
-X-FolioCast-Policy: v=2;phase=peak;until=1760103000;suspend=0;session=90;fast=600;hold=2700;sl=8,12;views=transit_bus,micromobility,weather
+X-FolioCast-Policy: v=2;phase=peak;until=1760103000;suspend=0;session=90;fast=600;hold=2700;sl=8,12;views=transit_bus,transit_rail,micromobility,weather
 ```
 
 ### 2.4 Multi-Device Fleet Registry & Web UI (`server/device_registry.py`, `server/web_ui.py`)

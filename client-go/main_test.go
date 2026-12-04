@@ -208,7 +208,7 @@ func TestConfigureGestureHandlers_WiresViewAndRefresh(t *testing.T) {
 		t.Fatal("expected all gesture handlers to be wired")
 	}
 
-	// Default views are [transit_bus, micromobility, weather].
+	// Default views are [transit_bus, transit_rail, micromobility, weather].
 	gd.OnViewSlotTap(0, 0, 0)
 	if tc.getViewMode() != "transit_bus" {
 		t.Errorf("slot 0 tap should set transit_bus view, got %s", tc.getViewMode())
@@ -220,30 +220,55 @@ func TestConfigureGestureHandlers_WiresViewAndRefresh(t *testing.T) {
 	}
 
 	gd.OnViewSlotTap(1, 0, 0)
-	if tc.getViewMode() != "micromobility" {
-		t.Errorf("slot 1 tap should set micromobility view, got %s", tc.getViewMode())
+	if tc.getViewMode() != "transit_rail" {
+		t.Errorf("slot 1 tap should set transit_rail view, got %s", tc.getViewMode())
 	}
 	select {
 	case <-tc.refreshCh:
 	default:
+		t.Error("slot 1 tap should enqueue a refresh")
 	}
 
 	gd.OnViewSlotTap(2, 0, 0)
-	if tc.getViewMode() != "weather" {
-		t.Errorf("slot 2 tap should set weather view, got %s", tc.getViewMode())
+	if tc.getViewMode() != "micromobility" {
+		t.Errorf("slot 2 tap should set micromobility view, got %s", tc.getViewMode())
 	}
 	select {
 	case <-tc.refreshCh:
 	default:
 		t.Error("slot 2 tap should enqueue a refresh")
 	}
+
+	gd.OnViewSlotTap(3, 0, 0)
+	if tc.getViewMode() != "weather" {
+		t.Errorf("slot 3 tap should set weather view, got %s", tc.getViewMode())
+	}
+	select {
+	case <-tc.refreshCh:
+	default:
+		t.Error("slot 3 tap should enqueue a refresh")
+	}
 	// Out-of-bounds slot is a safe no-op.
 	gd.OnViewSlotTap(9, 0, 0)
+
+	// Policy capped at maxButtonViews (5) when more views are sent.
+	tc.applyResponsePolicy("v=2;phase=peak;views=transit_bus,transit_rail,micromobility,weather,home,extra", 60)
+	if views := tc.activeButtonViews(); len(views) != 5 || views[4] != "home" {
+		t.Errorf("activeButtonViews() = %v, want capped at 5 ending in home", views)
+	}
+	gd.OnViewSlotTap(4, 0, 0)
+	if tc.getViewMode() != "home" {
+		t.Errorf("slot 4 tap should set home view, got %s", tc.getViewMode())
+	}
+	select {
+	case <-tc.refreshCh:
+	default:
+	}
 
 	// Non-interactive presentation gates button taps cleanly.
 	tc.setPresentation("idle")
 	gd.OnViewSlotTap(0, 0, 0)
-	if tc.getViewMode() != "weather" {
+	if tc.getViewMode() != "home" {
 		t.Errorf("non-interactive slot tap must not change view, got %s", tc.getViewMode())
 	}
 	gd.OnDoubleTap(0, 0)

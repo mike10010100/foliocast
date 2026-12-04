@@ -22,7 +22,10 @@ class TestStateMachineV2(IsolatedConfigMixin, unittest.TestCase):
         self.assertEqual(cfg.to_dict()["version"], 2)
         self.assertEqual(cfg.default_phase, "offpeak")
         self.assertIn("peak", cfg.phases)
-        self.assertIn("transit_bus", cfg.phases["peak"].views)
+        self.assertEqual(
+            cfg.phases["peak"].views,
+            ("transit_bus", "transit_rail", "micromobility", "weather"),
+        )
 
         # Weekday morning 08:30 -> peak, micromobility
         st_morn = state_machine.resolve(cfg, datetime(2026, 10, 12, 8, 30, tzinfo=NY))
@@ -63,8 +66,61 @@ class TestStateMachineV2(IsolatedConfigMixin, unittest.TestCase):
         self.assertTrue(hdr.startswith("v=2;"))
         self.assertIn("phase=peak", hdr)
         self.assertIn("suspend=0", hdr)
-        self.assertIn("views=", hdr)
+        self.assertIn("views=micromobility,transit_bus,transit_rail,weather", hdr)
         self.assertLessEqual(len(hdr), state_machine.MAX_POLICY_LEN)
+
+        # Up to 5 views are accepted; 6 views are rejected
+        with patch.object(
+            state_machine,
+            "_known_views",
+            return_value={
+                "transit_bus",
+                "transit_rail",
+                "micromobility",
+                "weather",
+                "custom_five",
+                "custom_six",
+            },
+        ):
+            cfg_five = state_machine.parse_config(
+                {
+                    "version": 2,
+                    "default_phase": "peak",
+                    "windows": [],
+                    "phases": {
+                        "peak": {
+                            "views": [
+                                "transit_bus",
+                                "transit_rail",
+                                "micromobility",
+                                "weather",
+                                "custom_five",
+                            ]
+                        }
+                    },
+                }
+            )
+            self.assertEqual(len(cfg_five.phases["peak"].views), 5)
+            with self.assertRaises(state_machine.ConfigError):
+                state_machine.parse_config(
+                    {
+                        "version": 2,
+                        "default_phase": "peak",
+                        "windows": [],
+                        "phases": {
+                            "peak": {
+                                "views": [
+                                    "transit_bus",
+                                    "transit_rail",
+                                    "micromobility",
+                                    "weather",
+                                    "custom_five",
+                                    "custom_six",
+                                ]
+                            }
+                        },
+                    }
+                )
 
         note = state_machine.phase_note(
             cfg, "idle", datetime(2026, 10, 12, 13, 0, tzinfo=NY)

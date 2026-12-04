@@ -43,7 +43,7 @@ Renders and delivers the active dashboard PNG image tailored to the requesting K
 | `X-FolioCast-Brightness` | Recommended frontlight intensity (`0`–`24`), included on both `200 OK` and `304 Not Modified`. |
 | `X-FolioCast-Warmth` | Recommended frontlight amber warmth (`0`–`24`), included on both `200 OK` and `304 Not Modified`. |
 | `X-FolioCast-Presentation` | Active presentation state: `interactive`, `idle`, or `dormant`. |
-| `X-FolioCast-Policy` | Signed v2 schedule & interaction policy (`v=2;phase=...;until=...;suspend=...;session=...;fast=...;hold=...;sl=B,W;views=v1,v2,v3`, max 512 bytes). |
+| `X-FolioCast-Policy` | Signed v2 schedule & interaction policy (`v=2;phase=...;until=...;suspend=...;session=...;fast=...;hold=...;sl=B,W;views=v1..v5`, max 512 bytes). |
 | `X-FolioCast-Server` | Advertised server base URL (`http://<local_ip>:<port>`). |
 | `X-FolioCast-Resolved-View` | Resolved dashboard ID actually rendered. |
 | `X-FolioCast-View` | Requested view parameter (`auto` or explicit dashboard ID). |

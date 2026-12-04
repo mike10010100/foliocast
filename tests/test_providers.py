@@ -304,6 +304,22 @@ class TestGenericGTFSProvider(unittest.TestCase):
                 "2026-10-12 08:30:00", "", dt.timestamp(), tz=NY_TZ
             )
         )
+        # Regression: timestamps with seconds + AM/PM (e.g. NJT RAILDATA after midnight)
+        dt_mid = datetime(2026, 12, 4, 0, 32, tzinfo=NY_TZ)
+        ep_am = estimate_departure_epoch(
+            "", "04-Dec-2026 12:39:00 AM", dt_mid.timestamp(), tz=NY_TZ
+        )
+        self.assertIsNotNone(ep_am)
+        assert ep_am is not None
+        self.assertEqual(round((ep_am - dt_mid.timestamp()) / 60), 7)
+
+        dt_noon = datetime(2026, 12, 4, 12, 0, tzinfo=NY_TZ)
+        ep_pm = estimate_departure_epoch(
+            "", "04-Dec-2026 12:15:00 PM", dt_noon.timestamp(), tz=NY_TZ
+        )
+        self.assertIsNotNone(ep_pm)
+        assert ep_pm is not None
+        self.assertEqual(round((ep_pm - dt_noon.timestamp()) / 60), 15)
 
     def test_static_index_rt_protobuf_delay_before_lookback_and_errors(self):
         zip_bytes = _make_sample_gtfs_zip(use_calendar_dates_only=False)

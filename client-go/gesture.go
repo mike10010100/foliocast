@@ -28,10 +28,14 @@ type GestureDetectorConfig struct {
 	BarEndX             int32
 	BarGap              int32
 
-	// Brightness toggle button zone (top-right, left of time & date)
+	// Header action cluster (fixed design coordinates, immune to clock/date width)
 	BrightnessXMin int32
 	BrightnessXMax int32
 	BrightnessYMax int32
+
+	RefreshXMin int32
+	RefreshXMax int32
+	RefreshYMax int32
 
 	TopRightThresholdX   int32
 	TopRightThresholdY   int32
@@ -47,7 +51,7 @@ type GestureDetectorConfig struct {
 
 	// Transform maps raw evdev coordinates to logical design coordinates.
 	Transform func(rawX, rawY int32) (designX, designY int32)
-	// SlotCount returns the active bottom-bar button count (N views + 1 refresh).
+	// SlotCount returns the active bottom-bar view tab count (1..5 views).
 	SlotCount func() int
 }
 
@@ -63,23 +67,24 @@ func GestureConfigForHeight(designH int32) GestureDetectorConfig {
 		designH = 600
 	}
 	return GestureDetectorConfig{
-		DoubleTapWindow:      380 * time.Millisecond,
-		SingleTapDelay:       200 * time.Millisecond,
-		InactivityTimeout:    100 * time.Millisecond,
-		DebounceDuration:     80 * time.Millisecond,
-		BottomBarThresholdY:  designH - 50,
-		BarStartX:            20,
-		BarEndX:              DesignWidth - 20,
-		BarGap:               10,
-		BrightnessXMin:       580,
-		BrightnessXMax:       660,
-		BrightnessYMax:       70,
-		TopRightThresholdX:   660,
-		TopRightThresholdY:   120,
-		TopLeftThresholdX:    160,
-		TopLeftThresholdY:    120,
-		BottomLeftThresholdX: 160,
-		BottomLeftThresholdY: designH - 120,
+		DoubleTapWindow:     380 * time.Millisecond,
+		SingleTapDelay:      200 * time.Millisecond,
+		InactivityTimeout:   100 * time.Millisecond,
+		DebounceDuration:    80 * time.Millisecond,
+		BottomBarThresholdY: designH - 48,
+		BarStartX:           20,
+		BarEndX:             DesignWidth - 20,
+		BarGap:              10,
+		BrightnessXMin:      556,
+		BrightnessXMax:      604,
+		BrightnessYMax:      72,
+		RefreshXMin:         605,
+		RefreshXMax:         652,
+		RefreshYMax:         72,
+		TopRightThresholdX:  652,
+		TopRightThresholdY:  72,
+		TopLeftThresholdX:   160,
+		TopLeftThresholdY:   72,
 	}
 }
 
@@ -159,7 +164,7 @@ func (gd *GestureDetector) TriggerTap(now time.Time) {
 
 	x, y := gd.curX, gd.curY
 
-	// 1. Dynamic Bottom Button Bar (N view slots + Refresh slot)
+	// 1. Dynamic Bottom View Bar (pure view tabs: slots 0..N-1)
 	if gd.cfg.BottomBarThresholdY > 0 && y >= gd.cfg.BottomBarThresholdY {
 		if gd.singleTapTimer != nil {
 			gd.singleTapTimer.Stop()
@@ -174,15 +179,10 @@ func (gd *GestureDetector) TriggerTap(now time.Time) {
 		}
 		slot := gd.bottomBarSlot(x, totalSlots)
 		viewSlotCb := gd.OnViewSlotTap
-		refreshCb := gd.OnRefreshTap
 		fallbackCb := gd.OnBottomLeftTap
 		gd.mu.Unlock()
 
 		switch {
-		case slot == totalSlots-1:
-			if refreshCb != nil {
-				refreshCb(x, y)
-			}
 		case viewSlotCb != nil:
 			viewSlotCb(slot, x, y)
 		case fallbackCb != nil:
@@ -191,7 +191,7 @@ func (gd *GestureDetector) TriggerTap(now time.Time) {
 		return
 	}
 
-	// 2. Top-Right Brightness Toggle Button
+	// 2. Header Brightness Toggle Button
 	if gd.cfg.BrightnessXMin > 0 && x >= gd.cfg.BrightnessXMin && x <= gd.cfg.BrightnessXMax && y <= gd.cfg.BrightnessYMax {
 		if gd.singleTapTimer != nil {
 			gd.singleTapTimer.Stop()
@@ -205,8 +205,22 @@ func (gd *GestureDetector) TriggerTap(now time.Time) {
 		return
 	}
 
-	// 3. Corner Touch Zones
-	if x > gd.cfg.TopRightThresholdX && y < gd.cfg.TopRightThresholdY {
+	// 3. Header Refresh Button
+	if gd.cfg.RefreshXMin > 0 && x >= gd.cfg.RefreshXMin && x <= gd.cfg.RefreshXMax && y <= gd.cfg.RefreshYMax {
+		if gd.singleTapTimer != nil {
+			gd.singleTapTimer.Stop()
+		}
+		gd.lastTapTime = time.Time{}
+		cb := gd.OnRefreshTap
+		gd.mu.Unlock()
+		if cb != nil {
+			cb(x, y)
+		}
+		return
+	}
+
+	// 4. Header Corner Touch Zones (Top-Right clock/date acts as forgiving Refresh)
+	if gd.cfg.TopRightThresholdY > 0 && x > gd.cfg.TopRightThresholdX && y <= gd.cfg.TopRightThresholdY {
 		if gd.singleTapTimer != nil {
 			gd.singleTapTimer.Stop()
 		}
@@ -219,7 +233,7 @@ func (gd *GestureDetector) TriggerTap(now time.Time) {
 		return
 	}
 
-	if x < gd.cfg.TopLeftThresholdX && y < gd.cfg.TopLeftThresholdY {
+	if gd.cfg.TopLeftThresholdY > 0 && x < gd.cfg.TopLeftThresholdX && y <= gd.cfg.TopLeftThresholdY {
 		if gd.singleTapTimer != nil {
 			gd.singleTapTimer.Stop()
 		}
@@ -232,7 +246,7 @@ func (gd *GestureDetector) TriggerTap(now time.Time) {
 		return
 	}
 
-	if x < gd.cfg.BottomLeftThresholdX && y > gd.cfg.BottomLeftThresholdY {
+	if gd.cfg.BottomLeftThresholdX > 0 && gd.cfg.BottomLeftThresholdY > 0 && x < gd.cfg.BottomLeftThresholdX && y > gd.cfg.BottomLeftThresholdY {
 		if gd.singleTapTimer != nil {
 			gd.singleTapTimer.Stop()
 		}

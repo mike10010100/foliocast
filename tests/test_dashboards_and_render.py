@@ -223,7 +223,10 @@ class TestCanvasAndKindleImage(unittest.TestCase):
         canvas.draw_battery_indicator(sd, 440, 100, 50, False)
         canvas.draw_battery_indicator(sd, 480, 100, 5, False)
         canvas.draw_battery_indicator(sd, 520, 100, None, False)
-        canvas.draw_brightness_button(sd, 580, 10, 36)
+        canvas.draw_brightness_button(sd, 580, 10, 34)
+        canvas.draw_refresh_button(sd, 620, 10, 34)
+        canvas.draw_vector_bolt(sd, 100, 140, 18, fill="black")
+        canvas.draw_centered_text(sd, 100, 160, 220, 190, "CENTER", font, fill="black")
         canvas.draw_bottom_button_bar(
             sd,
             20,
@@ -232,6 +235,7 @@ class TestCanvasAndKindleImage(unittest.TestCase):
             590,
             [
                 ("transit_bus", "BUS"),
+                ("transit_rail", "RAIL"),
                 ("micromobility", "BIKES"),
                 ("weather", "WEATHER"),
             ],
@@ -329,26 +333,100 @@ class TestDashboardDSLAndWidgets(IsolatedConfigMixin, unittest.TestCase):
 
     def test_all_builtin_dashboards_render_cleanly_including_metric_europe(self):
         for view_id in ("transit_bus", "transit_rail", "micromobility", "weather"):
-            for pres in ("interactive", "idle", "dormant"):
-                img, resolved, obs_map = render_dashboard.render_dashboard_image(
-                    view=view_id,
-                    is_mock=True,
-                    presentation=pres,
-                    status_note="Test status note",
-                    batt_level=72,
-                    is_charging=(pres == "interactive"),
-                    width=800,
-                    height=600,
-                    scale=1.0,
-                )
-                self.assertEqual(resolved, view_id)
-                self.assertEqual(img.size, (800, 600))
-                self.assertTrue(len(obs_map) >= 1)
-                self.assertLess(
-                    img.convert("L").getextrema()[0],
-                    100,
-                    f"{view_id}/{pres} rendered blank",
-                )
+            for h in (600, 480):
+                for pres in ("interactive", "idle", "dormant"):
+                    img, resolved, obs_map = render_dashboard.render_dashboard_image(
+                        view=view_id,
+                        is_mock=True,
+                        presentation=pres,
+                        status_note="Test status note",
+                        batt_level=72,
+                        is_charging=(pres == "interactive"),
+                        width=800,
+                        height=h,
+                        scale=1.0,
+                    )
+                    self.assertEqual(resolved, view_id)
+                    self.assertEqual(img.size, (800, h))
+                    self.assertTrue(len(obs_map) >= 1)
+                    self.assertLess(
+                        img.convert("L").getextrema()[0],
+                        100,
+                        f"{view_id}/{h}/{pres} rendered blank",
+                    )
+
+        # Exercise headsign cleanup, clock formatting, and weather thermal/KPI branches
+        self.assertEqual(
+            dashboard_dsl._clean_headsign("126", "126 NEW YORK"), "NEW YORK"
+        )
+        self.assertEqual(
+            dashboard_dsl._clean_headsign("126", "126 - Port Authority"),
+            "Port Authority",
+        )
+        self.assertEqual(dashboard_dsl._clean_headsign("126", "New York"), "New York")
+        self.assertEqual(
+            dashboard_dsl._format_dep_clock(
+                observations.Departure(
+                    route="126",
+                    headsign="NYC",
+                    stop_id="S1",
+                    eta_text="5 MIN",
+                    minutes=5,
+                    epoch=datetime(2026, 12, 4, 8, 5, tzinfo=NY).timestamp(),
+                    is_live=True,
+                ),
+                site_config.default_site_config(),
+            ),
+            "8:05 AM",
+        )
+        self.assertEqual(
+            dashboard_dsl._format_dep_clock(
+                observations.Departure(
+                    route="126",
+                    headsign="NYC",
+                    stop_id="S1",
+                    eta_text="9:15 AM",
+                    minutes=None,
+                    epoch=None,
+                    is_live=False,
+                ),
+                site_config.default_site_config(),
+            ),
+            "9:15 AM",
+        )
+        from dataclasses import replace as _dc_replace
+
+        base_w = build_mock_weather(site_config.default_site_config())
+        img_w = Image.new("L", (800, 600), 255)
+        draw_w = canvas.ScaledDraw(ImageDraw.Draw(img_w), 1.0)
+        for temp, feels, hum, wind, precip in (
+            (28, 20, 25, 22, 65),
+            (44, 48, 82, 14, 30),
+            (55, 55, 50, 3, 10),
+            (85, 92, 75, 10, 0),
+        ):
+            w_var = _dc_replace(
+                base_w,
+                temp=temp,
+                apparent_temp=feels,
+                humidity=hum,
+                wind_speed=wind,
+                precip_prob=precip,
+            )
+            ctx_w = self._make_ctx(
+                obs={
+                    "weather": observations.Observation(
+                        data=w_var, status=observations.STATUS_OK
+                    )
+                },
+                active_view="weather",
+            )
+            dashboard_dsl.WeatherHeroWidget(feed="weather").render(
+                draw_w, dashboard_dsl.Rect(20, 80, 520, 360), ctx_w
+            )
+            dashboard_dsl.PrecipCardWidget(feed="weather").render(
+                draw_w, dashboard_dsl.Rect(534, 80, 780, 360), ctx_w
+            )
 
         # Non-Hoboken European metric site (Zürich) with 100% precipitation containment check
         zu = site_config.parse_site_config(
