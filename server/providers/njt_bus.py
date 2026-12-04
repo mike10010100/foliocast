@@ -7,6 +7,7 @@ import os
 import threading
 import time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import requests
 from geo import calculate_walk_minutes, pedestrian_distance
@@ -32,6 +33,7 @@ from providers.gtfs_generic import (
 
 load_dotenv_once()
 
+_NJT_TZ = ZoneInfo("America/New_York")
 HOBOKEN_BOUNDS = (40.720, 40.770, -74.055, -74.015)
 
 # Curated Hoboken Route 126 inbound stops (Washington St & Clinton St corridors).
@@ -478,7 +480,7 @@ class NJTransitBusProvider(FeedProvider):
         for t in trips:
             status = (t.get("departurestatus") or "").strip()
             dep_time = (t.get("departuretime") or "").strip()
-            epoch = estimate_departure_epoch(status, dep_time, now=now_ts)
+            epoch = estimate_departure_epoch(status, dep_time, now=now_ts, tz=_NJT_TZ)
             mins = (
                 max(0, int(round((epoch - now_ts) / 60.0)))
                 if epoch is not None

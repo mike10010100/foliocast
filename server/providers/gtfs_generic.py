@@ -119,7 +119,10 @@ def format_eta(
 
 
 def estimate_departure_epoch(
-    status: str, dep_time: str, now: float | None = None
+    status: str,
+    dep_time: str,
+    now: float | None = None,
+    tz: datetime.tzinfo | None = None,
 ) -> float | None:
     """Estimates unix departure timestamp from relative status or clock time."""
     now_ts = time.time() if now is None else now
@@ -141,7 +144,11 @@ def estimate_departure_epoch(
             hour = hour % 12 + (12 if ampm == "p" else 0)
         if hour > 23 or minute > 59:
             continue
-        local_now = datetime.datetime.fromtimestamp(now_ts)
+        local_now = (
+            datetime.datetime.fromtimestamp(now_ts, tz=tz)
+            if tz is not None
+            else datetime.datetime.fromtimestamp(now_ts)
+        )
         candidate = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if candidate.timestamp() < now_ts - 6 * 3600:
             candidate += datetime.timedelta(days=1)

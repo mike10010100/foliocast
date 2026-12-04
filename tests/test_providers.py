@@ -292,12 +292,17 @@ class TestGenericGTFSProvider(unittest.TestCase):
             estimate_departure_epoch("APPROACHING", "", dt.timestamp()), dt.timestamp()
         )
         self.assertGreater(
-            estimate_departure_epoch("", "08:30 AM", dt.timestamp()), dt.timestamp()
+            estimate_departure_epoch("", "08:30 AM", dt.timestamp(), tz=NY_TZ),
+            dt.timestamp(),
         )
-        self.assertIsNone(estimate_departure_epoch("", "", dt.timestamp()))
-        self.assertIsNotNone(estimate_departure_epoch("DUE", "", dt.timestamp()))
+        self.assertIsNone(estimate_departure_epoch("", "", dt.timestamp(), tz=NY_TZ))
         self.assertIsNotNone(
-            estimate_departure_epoch("2026-10-12 08:30:00", "", dt.timestamp())
+            estimate_departure_epoch("DUE", "", dt.timestamp(), tz=NY_TZ)
+        )
+        self.assertIsNotNone(
+            estimate_departure_epoch(
+                "2026-10-12 08:30:00", "", dt.timestamp(), tz=NY_TZ
+            )
         )
 
     def test_static_index_rt_protobuf_delay_before_lookback_and_errors(self):

@@ -7,6 +7,7 @@ import os
 import threading
 import time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import requests
 from geo import calculate_walk_minutes, pedestrian_distance
@@ -28,6 +29,7 @@ from providers.gtfs_generic import estimate_departure_epoch, format_clock
 
 load_dotenv_once()
 
+_NJT_TZ = ZoneInfo("America/New_York")
 NJ_RAIL_BOUNDS = (39.30, 41.35, -75.20, -73.85)
 
 # Curated major NJ Transit Rail stations (2-letter DepartureVision station codes).
@@ -185,11 +187,11 @@ def _normalize_rail_item(
     status = str(item.get("STATUS") or "").strip()
     sec_late = int(item.get("SEC_LATE") or 0)
 
-    epoch = estimate_departure_epoch(status, sched, now=now_ts)
+    epoch = estimate_departure_epoch(status, sched, now=now_ts, tz=_NJT_TZ)
     if epoch is not None and sec_late > 60:
         epoch += sec_late
     mins = max(0, int(round((epoch - now_ts) / 60.0))) if epoch is not None else None
-    clock_str = format_clock(epoch) if epoch is not None else sched
+    clock_str = format_clock(epoch, tz=_NJT_TZ) if epoch is not None else sched
     if mins is not None:
         eta_text = f"in {mins} mins ({clock_str})"
     else:
