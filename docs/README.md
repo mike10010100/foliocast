@@ -21,12 +21,14 @@ Welcome to the **FolioCast v2** technical documentation. This hub covers quick l
 ### "I just want to run the dashboard and see it working."
 1. Follow the **[Quick Start Guide](../README.md#quick-start--2-minutes)** to launch FolioCast via Docker Compose or Python.
 2. Open [`http://localhost:8000`](http://localhost:8000) in your web browser to view the live dashboard preview, Site/Feeds/Schedule editors, and fleet manager.
-3. Preview any built-in view at native Kindle PW5 landscape resolution: [`transit_bus`](http://localhost:8000/dashboards/transit_bus.png?kindle=pw5&rotate=0), [`transit_rail`](http://localhost:8000/dashboards/transit_rail.png?kindle=pw5&rotate=0), [`micromobility`](http://localhost:8000/dashboards/micromobility.png?kindle=pw5&rotate=0), or [`weather`](http://localhost:8000/dashboards/weather.png?kindle=pw5&rotate=0).
+3. Preview any built-in view at native Kindle PW5 landscape resolution: [`transit_bus`](http://localhost:8000/dashboards/transit_bus.png?kindle=pw5&rotate=0), [`transit_rail`](http://localhost:8000/dashboards/transit_rail.png?kindle=pw5&rotate=0), [`transit_path`](http://localhost:8000/dashboards/transit_path.png?kindle=pw5&rotate=0), [`micromobility`](http://localhost:8000/dashboards/micromobility.png?kindle=pw5&rotate=0), or [`weather`](http://localhost:8000/dashboards/weather.png?kindle=pw5&rotate=0).
 
 ### "I want to configure FolioCast for my city, transit agency, or smart home."
 1. Browse **[`config/examples/`](../config/examples/README.md)** for ready-to-copy packs:
    - `njt_bus_hoboken/` — NJ Transit Bus Route 126 + Citi Bike (Hoboken, NJ)
    - `njt_rail_hoboken/` — NJ Transit Rail DepartureVision (`transit_rail`)
+   - `path_hoboken/` — 5-tab Hoboken commuter pack (`BUS | RAIL | PATH | BIKES | WEATHER`)
+   - `nyc_mta_subway/` — Multi-division RT-only MTA Subway (`A/C/E` + `1/2/3`) + PATH + Citi Bike
    - `generic_gtfs_boston/` — Generic GTFS Static+RT (MBTA) + Generic GBFS (Bluebikes)
    - `zurich_metric/` — Metric European setup (`°C`, `km/h`, `Europe/Zurich`)
    - `home_assistant/` — Non-transit smart-home dashboard (`http_json` with `${HA_TOKEN}`)
@@ -54,10 +56,10 @@ Welcome to the **FolioCast v2** technical documentation. This hub covers quick l
 
 ## Key Concepts & Terminology
 
-- **Site vs. Feeds Separation**: `config/site.json` stores pure geographic identity (coordinates, city, units, timezone); `config/feeds.json` binds arbitrary feed IDs to pluggable providers (`gtfs`, `gbfs`, `open_meteo`, `njt_bus`, `njt_rail`, `citibike_nyc`, `http_json`, `static`, `system`).
+- **Site vs. Feeds Separation**: `config/site.json` stores pure geographic identity (coordinates, city, units, timezone); `config/feeds.json` binds arbitrary feed IDs to pluggable providers (`gtfs`, `gbfs`, `open_meteo`, `njt_bus`, `njt_rail`, `path_rail`, `citibike_nyc`, `http_json`, `static`, `system`).
 - **Typed `Observation[T]` Envelopes**: Every provider returns an `Observation` carrying `status` (`ok`, `stale`, `empty`, `error`), `as_of`, `source`, `is_live`, `is_mock`, and `error`, allowing widgets to render honest stale or outage cards without fabricating data.
 - **Demand-Driven `FeedManager`**: Only queries feeds referenced by the rendered dashboard (`DashboardSpec.referenced_feeds()`), and automatically invalidates cached provider state whenever `site.json` or `feeds.json` changes.
-- **Unified Declarative Views**: Built-in views (`transit_bus`, `transit_rail`, `micromobility`, `weather`) and custom `config/dashboards/*.json` layouts all render through the same rect-bound DSL (`server/dashboard_dsl.py`).
+- **Unified Declarative Views**: Built-in views (`transit_bus`, `transit_rail`, `transit_path`, `micromobility`, `weather`) and custom `config/dashboards/*.json` layouts all render through the same rect-bound DSL (`server/dashboard_dsl.py`).
 - **Dynamic Policy Touch Zones (`X-FolioCast-Policy` `v=2`)**: The server sends `views=<v1..v5>` (4 tabs by default, up to 5) inside the signed policy header so the Kindle client dynamically maps bottom-bar buttons without hardcoding view names.
 - **Conditional Polling (ETag 304)**: The Kindle sends `If-None-Match`; unchanged renders return `304 Not Modified` (still carrying frontlight, policy, action, and OTA headers) so the panel skips unnecessary e-ink refreshes.
 

@@ -99,6 +99,7 @@ FolioCast v2 cleanly separates physical location from data sources and standardi
   - **First-Party Examples**:
     - **`njt_bus` (`njt_bus.py`)**: NJ Transit Bus Route 126 example layering GTFS-BUS static+RT (via `GenericGTFSProvider`) → BUSDV2 JSON → public NJT GraphQL fallback, with dual-corridor Washington St / Clinton St auto-selection in Hoboken.
     - **`njt_rail` (`njt_rail.py`)**: NJ Transit Rail DepartureVision example (RAILDATA + public NJT GraphQL fallback) with train numbers, tracks, destinations, line names, and status badges (`BOARDING`, `DELAYED`, `ON TIME`, `CANCELLED`).
+    - **`path_rail` (`path_rail.py`)**: Live Port Authority RidePATH rapid-transit provider covering all 13 PATH stations grouped by direction (`To New York` / `To New Jersey`), zero API keys.
     - **`citibike_nyc` (`citibike_nyc.py`)**: Thin specialization of `GenericGBFSProvider` pointing at Citi Bike NYC/NJ GBFS with a bundled 2,519-station offline seed (`server/data/citibike_stations_seed.json`).
 - **Demand-Driven `FeedManager` (`server/feeds.py`)**:
   - Single lifecycle owner of all live cached `FeedProvider` instances, backed by hot-reloading `FeedConfigStore` (`config/feeds.json`).
@@ -121,6 +122,7 @@ All built-in views and custom JSON dashboards render through one shared rect-bou
 - **Built-In Semantic Views (`server/dashboards.py`)**:
   - `transit_bus` (Bus hero + nearby micromobility bar)
   - `transit_rail` (Full train/rail departure board)
+  - `transit_path` (Directional PATH rapid-transit board + nearby bikeshare strip)
   - `micromobility` (E-bike-prioritized bikeshare grid + compact transit strip)
   - `weather` (Current conditions + precip radar + 4-day forecast)
 - **Custom Dashboards (`config/dashboards/*.json`)**: Hot-reloaded on disk modification; deleted JSON files are automatically pruned on reload. See [`config/examples/`](../config/examples/README.md) for Boston, Zürich, and Home Assistant examples.

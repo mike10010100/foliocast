@@ -1,0 +1,34 @@
+{
+  "version": 2,
+  "feeds": {
+    "njt_bus": {
+      "type": "njt_bus",
+      "route": "126",
+      "title": "NJ Transit Bus 126",
+      "subtitle": "NYC Port Authority Corridor"
+    },
+    "njt_rail": {
+      "type": "njt_rail",
+      "stations": [{ "code": "HB", "name": "Hoboken Terminal" }],
+      "title": "NJ Transit Rail",
+      "subtitle": "Hoboken Terminal • DepartureVision"
+    },
+    "path_rail": {
+      "type": "path_rail",
+      "station": "HOB",
+      "title": "Hoboken PATH",
+      "subtitle": "Live Rapid Transit • RidePATH"
+    },
+    "citibike": {
+      "type": "citibike_nyc",
+      "max_stations": 6,
+      "max_walk_minutes": 15
+    },
+    "weather": {
+      "type": "open_meteo"
+    },
+    "system": {
+      "type": "system"
+    }
+  }
+}

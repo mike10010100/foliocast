@@ -1,0 +1,71 @@
+{
+  "version": 2,
+  "feeds": {
+    "mta_subway": {
+      "type": "gtfs",
+      "agency": "MTA Subway",
+      "mode": "subway",
+      "trip_updates_urls": [
+        "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-ace",
+        "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs"
+      ],
+      "routes": ["A", "C", "E", "1", "2", "3"],
+      "stops": [
+        {
+          "id": "A31N",
+          "ids": ["A31N", "132N"],
+          "name": "14th St • Uptown",
+          "subtitle": "8th Ave (A/C/E) & 7th Ave (1/2/3)",
+          "direction": "Uptown & Queens",
+          "walk_min": 3
+        },
+        {
+          "id": "A31S",
+          "ids": ["A31S", "132S"],
+          "name": "14th St • Downtown",
+          "subtitle": "8th Ave (A/C/E) & 7th Ave (1/2/3)",
+          "direction": "Downtown & Brooklyn",
+          "walk_min": 3
+        }
+      ],
+      "headsigns": {
+        "A02N": "Inwood - 207 St",
+        "A09N": "168 St - Wash Hts",
+        "A24N": "59 St - Columbus Cir",
+        "A55N": "Euclid Ave",
+        "A55S": "Euclid Ave",
+        "A65S": "Ozone Park - Lefferts",
+        "E01S": "World Trade Center",
+        "G05N": "Jamaica Center",
+        "H11S": "Far Rockaway",
+        "H15S": "Rockaway Park",
+        "101N": "Van Cortlandt Pk - 242 St",
+        "142S": "South Ferry",
+        "201N": "Wakefield - 241 St",
+        "247S": "Flatbush Ave - Brooklyn",
+        "301N": "Harlem - 148 St",
+        "257S": "New Lots Ave"
+      },
+      "title": "MTA Subway",
+      "subtitle": "14th St • Live GTFS-RT",
+      "limit": 6
+    },
+    "path_rail": {
+      "type": "path_rail",
+      "station": "14S",
+      "title": "14th St PATH",
+      "subtitle": "Live Rapid Transit • RidePATH"
+    },
+    "citibike": {
+      "type": "citibike_nyc",
+      "max_stations": 6,
+      "max_walk_minutes": 15
+    },
+    "weather": {
+      "type": "open_meteo"
+    },
+    "system": {
+      "type": "system"
+    }
+  }
+}

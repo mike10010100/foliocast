@@ -3,8 +3,8 @@
 import re
 from typing import Any
 
-# `token=<value>` in URLs, form bodies and requests' exception messages.
-_TOKEN_RE = re.compile(r"(?i)(token=)[^&\s'\"<>]+")
+# `token=<value>`, `key=<value>`, `api_key=<value>` in URLs, form bodies and requests' exception messages.
+_TOKEN_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])((?:token|api[_-]?key|key)=)[^&\s'\"<>]+")
 # C0 controls, DEL and C1 controls (incl. the ESC that starts ANSI sequences).
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 

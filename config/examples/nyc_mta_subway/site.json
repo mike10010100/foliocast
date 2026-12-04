@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "name": "14th St & 8th Ave",
+  "address": "14th St & 8th Ave, New York, NY",
+  "city": "New York",
+  "state": "NY",
+  "country": "US",
+  "latitude": 40.7399,
+  "longitude": -74.0022,
+  "units": "imperial",
+  "timezone": "America/New_York"
+}

@@ -5,15 +5,16 @@
 FolioCast separates **where you are** (`config/site.json`), **what data feeds you poll** (`config/feeds.json`), **when phases switch** (`config/schedule.json`), and **how dashboards lay out widgets** (`config/dashboards/*.json`). It works for **arbitrary transit agencies, cities, and smart-home setups worldwide**:
 
 - **Worldwide Generic Providers**:
-  - **GTFS Static + GTFS-Realtime (`gtfs`)**: Any transit agency publishing standard GTFS zips and protobuf `TripUpdates` / `VehiclePositions` feeds (with custom auth headers via `${ENV_VAR}`).
+  - **GTFS Static + GTFS-Realtime (`gtfs`)**: Any transit agency worldwide — supports static+RT hybrid, realtime-only multi-feed protobufs (`trip_updates_urls`, e.g. NYC MTA Subway `A/C/E` + `1/2/3`), `parent_station` child-platform expansion, multi-platform directional cards (`ids`), and `${ENV_VAR}` interpolation in headers and URLs.
   - **GBFS v2/v3 Micromobility (`gbfs`)**: Any bikeshare network publishing `gbfs.json` or station status/information feeds, with automatic proximity selection and e-bike priority sorting.
   - **Open-Meteo Weather (`open_meteo`)**: Imperial (`°F`, `mph`) or metric (`°C`, `km/h`) conditions, precipitation radar gauge, and 4-day outlook keyed to `site.json` coordinates & IANA timezone (zero API keys).
   - **Generic HTTP/JSON & Static Feeds (`http_json`, `static`, `system`)**: Bind arbitrary REST APIs (Home Assistant, IoT sensors, homelab metrics) to declarative KPI cards and entity lists.
 - **First-Party Example Providers & Config Packs ([`config/examples/`](config/examples/README.md))**:
   - **NJ Transit Bus (`njt_bus`)**: Route 126 Hoboken corridor (GTFS-BUS + BUSDV2 + public GraphQL fallback).
   - **NJ Transit Rail (`njt_rail`)**: DepartureVision train board (`transit_rail` view) with train numbers, track assignments, destinations, and live status badges.
+  - **PATH Rapid Transit (`path_rail`)**: Live keyless RidePATH arrivals (`transit_path` view) across all 13 PATH stations grouped by direction (`To New York` / `To New Jersey`).
   - **Citi Bike NYC/NJ (`citibike_nyc`)**: Built on `GenericGBFSProvider` with bundled 2,519-station offline seed.
-  - Plus ready-to-copy packs for **Boston (MBTA + Bluebikes)**, **Zürich (metric SBB/VBZ + PubliBike)**, and **Home Assistant**.
+  - Plus ready-to-copy packs for **NYC MTA Subway (`A/C/E` + `1/2/3` + PATH)**, **Hoboken 5-Tab (`BUS | RAIL | PATH | BIKES | WEATHER`)**, **Boston (MBTA + Bluebikes)**, **Zürich (metric SBB/VBZ + PubliBike)**, and **Home Assistant**.
 
 ---
 
@@ -63,7 +64,7 @@ python3 server/server.py
 Once started, open these URLs in your web browser:
 - **Live Web Dashboard, Site, Feeds, Fleet & Schedule Manager**: [`http://localhost:8000`](http://localhost:8000)
 - **Rendered Kindle PW5 E-Ink Image (Landscape)**: [`http://localhost:8000/dashboard.png?kindle=pw5&rotate=0`](http://localhost:8000/dashboard.png?kindle=pw5&rotate=0)
-- **Built-in Views**: [`transit_bus`](http://localhost:8000/dashboards/transit_bus.png?kindle=pw5&rotate=0), [`transit_rail`](http://localhost:8000/dashboards/transit_rail.png?kindle=pw5&rotate=0), [`micromobility`](http://localhost:8000/dashboards/micromobility.png?kindle=pw5&rotate=0), [`weather`](http://localhost:8000/dashboards/weather.png?kindle=pw5&rotate=0)
+- **Built-in Views**: [`transit_bus`](http://localhost:8000/dashboards/transit_bus.png?kindle=pw5&rotate=0), [`transit_rail`](http://localhost:8000/dashboards/transit_rail.png?kindle=pw5&rotate=0), [`transit_path`](http://localhost:8000/dashboards/transit_path.png?kindle=pw5&rotate=0), [`micromobility`](http://localhost:8000/dashboards/micromobility.png?kindle=pw5&rotate=0), [`weather`](http://localhost:8000/dashboards/weather.png?kindle=pw5&rotate=0)
 - **Health Check**: [`http://localhost:8000/healthz`](http://localhost:8000/healthz)
 
 ---
@@ -89,6 +90,7 @@ All built-in and custom views share one unified rect-bound declarative DSL (`ser
 
 - **`transit_bus`**: Live bus countdown hero with compact nearby micromobility strip.
 - **`transit_rail`**: Full train departure board with train numbers, track badges, destinations, and live status (`BOARDING`, `DELAYED`, `ON TIME`, `CANCELLED`).
+- **`transit_path`**: Directional PATH rapid-transit board (`To New York` / `To New Jersey`) using the rapid-transit/subway layout with nearby bikeshare strip.
 - **`micromobility`**: E-bike-prioritized nearby bikeshare grid with compact transit strip.
 - **`weather`**: Current conditions, feels-like/humidity/wind telemetry, precipitation radar gauge, and 4-day forecast (imperial or metric via `site.json`).
 - **Custom Dashboards (`config/dashboards/*.json`)**: Compose `vstack`, `hstack`, `box`, `header`, `transit_departures`, `micromobility`, `weather_hero`, `precip_card`, `weather_forecast`, `metric_card`, `entity_list`, `text_notice`, and `button_bar` widgets bound to any configured feed. Demand-driven fetching queries only feeds referenced by the rendered dashboard.
@@ -156,7 +158,7 @@ When running interactively on a Kindle Paperwhite, bottom-bar touch zones map dy
 FolioCast v2 splits configuration cleanly into three hot-reloading JSON files under `config/`:
 
 1. **`config/site.json`** (`version: 2`, template [`config/site.example.json`](config/site.example.json)): Pure geographic identity (`name`, `address`, `city`, `state`, `country`, `latitude`, `longitude`, `units`: `imperial`|`metric`, `timezone`: IANA zone). Overridable via `FOLIOCAST_SITE_*` env vars or `POST /api/site`.
-2. **`config/feeds.json`** (`version: 2`, template [`config/feeds.example.json`](config/feeds.example.json)): Feed registry mapping arbitrary IDs to `gtfs`, `gbfs`, `open_meteo`, `njt_bus`, `njt_rail`, `citibike_nyc`, `http_json`, `static`, or `system` providers. Editable live via `/api/feeds`.
+2. **`config/feeds.json`** (`version: 2`, template [`config/feeds.example.json`](config/feeds.example.json)): Feed registry mapping arbitrary IDs to `gtfs`, `gbfs`, `open_meteo`, `njt_bus`, `njt_rail`, `path_rail`, `citibike_nyc`, `http_json`, `static`, or `system` providers. Editable live via `/api/feeds`.
 3. **`config/schedule.json`** (`version: 2`, template [`config/schedule.example.json`](config/schedule.example.json)): Two-layer power and phase governor (`peak`, `offpeak`, `overnight` by default) controlling poll intervals, frontlight lighting, kernel suspend, button views (`views`), and wake views (`interaction_view`). Editable live via `/schedule`.
 
 See **[`config/examples/`](config/examples/README.md)** for ready-to-use packs covering Hoboken Bus, Hoboken Rail, Boston (MBTA + Bluebikes), Zürich (metric SBB/VBZ + PubliBike), and Home Assistant.
