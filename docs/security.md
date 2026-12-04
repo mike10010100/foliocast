@@ -146,7 +146,7 @@ All state-mutating and administrative endpoints require authentication: `GET`/`P
 - **Strict HTTP Method Semantics**: `/stop`, `/resume`, `/diag/request`, and `/diag/probe` reject `GET` with `405 Method Not Allowed`; `GET /mode` and `GET /action` are strictly read-only queries.
 - **Probe Quarantine**: Maintenance actions under `POST /action` are narrowed strictly to lifecycle controls (`restart`, `reboot`, `update`, `clear_backup`). Hardware probes (`probe-frontlight`, `probe-touch`, `probe-touch-raw`, `probe-rtc`, `probe-lipc`, `disable-ads`) are quarantined under `POST /diag/probe` (`X-FolioCast-Diag: probe:<name>`).
 - **Automatic Token Generation**: When `FOLIOCAST_CONTROL_TOKEN` is unset, `init_control_token()` generates a cryptographically random 128-bit hex token (`secrets.token_hex(16)`), saves it with `0600` permissions at `<CACHE_DIR>/control_token`, and prints it once at startup.
-- **Strict Body Limits & URL Validation**: POST handlers require `Content-Length` (`411` if missing) and enforce strict byte caps (`4 KiB` for commands, `64 KiB` for site/schedule/dashboards/logs/diagnostics, `256 KiB` for feeds, returning `413` on overflow). Feed URLs (`http_json`, `gtfs`, `gbfs`) are strictly restricted to `http://` and `https://` schemes at both config-save and fetch time; sensitive feed fields (`headers` containing `auth`/`token`/`key`, `password`, `secret`, `api_key`) are redacted in `GET /api/feeds`.
+- **Strict Body Limits & URL Validation**: POST handlers require `Content-Length` (`411` if missing) and enforce strict byte caps (`4 KiB` for commands, `64 KiB` for site/schedule/dashboards/logs/diagnostics, `256 KiB` for feeds, returning `413` on overflow). Feed URLs (`http_json`, `gtfs`, `gbfs`, `path_rail`) are strictly restricted to `http://` and `https://` schemes at both config-save and fetch time; sensitive feed fields (`headers` containing `auth`/`token`/`key`, `password`, `secret`, `api_key`) are redacted in `GET /api/feeds`.
 
 ### 5.2 Content Security Policy (CSP) & Web Sanitization
 - The Web UI (`server/web_ui.py`) emits a per-request nonce-based CSP along with clickjacking and MIME-sniffing protections:
@@ -155,7 +155,7 @@ All state-mutating and administrative endpoints require authentication: `GET`/`P
   X-Frame-Options: DENY
   X-Content-Type-Options: nosniff
   ```
-- Dynamic values are escaped with `html.escape`; incoming client logs and diagnostics are stripped of control characters and secrets via `server/logsafe.py`.
+- Dynamic values are escaped with `html.escape`; incoming client logs, diagnostics, and provider error messages strip control characters and redact `token=`, `key=`, and `api_key=` query parameters via `server/logsafe.py`.
 - The browser stores the control token in `localStorage` and sends it solely via `fetch()` headers (`X-FolioCast-Token`).
 
 ---
