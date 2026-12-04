@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.1] - 2026-12-04
+
+### Documentation
+
+- **README Landing Page Refresh & Anonymized PW5 Screenshots (`README.md`, `docs/images/*.png`, `scripts/generate_readme_screenshots.py`)**:
+  - Added centered README hero header with real CI/release/runtime badges, quick-jump links, a high-contrast hardware-framed Paperwhite 5 hero showcase, and a scannable capability table.
+  - Replaced the legacy ASCII dashboard sketch with a 2×2 visual gallery (`transit_rail`, `micromobility`, `weather`, and `mta_subway` custom pack) plus an expandable showcase covering `transit_path`, the `home_status` Home Assistant DSL pack, and the `v2.3.0` size-adaptive 2/4/6/12 dock card tiers.
+  - Added reproducible, strictly anonymized screenshot generator (`scripts/generate_readme_screenshots.py`) pinned to `config/*.example.json` and public landmark demo data.
+
+---
+
 ## [2.3.0] - 2026-12-04
 
 ### Changed
