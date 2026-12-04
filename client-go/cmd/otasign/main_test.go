@@ -103,8 +103,8 @@ func TestKeygenAndPubkey(t *testing.T) {
 func TestSignVerifyAndServerCert(t *testing.T) {
 	td := t.TempDir()
 	relKeyPath := filepath.Join(td, "release.key")
-	binPath := filepath.Join(td, "tracker-arm")
-	manPath := filepath.Join(td, "tracker-arm.manifest.json")
+	binPath := filepath.Join(td, "foliocast-arm")
+	manPath := filepath.Join(td, "foliocast-arm.manifest.json")
 	binData := []byte("fake-arm-binary-payload")
 	if err := os.WriteFile(binPath, binData, 0755); err != nil {
 		t.Fatal(err)

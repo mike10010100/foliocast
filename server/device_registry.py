@@ -1,54 +1,53 @@
-"""
-Device registry and state isolation for Transit Tracker.
+"""Fleet device registry and per-device command queue for FolioCast v2."""
 
-Maintains per-device telemetry, isolated action/diagnostic queues,
-and disk persistence for client logs and diagnostics dumps.
-"""
+from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 import threading
 import time
 from collections import deque
-from typing import Any, Optional
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
+MAX_REGISTERED_DEVICES = int(os.environ.get("FOLIOCAST_MAX_DEVICES", "64"))
+MAX_LOG_FILE_SIZE = 512 * 1024
+MAX_DIAG_FILE_SIZE = 512 * 1024
+
 
 def sanitize_client_id(client_id: Any) -> str:
-    """
-    Sanitizes a client ID string.
-    Allows only [a-zA-Z0-9_\\-], trims whitespace, truncates to 64 chars,
-    and falls back to 'default' if empty or invalid.
-    """
+    """Sanitizes client_id to [a-zA-Z0-9_-]{1,64}, falling back to 'default'."""
     if client_id is None:
         return "default"
-    s = str(client_id).strip()
-    cleaned = re.sub(r"[^a-zA-Z0-9_\-]", "", s)
-    if not cleaned:
-        return "default"
-    return cleaned[:64]
+    cleaned = re.sub(r"[^a-zA-Z0-9_\-]", "", str(client_id).strip())
+    return cleaned[:64] if cleaned else "default"
 
 
 class DeviceRecord:
-    """Represents a registered client device and its current state."""
+    """Single source of truth for one registered FolioCast e-ink device."""
 
     def __init__(
         self,
         client_id: str,
         remote_ip: str = "",
         last_seen: float = 0.0,
-        battery: Optional[float] = None,
-        charging: Optional[bool] = None,
+        battery: float | None = None,
+        charging: bool | None = None,
         client_mode: str = "",
         client_version: str = "",
         firmware_version: str = "",
+        panel_width: int = 0,
+        panel_height: int = 0,
         pending_action: str = "",
         pending_diag: str = "",
         target_mode: str = "",
-        recent_logs: Optional[deque] = None,
+        stopped: bool = False,
+        recent_logs: deque[str] | None = None,
         last_diagnostics_text: str = "",
+        last_diagnostics_data: dict[str, Any] | None = None,
         last_diagnostics_time: float = 0.0,
     ) -> None:
         self.client_id = sanitize_client_id(client_id)
@@ -59,272 +58,295 @@ class DeviceRecord:
         self.client_mode = client_mode
         self.client_version = client_version
         self.firmware_version = firmware_version
+        self.panel_width = int(panel_width)
+        self.panel_height = int(panel_height)
         self.pending_action = pending_action
         self.pending_diag = pending_diag
         self.target_mode = target_mode
-        self.recent_logs = recent_logs if recent_logs is not None else deque(maxlen=200)
+        self.stopped = bool(stopped)
+        self.recent_logs: deque[str] = (
+            recent_logs if recent_logs is not None else deque(maxlen=200)
+        )
         self.last_diagnostics_text = last_diagnostics_text
+        self.last_diagnostics_data: dict[str, Any] = dict(last_diagnostics_data or {})
         self.last_diagnostics_time = float(last_diagnostics_time)
 
     def is_online(self, poll_interval: float = 60.0) -> bool:
-        """
-        Determines whether the device is considered online based on its
-        last_seen timestamp and expected poll interval.
-        """
         if self.last_seen <= 0.0:
             return False
         cutoff = max(120.0, 2.5 * float(poll_interval))
         return (time.time() - self.last_seen) < cutoff
 
     def to_dict(self, poll_interval: float = 60.0) -> dict[str, Any]:
-        """Serializes device record to dictionary for API and Web UI."""
         online = self.is_online(poll_interval=poll_interval)
         return {
             "client_id": self.client_id,
             "remote_ip": self.remote_ip,
-            "ip": self.remote_ip,
             "last_seen": self.last_seen,
             "battery": self.battery,
             "charging": self.charging,
             "client_mode": self.client_mode,
             "client_version": self.client_version,
             "firmware_version": self.firmware_version,
+            "panel_width": self.panel_width,
+            "panel_height": self.panel_height,
             "pending_action": self.pending_action,
             "pending_diag": self.pending_diag,
             "target_mode": self.target_mode,
+            "stopped": self.stopped,
             "recent_logs": list(self.recent_logs),
             "last_diagnostics_text": self.last_diagnostics_text,
+            "last_diagnostics_data": self.last_diagnostics_data,
             "last_diagnostics_time": self.last_diagnostics_time,
-            "is_online": online,
             "online": online,
             "status": "online" if online else "offline",
         }
 
 
-MAX_REGISTERED_DEVICES = int(os.environ.get("TRACKER_MAX_DEVICES", "64"))
-MAX_LOG_FILE_SIZE = 512 * 1024  # 512 KB
-MAX_DIAG_FILE_SIZE = 512 * 1024  # 512 KB
-
-
 class DeviceRegistry:
-    """Thread-safe per-device registry and queue manager."""
+    """Thread-safe fleet registry and per-device command queue manager."""
 
-    def __init__(self, max_devices: int = MAX_REGISTERED_DEVICES) -> None:
+    def __init__(
+        self,
+        max_devices: int = MAX_REGISTERED_DEVICES,
+        default_mode: str = "",
+    ) -> None:
         self._lock = threading.RLock()
         self._devices: dict[str, DeviceRecord] = {}
         self.max_devices = max(1, max_devices)
+        self.default_target_mode = default_mode
+        self.global_stopped = False
 
-    def _evict_one_locked(self) -> None:
-        """Evicts the oldest offline device or oldest seen non-default device to bound memory."""
-        offline_devs = [
+    def _evict_one_locked(self, poll_interval: float = 60.0) -> None:
+        offline = [
             d
             for d in self._devices.values()
-            if d.client_id != "default" and not d.is_online()
+            if d.client_id != "default" and not d.is_online(poll_interval)
         ]
-        if offline_devs:
-            evict = min(offline_devs, key=lambda d: d.last_seen)
+        pool = offline or [
+            d for d in self._devices.values() if d.client_id != "default"
+        ]
+        if pool:
+            evict = min(pool, key=lambda d: d.last_seen)
             del self._devices[evict.client_id]
             logger.info(
-                "Evicted offline device %s from registry (limit %d reached)",
-                evict.client_id,
-                self.max_devices,
-            )
-            return
-
-        non_defaults = [d for d in self._devices.values() if d.client_id != "default"]
-        if non_defaults:
-            evict = min(non_defaults, key=lambda d: d.last_seen)
-            del self._devices[evict.client_id]
-            logger.info(
-                "Evicted oldest device %s from registry (limit %d reached)",
-                evict.client_id,
-                self.max_devices,
+                "Evicted device %s (limit %d)", evict.client_id, self.max_devices
             )
 
-    def get_or_register(self, client_id: str, remote_ip: str = "") -> DeviceRecord:
-        """
-        Retrieves an existing device record or automatically registers a new one.
-        Updates remote_ip if provided.
-        """
+    def get_or_register(
+        self,
+        client_id: str,
+        remote_ip: str = "",
+        poll_interval: float = 60.0,
+    ) -> DeviceRecord:
         safe_id = sanitize_client_id(client_id)
         with self._lock:
             if safe_id not in self._devices:
                 if len(self._devices) >= self.max_devices:
-                    self._evict_one_locked()
+                    self._evict_one_locked(poll_interval=poll_interval)
                 self._devices[safe_id] = DeviceRecord(
                     client_id=safe_id,
                     remote_ip=remote_ip,
-                    last_seen=0.0,
+                    target_mode=self.default_target_mode,
                 )
             elif remote_ip:
                 self._devices[safe_id].remote_ip = remote_ip
             return self._devices[safe_id]
 
-    def get_device(self, client_id: str) -> Optional[DeviceRecord]:
-        """Returns the device record for client_id if registered, else None."""
+    def get_device(self, client_id: str) -> DeviceRecord | None:
         safe_id = sanitize_client_id(client_id)
         with self._lock:
             return self._devices.get(safe_id)
+
+    def is_stopped(self, client_id: str) -> bool:
+        with self._lock:
+            if self.global_stopped:
+                return True
+            rec = self._devices.get(sanitize_client_id(client_id))
+            return bool(rec and rec.stopped)
+
+    def set_stopped(self, client_id_or_all: str, stopped: bool) -> None:
+        with self._lock:
+            target = (client_id_or_all or "").strip()
+            if not target or target.lower() == "all":
+                self.global_stopped = stopped
+                for rec in self._devices.values():
+                    rec.stopped = stopped
+            else:
+                rec = self.get_or_register(target)
+                rec.stopped = stopped
 
     def update_telemetry(
         self,
         client_id: str,
         remote_ip: str = "",
-        battery: Optional[float] = None,
-        charging: Optional[bool] = None,
+        battery: float | None = None,
+        charging: bool | str | None = None,
         client_mode: str = "",
         client_version: str = "",
         firmware_version: str = "",
+        panel_width: int = 0,
+        panel_height: int = 0,
+        poll_interval: float = 60.0,
     ) -> DeviceRecord:
-        """
-        Updates last_seen timestamp and reported telemetry fields for a device.
-        """
         safe_id = sanitize_client_id(client_id)
         with self._lock:
-            record = self.get_or_register(safe_id, remote_ip=remote_ip)
-            record.last_seen = time.time()
+            rec = self.get_or_register(
+                safe_id, remote_ip=remote_ip, poll_interval=poll_interval
+            )
+            rec.last_seen = time.time()
             if remote_ip:
-                record.remote_ip = remote_ip
+                rec.remote_ip = remote_ip
             if battery is not None:
                 try:
-                    record.battery = float(battery)
+                    rec.battery = float(battery)
                 except (ValueError, TypeError):
                     pass
             if charging is not None:
                 if isinstance(charging, str):
-                    record.charging = charging.lower() in ("1", "true", "yes")
+                    rec.charging = charging.lower() in ("1", "true", "yes")
                 else:
-                    record.charging = bool(charging)
+                    rec.charging = bool(charging)
             if client_mode:
-                record.client_mode = client_mode
+                rec.client_mode = client_mode
             if client_version:
-                record.client_version = client_version
+                rec.client_version = client_version
             if firmware_version:
-                record.firmware_version = firmware_version
-            return record
+                rec.firmware_version = firmware_version
+            if panel_width > 0:
+                rec.panel_width = int(panel_width)
+            if panel_height > 0:
+                rec.panel_height = int(panel_height)
+            return rec
 
-    def pop_action(self, client_id: str) -> str:
-        """
-        Returns and clears pending action for a specific client.
-        Does not affect other devices' queues.
-        """
-        safe_id = sanitize_client_id(client_id)
-        with self._lock:
-            record = self._devices.get(safe_id)
-            if record is None:
-                return ""
-            action = record.pending_action
-            record.pending_action = ""
-            return action
-
-    def pop_diag(self, client_id: str) -> str:
-        """
-        Returns and clears pending diagnostic request for a specific client.
-        Does not affect other devices' queues.
-        """
-        safe_id = sanitize_client_id(client_id)
-        with self._lock:
-            record = self._devices.get(safe_id)
-            if record is None:
-                return ""
-            diag = record.pending_diag
-            record.pending_diag = ""
-            return diag
+    def _targets_locked(self, client_id_or_all: str) -> list[DeviceRecord]:
+        target = (client_id_or_all or "").strip()
+        if not target or target.lower() == "all":
+            if not self._devices:
+                return [self.get_or_register("default")]
+            return list(self._devices.values())
+        return [self.get_or_register(target)]
 
     def set_action(self, client_id_or_all: str, action: str) -> None:
-        """
-        Sets pending action for a specific client, or broadcasts to all registered devices
-        if client_id_or_all is 'all' or empty.
-        """
         with self._lock:
-            target = (client_id_or_all or "").strip()
-            if not target or target.lower() == "all":
-                if not self._devices:
-                    rec = self.get_or_register("default")
-                    rec.pending_action = action
-                else:
-                    for rec in self._devices.values():
-                        rec.pending_action = action
-            else:
-                rec = self.get_or_register(target)
+            for rec in self._targets_locked(client_id_or_all):
                 rec.pending_action = action
 
-    def set_diag(self, client_id_or_all: str, diag_mode: str) -> None:
-        """
-        Sets pending diagnostic request for a specific client, or broadcasts to all
-        registered devices if client_id_or_all is 'all' or empty.
-        """
+    def pop_action(self, client_id: str) -> str:
+        safe_id = sanitize_client_id(client_id)
         with self._lock:
-            target = (client_id_or_all or "").strip()
-            if not target or target.lower() == "all":
-                if not self._devices:
-                    rec = self.get_or_register("default")
-                    rec.pending_diag = diag_mode
-                else:
-                    for rec in self._devices.values():
-                        rec.pending_diag = diag_mode
-            else:
-                rec = self.get_or_register(target)
+            rec = self._devices.get(safe_id)
+            if rec is None:
+                return ""
+            action = rec.pending_action
+            rec.pending_action = ""
+            return action
+
+    def set_diag(self, client_id_or_all: str, diag_mode: str) -> None:
+        with self._lock:
+            for rec in self._targets_locked(client_id_or_all):
                 rec.pending_diag = diag_mode
 
+    def pop_diag(self, client_id: str) -> str:
+        safe_id = sanitize_client_id(client_id)
+        with self._lock:
+            rec = self._devices.get(safe_id)
+            if rec is None:
+                return ""
+            diag = rec.pending_diag
+            rec.pending_diag = ""
+            return diag
+
     def set_mode(self, client_id_or_all: str, mode: str) -> None:
-        """
-        Sets target run mode for a specific client, or broadcasts to all
-        registered devices if client_id_or_all is 'all' or empty.
-        """
         with self._lock:
             target = (client_id_or_all or "").strip()
             if not target or target.lower() == "all":
-                if not self._devices:
-                    rec = self.get_or_register("default")
-                    rec.target_mode = mode
-                else:
-                    for rec in self._devices.values():
-                        rec.target_mode = mode
-            else:
-                rec = self.get_or_register(target)
+                self.default_target_mode = mode
+            for rec in self._targets_locked(client_id_or_all):
                 rec.target_mode = mode
 
-    def save_diagnostics(self, client_id: str, text: str, cache_dir: str) -> None:
-        """
-        Updates device diagnostic text in memory and writes to disk at:
-        os.path.join(cache_dir, "devices", safe_id, "diagnostics.txt")
-        """
+    def get_pending_mode(self, client_id_or_all: str) -> str:
+        with self._lock:
+            target = (client_id_or_all or "").strip()
+            if not target or target.lower() == "all":
+                return self.default_target_mode
+            rec = self._devices.get(sanitize_client_id(target))
+            return rec.target_mode if rec else ""
+
+    def get_pending_action(self, client_id_or_all: str) -> str:
+        with self._lock:
+            target = (client_id_or_all or "").strip()
+            if not target or target.lower() == "all":
+                for d in self._devices.values():
+                    if d.pending_action:
+                        return d.pending_action
+                return ""
+            rec = self._devices.get(sanitize_client_id(target))
+            return rec.pending_action if rec else ""
+
+    def save_diagnostics(
+        self,
+        client_id: str,
+        text: str,
+        cache_dir: str,
+        structured: dict[str, Any] | None = None,
+    ) -> None:
         safe_id = sanitize_client_id(client_id)
-        bounded_text = (
-            text[:MAX_DIAG_FILE_SIZE] if len(text) > MAX_DIAG_FILE_SIZE else text
-        )
+        bounded = text[:MAX_DIAG_FILE_SIZE]
         now = time.time()
         with self._lock:
-            record = self.get_or_register(safe_id)
-            record.last_diagnostics_text = bounded_text
-            record.last_diagnostics_time = now
-
+            rec = self.get_or_register(safe_id)
+            rec.last_diagnostics_text = bounded
+            rec.last_diagnostics_data = dict(structured or {})
+            rec.last_diagnostics_time = now
             try:
                 dev_dir = os.path.join(cache_dir, "devices", safe_id)
                 os.makedirs(dev_dir, exist_ok=True)
-                diag_path = os.path.join(dev_dir, "diagnostics.txt")
-                with open(diag_path, "w", encoding="utf-8") as f:
-                    f.write(bounded_text)
+                with open(
+                    os.path.join(dev_dir, "diagnostics.txt"), "w", encoding="utf-8"
+                ) as f:
+                    f.write(bounded)
+                if structured:
+                    with open(
+                        os.path.join(dev_dir, "diagnostics.json"), "w", encoding="utf-8"
+                    ) as f:
+                        json.dump(structured, f, indent=2)
             except OSError as e:
-                logger.warning("Failed to save diagnostics file for %s: %s", safe_id, e)
+                logger.warning("Failed to save diagnostics for %s: %s", safe_id, e)
+
+    def get_latest_diagnostics(
+        self, client_id: str = ""
+    ) -> tuple[str, dict[str, Any], float]:
+        with self._lock:
+            target = client_id.strip()
+            if target and target.lower() != "all":
+                rec = self._devices.get(sanitize_client_id(target))
+                if rec and rec.last_diagnostics_text:
+                    return (
+                        rec.last_diagnostics_text,
+                        dict(rec.last_diagnostics_data),
+                        rec.last_diagnostics_time,
+                    )
+                return "", {}, 0.0
+            with_diag = [d for d in self._devices.values() if d.last_diagnostics_text]
+            if not with_diag:
+                return "", {}, 0.0
+            latest = max(with_diag, key=lambda d: d.last_diagnostics_time)
+            return (
+                latest.last_diagnostics_text,
+                dict(latest.last_diagnostics_data),
+                latest.last_diagnostics_time,
+            )
 
     def append_log(self, client_id: str, text: str, cache_dir: str) -> None:
-        """
-        Appends log text to device recent_logs deque in memory and writes to disk at:
-        os.path.join(cache_dir, "devices", safe_id, "client.log")
-        """
         safe_id = sanitize_client_id(client_id)
-        bounded_text = text[:65536] if len(text) > 65536 else text
+        bounded = text[:65536]
         with self._lock:
-            record = self.get_or_register(safe_id)
-            record.last_seen = time.time()
-            lines = bounded_text.splitlines()
-            if not lines and bounded_text:
-                lines = [bounded_text]
+            rec = self.get_or_register(safe_id)
+            rec.last_seen = time.time()
+            lines = bounded.splitlines() or ([bounded] if bounded else [])
             for line in lines:
-                record.recent_logs.append(line)
-
+                rec.recent_logs.append(line)
             try:
                 dev_dir = os.path.join(cache_dir, "devices", safe_id)
                 os.makedirs(dev_dir, exist_ok=True)
@@ -333,47 +355,38 @@ class DeviceRegistry:
                     os.path.isfile(log_path)
                     and os.path.getsize(log_path) > MAX_LOG_FILE_SIZE
                 ):
-                    try:
-                        keep_bytes = MAX_LOG_FILE_SIZE // 2
-                        with open(log_path, "rb") as f:
-                            f.seek(-keep_bytes, os.SEEK_END)
-                            tail = f.read()
-                        nl = tail.find(b"\n")
-                        if nl != -1:
-                            tail = tail[nl + 1 :]
-                        with open(log_path, "wb") as f:
-                            f.write(tail)
-                    except OSError:
-                        pass
+                    keep = MAX_LOG_FILE_SIZE // 2
+                    with open(log_path, "rb") as f:
+                        f.seek(-keep, os.SEEK_END)
+                        tail = f.read()
+                    nl = tail.find(b"\n")
+                    if nl != -1:
+                        tail = tail[nl + 1 :]
+                    with open(log_path, "wb") as f:
+                        f.write(tail)
                 with open(log_path, "a", encoding="utf-8") as f:
-                    if bounded_text.endswith("\n"):
-                        f.write(bounded_text)
-                    else:
-                        f.write(bounded_text + "\n")
+                    f.write(bounded if bounded.endswith("\n") else bounded + "\n")
             except OSError as e:
-                logger.warning("Failed to append log file for %s: %s", safe_id, e)
+                logger.warning("Failed to append log for %s: %s", safe_id, e)
 
     def list_devices(self) -> list[DeviceRecord]:
-        """
-        Returns list of registered devices sorted by last_seen descending.
-        """
         with self._lock:
             return sorted(
                 self._devices.values(), key=lambda d: d.last_seen, reverse=True
             )
 
     def clear(self) -> None:
-        """Clears all registered devices."""
         with self._lock:
             self._devices.clear()
+            self.global_stopped = False
+            self.default_target_mode = ""
 
 
-_global_registry: Optional[DeviceRegistry] = None
+_global_registry: DeviceRegistry | None = None
 _registry_lock = threading.Lock()
 
 
 def get_device_registry() -> DeviceRegistry:
-    """Returns the singleton DeviceRegistry instance."""
     global _global_registry
     if _global_registry is None:
         with _registry_lock:
@@ -383,7 +396,6 @@ def get_device_registry() -> DeviceRegistry:
 
 
 def reset_device_registry() -> DeviceRegistry:
-    """Resets the singleton DeviceRegistry instance for testing."""
     global _global_registry
     with _registry_lock:
         _global_registry = DeviceRegistry()

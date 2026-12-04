@@ -1,0 +1,81 @@
+{
+  "id": "home_status",
+  "title": "Home Assistant Status",
+  "button_label": "HOME",
+  "description": "Non-transit Home Assistant KPI cards and entity states",
+  "version": 2,
+  "layout": {
+    "type": "vstack",
+    "padding_x": 20,
+    "padding_y": 8,
+    "gap": 10,
+    "children": [
+      {
+        "type": "header",
+        "badge": "HOME",
+        "title": "{site.name}",
+        "subtitle": "{site.region} • Smart Home Status",
+        "height": 60
+      },
+      {
+        "type": "hstack",
+        "flex": 1.4,
+        "gap": 12,
+        "children": [
+          {
+            "type": "metric_card",
+            "title": "LIVING ROOM",
+            "feed": "ha_living_room",
+            "path": "state",
+            "unit": "°F",
+            "subtitle": "Indoor Temperature",
+            "badge": "SENSOR",
+            "flex": 1.0
+          },
+          {
+            "type": "metric_card",
+            "title": "OUTSIDE",
+            "feed": "weather",
+            "path": "temp",
+            "unit": "°",
+            "subtitle": "Open-Meteo Local",
+            "badge": "WEATHER",
+            "flex": 1.0
+          },
+          {
+            "type": "metric_card",
+            "title": "KINDLE BATTERY",
+            "source": "battery",
+            "unit": "%",
+            "subtitle": "Wall Display Power",
+            "badge": "DEVICE",
+            "flex": 1.0
+          }
+        ]
+      },
+      {
+        "type": "entity_list",
+        "title": "HOME ENTITIES",
+        "flex": 1.6,
+        "entities": [
+          {
+            "name": "Front Door",
+            "subtitle": "Entryway contact sensor",
+            "feed": "ha_front_door",
+            "path": "state"
+          },
+          {
+            "name": "HVAC Mode",
+            "subtitle": "Main floor thermostat",
+            "feed": "ha_thermostat",
+            "path": "state"
+          }
+        ]
+      },
+      {
+        "type": "button_bar",
+        "height": 42
+      }
+    ]
+  }
+}

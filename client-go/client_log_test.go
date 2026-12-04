@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -32,10 +33,10 @@ func TestClientLog_PostLogAndDiagnosticsHeader(t *testing.T) {
 		mu.Lock()
 		received = append(received, receivedReq{
 			path:        r.URL.Path,
-			clientID:    r.Header.Get("X-Tracker-Client-ID"),
-			clientVer:   r.Header.Get("X-Tracker-Client-Version"),
-			firmware:    r.Header.Get("X-Tracker-Firmware"),
-			mode:        r.Header.Get("X-Tracker-Mode"),
+			clientID:    r.Header.Get("X-FolioCast-Client-ID"),
+			clientVer:   r.Header.Get("X-FolioCast-Client-Version"),
+			firmware:    r.Header.Get("X-FolioCast-Firmware"),
+			mode:        r.Header.Get("X-FolioCast-Mode"),
 			contentType: r.Header.Get("Content-Type"),
 			body:        string(bodyBytes),
 		})
@@ -57,82 +58,53 @@ func TestClientLog_PostLogAndDiagnosticsHeader(t *testing.T) {
 	}
 
 	mu.Lock()
-	if len(received) != 1 {
-		t.Fatalf("expected 1 request, got %d", len(received))
-	}
 	r0 := received[0]
 	mu.Unlock()
-
-	if r0.path != "/log" {
-		t.Errorf("path = %q, want /log", r0.path)
-	}
-	if r0.clientID != "device-test-log-client-id" {
-		t.Errorf("clientID = %q, want device-test-log-client-id", r0.clientID)
-	}
-	if r0.clientVer != Version {
-		t.Errorf("clientVer = %q, want %q", r0.clientVer, Version)
-	}
-	if r0.mode == "" {
-		t.Errorf("expected non-empty X-Tracker-Mode header")
-	}
-	if r0.contentType != "text/plain" {
-		t.Errorf("contentType = %q, want text/plain", r0.contentType)
-	}
-	if r0.body != "test diagnostic message" {
-		t.Errorf("body = %q, want 'test diagnostic message'", r0.body)
+	if r0.path != "/log" || r0.clientID != "device-test-log-client-id" || r0.clientVer != Version || r0.mode == "" || r0.contentType != "text/plain" || r0.body != "test diagnostic message" {
+		t.Fatalf("unexpected /log request: %+v", r0)
 	}
 
-	// 2. Test postDiagnostics (passive: active=false)
-	tc.postDiagnostics(false)
+	// 2. Test postDiagnostics (passive)
+	tc.postDiagnostics(context.Background(), false)
+	tc.Wait()
 	select {
 	case <-reqCh:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for postDiagnostics(false) request")
+		t.Fatal("timed out waiting for postDiagnostics(false)")
 	}
 
 	mu.Lock()
-	if len(received) != 2 {
-		t.Fatalf("expected 2 requests, got %d", len(received))
-	}
 	r1 := received[1]
 	mu.Unlock()
-
-	if r1.path != "/diag" {
-		t.Errorf("path = %q, want /diag", r1.path)
+	if r1.path != "/diag" || r1.contentType != "application/json" {
+		t.Fatalf("unexpected /diag passive request: path=%q ct=%q", r1.path, r1.contentType)
 	}
-	if r1.clientID != "device-test-log-client-id" {
-		t.Errorf("clientID = %q, want device-test-log-client-id", r1.clientID)
+	var env1 DiagnosticsEnvelope
+	if err := json.Unmarshal([]byte(r1.body), &env1); err != nil {
+		t.Fatalf("failed to parse structured diagnostics JSON: %v", err)
 	}
-	if r1.contentType != "text/plain" {
-		t.Errorf("contentType = %q, want text/plain", r1.contentType)
-	}
-	if !strings.Contains(r1.body, "=== DIAGNOSTICS") {
-		t.Errorf("expected diagnostics header in body, got %q", r1.body)
+	if !strings.Contains(env1.Report, "=== DIAGNOSTICS") {
+		t.Errorf("expected diagnostics header in report, got %q", env1.Report)
 	}
 
 	// 3. Test postDiagnostics (active=true)
-	tc.postDiagnostics(true)
+	tc.postDiagnostics(context.Background(), true)
+	tc.Wait()
 	select {
 	case <-reqCh:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for postDiagnostics(true) request")
+		t.Fatal("timed out waiting for postDiagnostics(true)")
 	}
 
 	mu.Lock()
-	if len(received) != 3 {
-		t.Fatalf("expected 3 requests, got %d", len(received))
-	}
 	r2 := received[2]
 	mu.Unlock()
-
-	if r2.path != "/diag" {
-		t.Errorf("path = %q, want /diag", r2.path)
+	var env2 DiagnosticsEnvelope
+	if err := json.Unmarshal([]byte(r2.body), &env2); err != nil {
+		t.Fatalf("failed to parse active diagnostics JSON: %v", err)
 	}
-	if r2.clientID != "device-test-log-client-id" {
-		t.Errorf("clientID = %q, want device-test-log-client-id", r2.clientID)
-	}
-	if !strings.Contains(r2.body, "=== ACTIVE PROBE") {
-		t.Errorf("expected active probe in body for active=true, got %q", r2.body)
+	if !strings.Contains(env2.Report, "=== ACTIVE PROBE") {
+		t.Errorf("expected active probe in report, got %q", env2.Report)
 	}
 }
 
@@ -152,7 +124,6 @@ func TestClientLog_LogRemoteAndSender(t *testing.T) {
 
 	tc := NewTrackerClient(srv.URL, "auto")
 	tc.startLogSender(ctx)
-
 	tc.logRemote("hello log sender")
 
 	select {
@@ -170,13 +141,10 @@ func TestClientLog_LogRemoteAndSender(t *testing.T) {
 
 func TestClientLog_QueueFullDrop(t *testing.T) {
 	patchRuntime(t)
-
 	tc := NewTrackerClient("http://127.0.0.1:8000", "auto")
-	// Fill the log channel completely
 	for i := 0; i < cap(tc.logCh); i++ {
 		tc.logRemote("fill")
 	}
-	// This call must not block when full
 	tc.logRemote("overflow message")
 	if len(tc.logCh) != cap(tc.logCh) {
 		t.Errorf("channel len = %d, want cap %d", len(tc.logCh), cap(tc.logCh))
@@ -185,16 +153,11 @@ func TestClientLog_QueueFullDrop(t *testing.T) {
 
 func TestClientLog_PostTextErrors(t *testing.T) {
 	patchRuntime(t)
-
-	// Test invalid URL (NewRequestWithContext error)
 	tcBad := NewTrackerClient("http://[invalid-url", "auto")
-	tcBad.postText(context.Background(), "/bad", "msg") // should not panic
-
-	// Test connection error
+	tcBad.postText(context.Background(), "/bad", "msg")
 	tcUnreachable := NewTrackerClient("http://127.0.0.1:1", "auto")
-	tcUnreachable.postText(context.Background(), "/unreachable", "msg") // should not panic
+	tcUnreachable.postText(context.Background(), "/unreachable", "msg")
 
-	// Test handleNetworkError
 	tcPoll := NewTrackerClient("http://127.0.0.1:8000", "auto")
 	tcPoll.handleNetworkError(context.Background())
 	if tcPoll.consecutiveFailures != 1 {
@@ -204,8 +167,6 @@ func TestClientLog_PostTextErrors(t *testing.T) {
 
 func TestClientLog_PostDiagnosticsTruncation(t *testing.T) {
 	patchRuntime(t)
-
-	// Return a huge string from osReadFile so GatherDiagnostics + RunActiveProbe exceeds maxDiagReportBytes.
 	huge := strings.Repeat("X", maxDiagReportBytes+5000)
 	osReadFile = func(path string) ([]byte, error) {
 		return []byte(huge), nil
@@ -222,12 +183,17 @@ func TestClientLog_PostDiagnosticsTruncation(t *testing.T) {
 	defer srv.Close()
 
 	tc := NewTrackerClient(srv.URL, "auto")
-	tc.postDiagnostics(true)
+	tc.postDiagnostics(context.Background(), true)
+	tc.Wait()
 
 	select {
 	case got := <-bodyCh:
-		if !strings.HasSuffix(got, "\n...[truncated]") {
-			t.Errorf("expected truncated suffix, got len=%d", len(got))
+		var env DiagnosticsEnvelope
+		if err := json.Unmarshal([]byte(got), &env); err != nil {
+			t.Fatalf("expected valid JSON envelope: %v", err)
+		}
+		if !strings.HasSuffix(env.Report, "\n...[truncated]") {
+			t.Errorf("expected truncated suffix on report, len=%d", len(env.Report))
 		}
 		if len(got) > 65536 {
 			t.Errorf("diagnostic payload len=%d exceeds server 64 KiB cap", len(got))

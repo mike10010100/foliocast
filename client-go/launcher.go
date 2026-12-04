@@ -18,8 +18,7 @@ const (
 )
 
 func isLauncherMarkerPresent(data []byte) bool {
-	s := string(data)
-	return strings.Contains(s, LauncherMarkerLine) || strings.Contains(s, "# Name: Transit Tracker")
+	return strings.Contains(string(data), LauncherMarkerLine)
 }
 
 // resolveLauncherPath scans args for -launcher or -launcher=, defaulting to DefaultLauncherPath.

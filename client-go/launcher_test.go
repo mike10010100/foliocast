@@ -68,7 +68,7 @@ func TestResolveLauncherPath(t *testing.T) {
 func TestSelfUpdateLauncher(t *testing.T) {
 	patchRuntime(t)
 	td := t.TempDir()
-	target := filepath.Join(td, "TransitTracker.sh")
+	target := filepath.Join(td, "FolioCast.sh")
 
 	// 1. File does not exist -> no-op, returns nil
 	if err := selfUpdateLauncher(target); err != nil {
@@ -110,21 +110,19 @@ func TestSelfUpdateLauncher(t *testing.T) {
 		t.Fatal("updated script must match embedded launcher")
 	}
 
-	// 3b. File exists with legacy marker -> successfully updated to FolioCast
+	// 3b. Legacy marker is no longer overwritten (clean v2 boundary)
 	legacyScript := "# Name: Transit Tracker\n# Old legacy script\n"
 	if err := os.WriteFile(target, []byte(legacyScript), 0755); err != nil {
 		t.Fatal(err)
 	}
 	if err := selfUpdateLauncher(target); err != nil {
-		t.Fatalf("expected update of legacy launcher to succeed, got %v", err)
+		t.Fatalf("unexpected error on non-v2 script: %v", err)
 	}
-	updatedLegacy, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatal(err)
+	afterLegacy, _ := os.ReadFile(target)
+	if string(afterLegacy) != legacyScript {
+		t.Fatal("non-FolioCast script must not be modified")
 	}
-	if !strings.Contains(string(updatedLegacy), LauncherMarkerLine) {
-		t.Fatal("updated legacy script must contain new FolioCast marker line")
-	}
+	_ = os.WriteFile(target, embeddedLauncher, 0755)
 
 	// 4. File already identical -> no-op
 	if err := selfUpdateLauncher(target); err != nil {

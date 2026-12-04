@@ -23,7 +23,7 @@ var (
 	// ErrEmptyServerURL indicates an empty server URL was supplied for persistence.
 	ErrEmptyServerURL = errors.New("empty server url")
 	// ErrServerNotFound indicates neither UDP broadcast nor subnet sweep located a server.
-	ErrServerNotFound = errors.New("auto-discovery could not locate bus tracker server")
+	ErrServerNotFound = errors.New("auto-discovery could not locate FolioCast server")
 	// ErrNoUDPReply indicates no server responded to the UDP discovery broadcast probe.
 	ErrNoUDPReply = errors.New("no server replied to discovery UDP broadcast")
 	// ErrUDPListen indicates failure to bind the local UDP discovery socket.
@@ -35,12 +35,10 @@ var (
 )
 
 const (
-	DefaultDiscoveryPort     = 8001
-	DefaultServerPort        = 8000
-	ServerConfigFile         = "/mnt/us/documents/foliocast_server.txt"
-	LegacyServerConfigFile   = "/mnt/us/documents/tracker_server.txt"
-	FallbackConfigFile       = "/tmp/foliocast_server.txt"
-	LegacyFallbackConfigFile = "/tmp/tracker_server.txt"
+	DefaultDiscoveryPort = 8001
+	DefaultServerPort    = 8000
+	ServerConfigFile     = "/mnt/us/documents/foliocast_server.txt"
+	FallbackConfigFile   = "/tmp/foliocast_server.txt"
 )
 
 // ServerOffer holds information received from a discovery offer

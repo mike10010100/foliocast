@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "name": "South Station",
+  "address": "700 Atlantic Ave",
+  "city": "Boston",
+  "state": "MA",
+  "country": "US",
+  "latitude": 42.3519,
+  "longitude": -71.0552,
+  "units": "imperial",
+  "timezone": "America/New_York"
+}

@@ -111,7 +111,7 @@ func TestDiscoverViaUDPIntegration(t *testing.T) {
 
 	// Spin up a mock HTTP server simulating server.py
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/identity" || r.URL.Path == "/tracker-arm" {
+		if r.URL.Path == "/identity" || r.URL.Path == "/foliocast-arm" {
 			w.WriteHeader(http.StatusOK)
 			return
 		}

@@ -1,5 +1,5 @@
-// Command otasign is the release-signing tool for the transit-tracker OTA
-// protocol (security spec v1). Subcommands:
+// Command otasign is the release-signing tool for the FolioCast v2 OTA
+// protocol. Subcommands:
 //
 //	otasign keygen      -out <path>
 //	otasign pubkey      -key <path>

@@ -1,15 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 )
 
-// logRemote enqueues a diagnostic log for the single background sender.
-// It never blocks the caller and never spawns a goroutine per call, so a burst
-// of taps cannot open a burst of radio-waking connections. If the queue is
-// full the message is dropped (diagnostics are best-effort).
 func (tc *TrackerClient) logRemote(msg string) {
 	select {
 	case tc.logCh <- msg:
@@ -17,7 +15,6 @@ func (tc *TrackerClient) logRemote(msg string) {
 	}
 }
 
-// startLogSender launches the one goroutine that serializes log delivery.
 func (tc *TrackerClient) startLogSender(ctx context.Context) {
 	tc.logStarted.Do(func() {
 		tc.wg.Add(1)
@@ -35,46 +32,78 @@ func (tc *TrackerClient) startLogSender(ctx context.Context) {
 	})
 }
 
-// postLog performs a single synchronous diagnostic POST using the provided context.
 func (tc *TrackerClient) postLog(ctx context.Context, msg string) {
 	tc.postText(ctx, "/log", msg)
 }
 
-// maxDiagReportBytes bounds the payload uploaded to /diag so it always fits
-// inside the server's 64 KiB (65536-byte) request body limit.
-const maxDiagReportBytes = 60000
+const maxDiagReportBytes = 56000
 
-// postDiagnostics gathers a device report synchronously (so the probes run on
-// the caller's goroutine and don't leak past the caller's lifetime) and uploads
-// it to the server's /diag endpoint asynchronously. When active is true, it also
-// runs the heavier on-demand capability probe (identity, crontab, RTC devices,
-// boot hook) which is safe but shells out a little.
-func (tc *TrackerClient) postDiagnostics(active bool) {
+// DiagnosticsEnvelope is the structured JSON payload uploaded to POST /diag.
+type DiagnosticsEnvelope struct {
+	ClientVersion   string `json:"client_version"`
+	FirmwareVersion string `json:"firmware_version"`
+	Mode            string `json:"mode"`
+	Battery         int    `json:"battery"`
+	Charging        bool   `json:"charging"`
+	PanelWidth      int    `json:"panel_width"`
+	PanelHeight     int    `json:"panel_height"`
+	Report          string `json:"report"`
+}
+
+// postDiagnostics gathers device diagnostics synchronously and uploads structured
+// JSON asynchronously under tc.wg using a cancellable context.
+func (tc *TrackerClient) postDiagnostics(ctx context.Context, active bool) {
 	report := GatherDiagnostics().Format()
+	batt := GetBatteryInfo()
+	panel := tc.getPanelSize()
+	fw := GetFirmwareVersion()
+	mode := currentModeName()
+
+	tc.wg.Add(1)
 	go func() {
+		defer tc.wg.Done()
 		if active {
 			report += "\n\n" + RunActiveProbe().Format()
 		}
 		if len(report) > maxDiagReportBytes {
 			report = report[:maxDiagReportBytes] + "\n...[truncated]"
 		}
-		tc.postText(context.Background(), "/diag", report)
+		env := DiagnosticsEnvelope{
+			ClientVersion:   Version,
+			FirmwareVersion: fw,
+			Mode:            mode,
+			Battery:         batt.Level,
+			Charging:        batt.IsCharging,
+			PanelWidth:      panel.LandscapeW,
+			PanelHeight:     panel.LandscapeH,
+			Report:          report,
+		}
+		payload, err := json.Marshal(env)
+		if err != nil {
+			tc.postText(ctx, "/diag", report)
+			return
+		}
+		tc.postPayload(ctx, "/diag", "application/json", payload)
 	}()
 }
 
 func (tc *TrackerClient) postText(ctx context.Context, path, msg string) {
+	tc.postPayload(ctx, path, "text/plain", []byte(msg))
+}
+
+func (tc *TrackerClient) postPayload(ctx context.Context, path, contentType string, body []byte) {
 	server := tc.getServerURL()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server+path, strings.NewReader(msg))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server+path, bytes.NewReader(body))
 	if err != nil {
 		return
 	}
-	req.Header.Set("Content-Type", "text/plain")
-	req.Header.Set("X-Tracker-Client-ID", tc.getClientID())
-	req.Header.Set("X-Tracker-Client-Version", Version)
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("X-FolioCast-Client-ID", tc.getClientID())
+	req.Header.Set("X-FolioCast-Client-Version", Version)
 	if fw := GetFirmwareVersion(); fw != "" {
-		req.Header.Set("X-Tracker-Firmware", fw)
+		req.Header.Set("X-FolioCast-Firmware", fw)
 	}
-	req.Header.Set("X-Tracker-Mode", currentModeName())
+	req.Header.Set("X-FolioCast-Mode", strings.TrimSpace(currentModeName()))
 	resp, err := tc.client.Do(req)
 	if err == nil {
 		resp.Body.Close()

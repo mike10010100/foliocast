@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.0.0] - 2026-12-03
+
+> **Breaking Release — Complete Ontological Overhaul**
+>
+> FolioCast `v2.0.0` decouples the server, renderer, configuration model, and Kindle protocol from Hoboken/NJ Transit assumptions into a general-purpose, worldwide e-ink dashboard engine supporting arbitrary external transit agencies (generic GTFS Static+RT, generic GBFS v2/v3), metric/imperial weather, and arbitrary HTTP/JSON feeds — while shipping **NJ Transit Bus**, **NJ Transit Rail (DepartureVision)**, and **Citi Bike NYC/NJ** as concrete first-party example providers and config packs.
+
+### Breaking Changes
+
+- **Wire Protocol & Cryptographic Domain Separation (`foliocast-*-v2`)**:
+  - Standardized all HTTP headers strictly on `X-FolioCast-*` (request: `X-FolioCast-Client-ID`, `X-FolioCast-Client-Version`, `X-FolioCast-Firmware`, `X-FolioCast-Battery`, `X-FolioCast-Charging`, `X-FolioCast-View`, `X-FolioCast-Mode`, `X-FolioCast-Nonce`, `X-FolioCast-Token`; response: `X-FolioCast-Poll-Interval`, `X-FolioCast-Brightness`, `X-FolioCast-Warmth`, `X-FolioCast-Presentation`, `X-FolioCast-Server`, `X-FolioCast-Resolved-View`, `X-FolioCast-View`, `X-FolioCast-Policy`, `X-FolioCast-Version`, `X-FolioCast-SHA256`, `X-FolioCast-Diag`, `X-FolioCast-Mode`, `X-FolioCast-Action`, `X-FolioCast-Cert`, `X-FolioCast-Auth`). All legacy `X-Tracker-*` and `X-Kindle-*` aliases have been removed.
+  - Bumped cryptographic signing formats to `foliocast-ota-v2`, `foliocast-server-v2`, and `foliocast-resp-v2` (Ed25519 signing payload covers all 13 control headers including `X-FolioCast-Policy`). Removed legacy `transit-tracker-*-v1/v2` verification fallbacks.
+  - Bumped schedule policy header to `v=2` (`MAX_POLICY_LEN=512`), adding `views=<v1,v2,v3>` so the Kindle client dynamically derives bottom-bar touch zones without hardcoding view names.
+  - Retired `tracker-arm`, `tracker-arm.manifest.json`, `/tracker-arm`, `/tracker-arm.manifest`, `TransitTracker.sh`, and `/tmp/transit-tracker/` paths in favor of `foliocast-arm`, `foliocast-arm.manifest.json`, `/foliocast-arm`, `/foliocast-arm.manifest`, `FolioCast.sh`, and `/tmp/foliocast/`.
+- **Configuration Split (`site.json` + `feeds.json` + `schedule.json` v2)**:
+  - Replaced Hoboken-coupled `config/location.json` (`version: 1`) with pure geographic identity `config/site.json` (`version: 2`, env overrides `FOLIOCAST_SITE_*`) and pluggable feed registry `config/feeds.json` (`version: 2`).
+  - Upgraded `config/schedule.json` to `version: 2` with semantic view IDs (`transit_bus`, `transit_rail`, `micromobility`, `weather`, or custom dashboard IDs), `views` button lists, and `interaction_view` per phase/window. Retired legacy `morning` and `evening` view aliases.
+- **Control Plane HTTP Semantics & Probe Quarantine**:
+  - Control mutations (`/stop`, `/resume`, `/mode`, `/action`, `/diag/request`, `/diag/probe`, `/api/site`, `/api/feeds`, `/schedule`, `/dashboards/<id>`) strictly require `POST` (or `DELETE /api/feeds/<id>`) with `X-FolioCast-Token`; `GET` on `/stop`, `/resume`, `/diag/request`, `/diag/probe` returns `405 Method Not Allowed`, and `GET /mode` / `GET /action` are strictly read-only.
+  - Quarantined Kindle hardware probes (`probe-frontlight`, `probe-touch`, `probe-touch-raw`, `probe-rtc`, `probe-lipc`, `disable-ads`) under `POST /diag/probe` (`X-FolioCast-Diag: probe:<name>`), narrowing `POST /action` strictly to lifecycle actions (`restart`, `reboot`, `update`, `clear_backup`).
+  - Removed legacy `/api/location` endpoint in favor of `/api/site` (reset via `{"action": "reset"}`) and `/api/feeds` (`GET`/`POST`/`DELETE`).
+
+### Added
+
+- **Worldwide Generic Provider Layer (`server/providers/`, `server/observations.py`, `server/feeds.py`, `server/geo.py`)**:
+  - `GenericGTFSProvider` (`type: "gtfs"`): Standard GTFS Static zip + GTFS-Realtime `TripUpdates` / `VehiclePositions` with DST-safe service-day parsing, custom auth headers (`${ENV_VAR}` interpolation), and configurable stop/route filtering for any transit agency worldwide.
+  - `GenericGBFSProvider` (`type: "gbfs"`): Standard GBFS v2/v3 auto-discovery (`gbfs.json` or direct URLs), proximity station selection, e-bike priority sorting, and bounded disk caching for any bikeshare network worldwide.
+  - `OpenMeteoWeatherProvider` (`type: "open_meteo"`): Imperial (`°F`, `mph`) and metric (`°C`, `km/h`) forecasts keyed dynamically to `site.json` coordinates, units, and IANA timezone.
+  - `HttpJsonFeedProvider` (`type: "http_json"`), `StaticFeedProvider` (`type: "static"`), and `SystemFeedProvider` (`type: "system"`) under a single demand-driven `FeedManager` with automatic cache invalidation when site or feed configs change.
+  - Typed `Observation[T]` envelopes (`status`: `ok` / `stale` / `empty` / `error`, `as_of`, `source`, `is_live`, `is_mock`, `error`) replacing silent zero/empty fallbacks with honest stale/error states.
+- **First-Party Concrete Examples (`server/providers/njt_*.py`, `server/providers/citibike_nyc.py`, `config/examples/`)**:
+  - **NJ Transit Rail (`njt_rail`)**: New first-party DepartureVision rail provider (RAILDATA + public NJT GraphQL fallback) powering the new built-in `transit_rail` view with train IDs, track badges, destinations, and status tags.
+  - **NJ Transit Bus (`njt_bus`)** and **Citi Bike NYC/NJ (`citibike_nyc`)**: Rebuilt cleanly on top of `GenericGTFSProvider` and `GenericGBFSProvider`.
+  - Five validated example packs under `config/examples/`: `njt_bus_hoboken`, `njt_rail_hoboken`, `generic_gtfs_boston` (MBTA + Bluebikes), `zurich_metric` (SBB/VBZ + PubliBike in metric units), and `home_assistant` (non-transit smart-home dashboard).
+- **Unified Declarative Dashboard Engine (`server/dashboard_dsl.py`, `server/dashboards.py`, `server/render_dashboard.py`)**:
+  - Replaced legacy imperative `morning_view.py` and `evening_view.py` with one unified rect-bound declarative DSL (`vstack`, `hstack`, `box`, `header`, `transit_departures`, `micromobility`, `weather_hero`, `precip_card`, `weather_forecast`, `metric_card`, `entity_list`, `text_notice`, `button_bar`) shared by all built-in (`transit_bus`, `transit_rail`, `micromobility`, `weather`) and custom dashboards.
+  - Extracted browser preview UI into `server/web_ui.py` with live Site, Feeds, and Schedule configuration panels.
+
+### Fixed
+
+- **Kindle Multitouch Tap Recovery (`client-go/gesture.go`)**: Reset `tapEmitted` when a new non-release multitouch event arrives while touch is inactive, preventing missed taps on Kindle panels that omit `BTN_TOUCH=1`.
+- **Site & Feed Validation (`server/site_config.py`, `server/feeds.py`, `server/dashboards.py`)**: Validated IANA timezones via `zoneinfo.ZoneInfo`, rendered `"City, Country"` cleanly when `state` is empty (e.g., `"Zürich, CH"`), rejected non-HTTP(S) feed URLs at config-save time, isolated provider fetch exceptions into `STATUS_ERROR` observations, and pruned deleted custom dashboard JSON files on hot-reload.
+
+### Upgrade Guide (v1.x → v2.0.0)
+
+1. **Kindle Re-Flash Required**: Because `v2.0.0` switches signing formats (`foliocast-*-v2`), headers (`X-FolioCast-*`), and binary name (`foliocast-arm`), Kindles running `v1.x` cannot auto-OTA to `v2.0.0`. Connect your Kindle over USB and re-run `./scripts/install_kindle_usb.sh` (which installs `FolioCast.sh` and `foliocast-arm`).
+2. **Configuration Migration**: Copy `config/site.example.json` → `config/site.json`, `config/feeds.example.json` → `config/feeds.json`, and `config/schedule.example.json` → `config/schedule.json` (or copy any pack from `config/examples/`). Existing v1 `config/schedule.json` files are safely rejected with a log warning and fall back to built-in v2 defaults until migrated.
+3. **Environment Variables**: Rename `TRACKER_CONTROL_TOKEN` → `FOLIOCAST_CONTROL_TOKEN`, `TRANSIT_DEFAULT_MODE` → `FOLIOCAST_DEFAULT_MODE`, `MAX_DEVICES` → `FOLIOCAST_MAX_DEVICES`, and `LOCATION_*` → `FOLIOCAST_SITE_*` per `.env.example`.
+
+---
+
 ## [1.42.13] - 2026-12-03
 
 ### Security

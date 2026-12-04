@@ -166,7 +166,7 @@ pubkey:
 	@$(OTASIGN) pubkey -key "$(abspath $(OTA_SIGNING_KEY))"
 
 # Build static ARM binary for Kindle Paperwhite (PW5 / Linux ARMv7), then sign
-# it (tracker-arm.manifest.json) and mint a server identity certificate if one
+# it (foliocast-arm.manifest.json) and mint a server identity certificate if one
 # does not exist yet. Artifacts are staged and moved into place last so the
 # server never sees a binary paired with a stale manifest for long (and treats
 # a mismatched pair as "no release" in the meantime).
@@ -195,29 +195,23 @@ build:
 			$(OTASIGN) server-cert -key "$(abspath $(OTA_SIGNING_KEY))" \
 				-out-key "$(CURDIR)/server_identity.key" -out-cert "$(CURDIR)/server_identity.cert.json"; \
 		fi; \
-		cp -f foliocast-arm.new tracker-arm.new; \
-		cp -f foliocast-arm.manifest.json.new tracker-arm.manifest.json.new; \
 		mv -f foliocast-arm.new foliocast-arm; \
 		mv -f foliocast-arm.manifest.json.new foliocast-arm.manifest.json; \
-		mv -f tracker-arm.new tracker-arm; \
-		mv -f tracker-arm.manifest.json.new tracker-arm.manifest.json; \
 	else \
-		cp -f foliocast-arm.new tracker-arm.new; \
 		mv -f foliocast-arm.new foliocast-arm; \
-		mv -f tracker-arm.new tracker-arm; \
-		rm -f foliocast-arm.manifest.json tracker-arm.manifest.json; \
+		rm -f foliocast-arm.manifest.json; \
 	fi; \
-	echo "==> Build complete: foliocast-arm + tracker-arm ($$(ls -lh foliocast-arm | awk '{print $$5}'))"
+	echo "==> Build complete: foliocast-arm ($$(ls -lh foliocast-arm | awk '{print $$5}'))"
 
 verify-release:
 	@$(OTASIGN) verify -pub "$$($(OTASIGN) pubkey -key "$(abspath $(OTA_SIGNING_KEY))")" \
-		-manifest "$(CURDIR)/tracker-arm.manifest.json" -in "$(CURDIR)/tracker-arm" && echo "OK: release signature valid"
+		-manifest "$(CURDIR)/foliocast-arm.manifest.json" -in "$(CURDIR)/foliocast-arm" && echo "OK: release signature valid"
 
 deploy:
 	@bash scripts/deploy.sh
 
 clean:
-	@rm -f tracker-arm tracker-arm.new tracker-arm.manifest.json tracker-arm.manifest.json.new foliocast-arm foliocast-arm.new foliocast-arm.manifest.json foliocast-arm.manifest.json.new server/tracker-arm client-go/client-go client-go/cover.out client-go/test_cover.out client-go/otasign.out server_identity.key server_identity.cert.json
+	@rm -f foliocast-arm foliocast-arm.new foliocast-arm.manifest.json foliocast-arm.manifest.json.new client-go/client-go client-go/cover.out client-go/test_cover.out client-go/otasign.out server_identity.key server_identity.cert.json
 	@rm -rf build htmlcov .coverage mutants .mutmut-cache .hypothesis
 	@find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
 	@find . -name "*.pyc" -delete 2>/dev/null || true

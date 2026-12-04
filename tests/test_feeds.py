@@ -1,0 +1,245 @@
+"""Unit tests for feeds.py (FeedConfigStore, FeedManager, validation, sanitization)."""
+
+import errno
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import feeds
+import observations
+import site_config
+from providers import FeedProvider
+
+from tests import IsolatedConfigMixin
+
+
+class _BoomProvider(FeedProvider):
+    def fetch(self, site, *, is_mock=False, allow_realtime=True, now=None):
+        raise RuntimeError("provider exploded")
+
+    def warm_up(self, site):
+        raise RuntimeError("warmup exploded")
+
+
+class TestFeedsConfigAndManager(IsolatedConfigMixin, unittest.TestCase):
+    def test_default_and_validate_feeds_config(self):
+        cfg = feeds.default_feeds_config()
+        self.assertEqual(cfg["version"], 2)
+        for fid in ("njt_bus", "njt_rail", "citibike", "weather", "system"):
+            self.assertIn(fid, cfg["feeds"])
+
+        for bad in (
+            "not-dict",
+            {"version": 1, "feeds": {}},
+            {"version": 2, "feeds": []},
+            {"version": 2, "feeds": {"BAD ID!": {"type": "static"}}},
+            {"version": 2, "feeds": {"x": "not-dict"}},
+            {"version": 2, "feeds": {"x": {"type": "unknown_kind"}}},
+            {
+                "version": 2,
+                "feeds": {"x": {"type": "http_json", "url": "file:///etc/passwd"}},
+            },
+            {"version": 2, "feeds": {"x": {"type": "gtfs", "static_url": "ftp://bad"}}},
+            {"version": 2, "feeds": {"x": {"type": "gbfs"}}},
+        ):
+            with self.assertRaises(feeds.FeedConfigError, msg=f"bad={bad!r}"):
+                feeds.validate_feeds_config(bad)  # type: ignore[arg-type]
+
+    def test_sanitize_feed_spec_masks_secrets(self):
+        spec = {
+            "type": "http_json",
+            "url": "https://api.example.com",
+            "password": "secret",
+            "headers": {
+                "Authorization": "Bearer live-secret",
+                "Accept": "application/json",
+            },
+        }
+        clean = feeds.sanitize_feed_spec(spec)
+        self.assertEqual(clean["password"], "***")
+        self.assertEqual(clean["headers"]["Authorization"], "***")
+        self.assertEqual(clean["headers"]["Accept"], "application/json")
+
+    def test_instantiate_all_provider_types(self):
+        self.assertEqual(
+            feeds.instantiate_provider(
+                "mbta",
+                {
+                    "type": "gtfs",
+                    "agency": "MBTA",
+                    "static_url": "https://mbta.com/gtfs.zip",
+                    "trip_updates_url": "https://mbta.com/tu.pb",
+                    "routes": ["1"],
+                    "stops": [{"id": "S1", "name": "Harvard"}],
+                },
+            ).feed_id,
+            "mbta",
+        )
+        self.assertEqual(
+            feeds.instantiate_provider(
+                "bb",
+                {
+                    "type": "gbfs",
+                    "network": "Bluebikes",
+                    "gbfs_url": "https://bb/gbfs.json",
+                    "max_stations": 4,
+                },
+            ).feed_id,
+            "bb",
+        )
+        self.assertEqual(
+            feeds.instantiate_provider(
+                "w", {"type": "open_meteo", "units": "metric"}
+            ).feed_id,
+            "w",
+        )
+        self.assertEqual(
+            feeds.instantiate_provider(
+                "h",
+                {"type": "http_json", "url": "https://x.test/a", "fields": {"v": "a"}},
+            ).feed_id,
+            "h",
+        )
+        self.assertEqual(
+            feeds.instantiate_provider(
+                "st", {"type": "static", "data": {"k": 1}}
+            ).feed_id,
+            "st",
+        )
+        self.assertEqual(
+            feeds.instantiate_provider("sys", {"type": "system"}).feed_id,
+            "sys",
+        )
+        self.assertEqual(
+            feeds.instantiate_provider(
+                "nb", {"type": "njt_bus", "route": "126"}
+            ).feed_id,
+            "nb",
+        )
+        self.assertEqual(
+            feeds.instantiate_provider(
+                "nr",
+                {
+                    "type": "njt_rail",
+                    "stations": [{"code": "HB", "name": "Hoboken"}],
+                    "lines": ["M&E"],
+                },
+            ).feed_id,
+            "nr",
+        )
+        self.assertEqual(
+            feeds.instantiate_provider(
+                "cb", {"type": "citibike_nyc", "max_stations": 4}
+            ).feed_id,
+            "cb",
+        )
+        with self.assertRaises(feeds.FeedConfigError):
+            feeds.instantiate_provider("bad", {"type": "nope"})
+
+    def test_store_crud_hot_reload_and_manager_lifecycle(self):
+        with tempfile.TemporaryDirectory() as td:
+            feeds_path = os.path.join(td, "feeds.json")
+            site_path = os.path.join(td, "site.json")
+            sstore = site_config.SiteConfigStore(path=site_path, env={})
+            fstore = feeds.FeedConfigStore(path=feeds_path)
+            mgr = feeds.FeedManager(store=fstore, site_store=sstore)
+
+            # Demand-driven fetch_many
+            obs_map = mgr.fetch_many(
+                ["weather", "njt_rail", "njt_bus", "citibike"], is_mock=True
+            )
+            self.assertEqual(obs_map["weather"].status, observations.STATUS_OK)
+            self.assertEqual(obs_map["njt_rail"].status, observations.STATUS_OK)
+            self.assertEqual(obs_map["njt_bus"].status, observations.STATUS_OK)
+            self.assertEqual(obs_map["citibike"].status, observations.STATUS_OK)
+
+            # Unknown feed returns STATUS_ERROR cleanly
+            missing = mgr.fetch("does_not_exist", is_mock=True)
+            self.assertEqual(missing.status, observations.STATUS_ERROR)
+
+            # Upsert custom static feed & get_provider
+            fstore.upsert_feed(
+                "custom_note", {"type": "static", "data": {"label": "Home"}}
+            )
+            self.assertIsNotNone(mgr.get_provider("custom_note"))
+            obs_c = mgr.fetch("custom_note")
+            self.assertEqual(obs_c.status, observations.STATUS_OK)
+            self.assertEqual(obs_c.data["label"], "Home")
+
+            # Hot-reload after external file edit & corrupt file recovery
+            with open(feeds_path, encoding="utf-8") as f:
+                raw = json.load(f)
+            raw["feeds"]["custom_note"]["data"]["label"] = "Office"
+            with open(feeds_path, "w", encoding="utf-8") as f:
+                json.dump(raw, f)
+            fstore._stamp = object()
+            self.assertEqual(mgr.fetch("custom_note").data["label"], "Office")
+
+            with open(feeds_path, "w", encoding="utf-8") as f:
+                f.write("{corrupt")
+            fstore._stamp = object()
+            self.assertIn("weather", fstore.get()["feeds"])
+            self.assertTrue(bool(fstore.error))
+
+            # Re-save cleanly
+            fstore.save_config(feeds.default_feeds_config())
+            fstore.upsert_feed(
+                "custom_note", {"type": "static", "data": {"label": "Home"}}
+            )
+
+            # Site generation bump invalidates existing providers
+            sstore.save_config(
+                {
+                    "version": 2,
+                    "name": "Zurich",
+                    "city": "Zurich",
+                    "state": "",
+                    "country": "CH",
+                    "latitude": 47.37,
+                    "longitude": 8.54,
+                    "timezone": "Europe/Zurich",
+                    "units": "metric",
+                }
+            )
+            obs_w = mgr.fetch("weather", is_mock=True)
+            self.assertEqual(obs_w.data.units, "metric")
+
+            # Custom provider exception safety in fetch & warm_up
+            mgr.register_provider("boom", _BoomProvider("boom"))
+            boom_obs = mgr.fetch("boom")
+            self.assertEqual(boom_obs.status, observations.STATUS_ERROR)
+            mgr.warm_up()
+
+            # Delete custom feed & reject built-in system deletion
+            fstore.delete_feed("custom_note")
+            self.assertNotIn("custom_note", mgr.list_feeds())
+            with self.assertRaises(feeds.FeedConfigError):
+                fstore.delete_feed("nonexistent")
+            with self.assertRaises(feeds.FeedConfigError):
+                fstore.delete_feed("system")
+
+            # Read-only fallback + ENOSPC FeedStorageError
+            ro_store = feeds.FeedConfigStore(path=os.path.join(td, "ro", "feeds.json"))
+            orig_open = open
+
+            def fake_open(p, *a, **kw):
+                mode = str(a[0]) if a else str(kw.get("mode", ""))
+                if "ro" in str(p) and "w" in mode:
+                    raise OSError(errno.EROFS, "ro")
+                return orig_open(p, *a, **kw)
+
+            with patch("builtins.open", side_effect=fake_open):
+                ro_store.save_config(feeds.default_feeds_config())
+            self.assertEqual(
+                ro_store.path, os.path.join(os.environ["CACHE_DIR"], "feeds.json")
+            )
+
+            with patch("builtins.open", side_effect=OSError(errno.ENOSPC, "full")):
+                with self.assertRaises(feeds.FeedStorageError):
+                    fstore.save_config(feeds.default_feeds_config())
+
+
+if __name__ == "__main__":
+    unittest.main()

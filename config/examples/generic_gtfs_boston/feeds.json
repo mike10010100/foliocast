@@ -1,0 +1,39 @@
+{
+  "version": 2,
+  "feeds": {
+    "mbta_transit": {
+      "type": "gtfs",
+      "agency": "MBTA",
+      "mode": "rail",
+      "static_url": "https://cdn.mbta.com/MBTA_GTFS.zip",
+      "trip_updates_url": "https://cdn.mbta.com/realtime/TripUpdates.pb",
+      "vehicle_positions_url": "https://cdn.mbta.com/realtime/VehiclePositions.pb",
+      "routes": ["Red", "CR-Providence", "SL1"],
+      "stops": [
+        {
+          "id": "place-sstat",
+          "name": "South Station",
+          "subtitle": "Red Line & Commuter Rail",
+          "lat": 42.3519,
+          "lon": -71.0552
+        }
+      ],
+      "title": "MBTA Departures",
+      "subtitle": "South Station • GTFS Static + RT",
+      "limit": 5
+    },
+    "bluebikes": {
+      "type": "gbfs",
+      "network": "Bluebikes",
+      "gbfs_url": "https://gbfs.lyft.com/gbfs/2.3/bos/gbfs.json",
+      "max_stations": 6,
+      "max_walk_minutes": 15
+    },
+    "weather": {
+      "type": "open_meteo"
+    },
+    "system": {
+      "type": "system"
+    }
+  }
+}

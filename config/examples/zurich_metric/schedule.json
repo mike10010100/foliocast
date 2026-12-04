@@ -1,0 +1,66 @@
+{
+  "version": 2,
+  "default_phase": "offpeak",
+  "phases": {
+    "peak": {
+      "poll_interval": 60,
+      "presentation": "interactive",
+      "status_note": "",
+      "lighting": { "brightness": 8, "warmth": 12 },
+      "realtime": true,
+      "suspend": false,
+      "view": "zurich_transit",
+      "views": ["zurich_transit", "weather"]
+    },
+    "offpeak": {
+      "poll_interval": 600,
+      "presentation": "idle",
+      "status_note": "PRESS POWER BUTTON TO INTERACT",
+      "lighting": { "brightness": 0, "warmth": 0 },
+      "realtime": true,
+      "suspend": true,
+      "view": "zurich_transit",
+      "views": ["zurich_transit", "weather"]
+    },
+    "overnight": {
+      "poll_interval": 3600,
+      "presentation": "dormant",
+      "status_note": "SLEEPING — back at {until} · press power to interact",
+      "lighting": { "brightness": 0, "warmth": 0 },
+      "realtime": false,
+      "suspend": true,
+      "view": "weather",
+      "views": ["zurich_transit", "weather"],
+      "interaction_view": "zurich_transit"
+    }
+  },
+  "windows": [
+    {
+      "phase": "peak",
+      "days": ["mon", "tue", "wed", "thu", "fri"],
+      "start": "07:00",
+      "end": "09:30",
+      "view": "zurich_transit"
+    },
+    {
+      "phase": "peak",
+      "days": ["mon", "tue", "wed", "thu", "fri"],
+      "start": "16:30",
+      "end": "19:00",
+      "view": "zurich_transit"
+    },
+    {
+      "phase": "overnight",
+      "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+      "start": "23:00",
+      "end": "05:30",
+      "view": "weather"
+    }
+  ],
+  "interaction": {
+    "session_timeout": 90,
+    "session_lighting": { "brightness": 8, "warmth": 12 },
+    "fast_poll_hold": 600,
+    "hold": 2700
+  }
+}

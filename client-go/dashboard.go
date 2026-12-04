@@ -104,11 +104,11 @@ func (tc *TrackerClient) logUntrustedResponse(err error) {
 	}
 }
 
-// verifyResponseAuth authenticates a response (security spec §3).
+// verifyResponseAuth authenticates a FolioCast v2 response strictly under foliocast-resp-v2.
 func verifyResponseAuth(releasePub ed25519.PublicKey, nonce, path string, resp *http.Response, bodyBytes []byte) error {
 	certHdr := resp.Header.Get(otasig.CertHeader)
 	if certHdr == "" {
-		return errors.New("missing X-Tracker-Cert header")
+		return errors.New("missing X-FolioCast-Cert header")
 	}
 	certCacheMu.Lock()
 	serverPub, cached := certCache[certHdr]
@@ -126,7 +126,7 @@ func verifyResponseAuth(releasePub ed25519.PublicKey, nonce, path string, resp *
 
 	authHdr := resp.Header.Get(otasig.AuthHeader)
 	if authHdr == "" {
-		return errors.New("missing X-Tracker-Auth header")
+		return errors.New("missing X-FolioCast-Auth header")
 	}
 	bodySHA := otasig.SHA256Hex(bodyBytes)
 	return otasig.VerifyResponse(serverPub, nonce, path, resp.StatusCode, bodySHA, resp.Header, authHdr)
@@ -162,7 +162,7 @@ func stripModeFlags(origArgs []string) []string {
 	out = append(out, origArgs[0])
 	for i := 1; i < len(origArgs); i++ {
 		switch strings.ToLower(strings.TrimSpace(origArgs[i])) {
-		case "-resident", "--resident", "-oneshot", "--oneshot", "-sleep", "--sleep", "-suspend", "--suspend":
+		case "-resident", "--resident", "-oneshot", "--oneshot", "-sleep", "--sleep", "-suspend", "--suspend", "-sleep-suspend", "--sleep-suspend":
 			continue
 		default:
 			out = append(out, origArgs[i])
@@ -219,63 +219,28 @@ func updateBackup(src string) {
 		return
 	}
 	writeAtomicBackup(BackupPath, data)
-	if _, err := osStat(LegacyBackupPath); err == nil {
-		writeAtomicBackup(LegacyBackupPath, data)
-	}
 }
 
-func (tc *TrackerClient) fetchOTAEndpoint(ctx context.Context, paths ...string) (*http.Response, error) {
-	server := tc.getServerURL()
-	var lastResp *http.Response
-	var lastErr error
-	for _, p := range paths {
-		req, err := http.NewRequestWithContext(ctx, "GET", server+p, nil)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		req.Header.Set("X-Tracker-Client-ID", tc.getClientID())
-		req.Header.Set("X-Tracker-Client-Version", Version)
-		if fw := GetFirmwareVersion(); fw != "" {
-			req.Header.Set("X-Tracker-Firmware", fw)
-		}
-		resp, err := otaHTTPClient.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if resp.StatusCode == http.StatusOK {
-			if lastResp != nil {
-				lastResp.Body.Close()
-			}
-			return resp, nil
-		}
-		if lastResp != nil {
-			lastResp.Body.Close()
-		}
-		lastResp = resp
-		if resp.StatusCode != http.StatusNotFound {
-			return resp, nil
-		}
+func (tc *TrackerClient) fetchOTAEndpoint(ctx context.Context, path string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", tc.getServerURL()+path, nil)
+	if err != nil {
+		return nil, err
 	}
-	if lastResp != nil {
-		return lastResp, nil
+	req.Header.Set("X-FolioCast-Client-ID", tc.getClientID())
+	req.Header.Set("X-FolioCast-Client-Version", Version)
+	if fw := GetFirmwareVersion(); fw != "" {
+		req.Header.Set("X-FolioCast-Firmware", fw)
 	}
-	return nil, lastErr
+	return otaHTTPClient.Do(req)
 }
 
-// maybeUpdateBinary downloads and installs a new binary if the version/SHA
-// advertised by the server in a verified dashboard response differs from the
-// running binary. Implements the full OTA protocol per security spec §5.
+// maybeUpdateBinary downloads and installs a verified foliocast-arm release binary.
 func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serverSHA string) bool {
 	if OTAPublicKey == "" {
 		return false
 	}
 	releasePub, err := otasig.ParsePublicKey(OTAPublicKey)
-	if err != nil {
-		return false
-	}
-	if serverSHA == "" {
+	if err != nil || serverSHA == "" {
 		return false
 	}
 	ownSHA := getOwnExeSHA()
@@ -288,8 +253,7 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 
 	server := tc.getServerURL()
 
-	// Step 1: GET /foliocast-arm.manifest (fallback to /tracker-arm.manifest)
-	resp, err := tc.fetchOTAEndpoint(ctx, "/foliocast-arm.manifest", "/tracker-arm.manifest")
+	resp, err := tc.fetchOTAEndpoint(ctx, "/foliocast-arm.manifest")
 	if err != nil {
 		recordOTAFailure(serverSHA)
 		return false
@@ -311,7 +275,6 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 		return false
 	}
 
-	// Step 2: semver check, sha check, size check
 	if !otasig.IsNewer(manifest.Version, Version) {
 		tc.logRemote(fmt.Sprintf("OTA manifest version %s not newer than %s", manifest.Version, Version))
 		recordOTAFailure(serverSHA)
@@ -326,9 +289,8 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 		return false
 	}
 
-	// Step 3: GET /foliocast-arm (fallback to /tracker-arm) with dedicated client
 	tc.logRemote(fmt.Sprintf("Downloading verified update v%s (size: %d)...", manifest.Version, manifest.Size))
-	binResp, err := tc.fetchOTAEndpoint(ctx, "/foliocast-arm", "/tracker-arm")
+	binResp, err := tc.fetchOTAEndpoint(ctx, "/foliocast-arm")
 	if err != nil {
 		recordOTAFailure(serverSHA)
 		return false
@@ -340,7 +302,7 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 	}
 
 	_ = ensurePrivateDir()
-	tmpFile, err := osCreateTemp(PrivateDir, "tracker-ota-*.tmp")
+	tmpFile, err := osCreateTemp(PrivateDir, "foliocast-ota-*.tmp")
 	if err != nil {
 		recordOTAFailure(serverSHA)
 		return false
@@ -374,9 +336,8 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 		recordOTAFailure(serverSHA)
 		return false
 	}
-	tmpFile = nil // Prevent double close in defer
+	tmpFile = nil
 
-	// Step 4: chmod 0755, rename to BinaryPath
 	if err := osChmod(tmpPath, 0755); err != nil {
 		_ = osRemove(tmpPath)
 		recordOTAFailure(serverSHA)
@@ -388,10 +349,8 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 		return false
 	}
 
-	// Step 5: Update persistent backup
 	updateBackup(BinaryPath)
 
-	// Step 6: syscall.Exec
 	rebuiltArgs := buildReexecArgs(os.Args, server, tc.getViewMode(), tc.isManualViewActive())
 	tc.logRemote(fmt.Sprintf("OTA update successful! Hot-reloading into v%s via syscall.Exec...", manifest.Version))
 	if err := sysExec(BinaryPath, rebuiltArgs, os.Environ()); err != nil {
@@ -402,8 +361,8 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 	return true
 }
 
-// fetchAndDrawDashboard fetches dashboard PNG, verifies response, applies lighting, and pushes to e-ink.
-// Returns the target poll interval in seconds reported by the server header (or 0 if unavailable).
+// fetchAndDrawDashboard fetches the dashboard PNG, verifies FolioCast v2 auth,
+// applies lighting/policy/control headers, and pushes to e-ink.
 func (tc *TrackerClient) fetchAndDrawDashboard(ctx context.Context, exitCancel context.CancelFunc) int {
 	batt := GetBatteryInfo()
 	chargeVal := 0
@@ -426,23 +385,21 @@ func (tc *TrackerClient) fetchAndDrawDashboard(ctx context.Context, exitCancel c
 		return 0
 	}
 
-	// Per-response authentication nonce (§3)
 	nonce, err := otasig.NewNonce()
 	if err != nil {
 		tc.handleNetworkError(ctx)
 		return 0
 	}
 	req.Header.Set(otasig.NonceHeader, nonce)
-	req.Header.Set("X-Tracker-Client-ID", tc.getClientID())
-	req.Header.Set("X-Tracker-Client-Version", Version)
+	req.Header.Set("X-FolioCast-Client-ID", tc.getClientID())
+	req.Header.Set("X-FolioCast-Client-Version", Version)
 	if fw := GetFirmwareVersion(); fw != "" {
-		req.Header.Set("X-Tracker-Firmware", fw)
+		req.Header.Set("X-FolioCast-Firmware", fw)
 	}
-
-	req.Header.Set("X-Kindle-Battery", strconv.Itoa(batt.Level))
-	req.Header.Set("X-Kindle-Charging", strconv.Itoa(chargeVal))
-	req.Header.Set("X-Tracker-View", viewMode)
-	req.Header.Set("X-Tracker-Mode", currentModeName())
+	req.Header.Set("X-FolioCast-Battery", strconv.Itoa(batt.Level))
+	req.Header.Set("X-FolioCast-Charging", strconv.Itoa(chargeVal))
+	req.Header.Set("X-FolioCast-View", viewMode)
+	req.Header.Set("X-FolioCast-Mode", currentModeName())
 
 	tc.mu.Lock()
 	etag := tc.lastETag
@@ -458,14 +415,12 @@ func (tc *TrackerClient) fetchAndDrawDashboard(ctx context.Context, exitCancel c
 	}
 	defer resp.Body.Close()
 
-	// Read bounded body up to 4 MiB
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20+1))
 	if err != nil || len(bodyBytes) > 4<<20 {
 		tc.handleNetworkError(ctx)
 		return 0
 	}
 
-	// Verify per-response authentication if OTAPublicKey is configured
 	if OTAPublicKey != "" {
 		releasePub, err := otasig.ParsePublicKey(OTAPublicKey)
 		if err != nil {
@@ -480,23 +435,19 @@ func (tc *TrackerClient) fetchAndDrawDashboard(ctx context.Context, exitCancel c
 		}
 	}
 
-	// Response is authenticated and trusted
 	tc.recordPollSuccess()
 
-	// Server version/SHA from manifest
-	serverVer := resp.Header.Get("X-Tracker-Version")
-	serverSHA := resp.Header.Get("X-Tracker-SHA256")
+	serverVer := resp.Header.Get("X-FolioCast-Version")
+	serverSHA := resp.Header.Get("X-FolioCast-SHA256")
 
-	// HTTP 205 remote stop command
 	if resp.StatusCode == 205 {
 		tc.logRemote("Server sent HTTP 205 Stop signal. Exiting cleanly...")
 		exitCancel()
 		return 0
 	}
 
-	// HTTP 304: dashboard unchanged
 	if resp.StatusCode == http.StatusNotModified {
-		pollSec := parsePollInterval(resp.Header.Get("X-Kindle-Poll-Interval"))
+		pollSec := parsePollInterval(resp.Header.Get("X-FolioCast-Poll-Interval"))
 		tc.applyResponsePolicy(resp.Header.Get(PolicyHeader), pollSec)
 		tc.processControlHeaders(ctx, resp.Header)
 		if tc.maybeUpdateBinary(ctx, serverVer, serverSHA) {
@@ -509,11 +460,10 @@ func (tc *TrackerClient) fetchAndDrawDashboard(ctx context.Context, exitCancel c
 		return 0
 	}
 
-	serverPollSec := parsePollInterval(resp.Header.Get("X-Kindle-Poll-Interval"))
+	serverPollSec := parsePollInterval(resp.Header.Get("X-FolioCast-Poll-Interval"))
 	tc.applyResponsePolicy(resp.Header.Get(PolicyHeader), serverPollSec)
 
-	// Apply view
-	if resView := resp.Header.Get("X-Resolved-View"); resView != "" {
+	if resView := resp.Header.Get("X-FolioCast-Resolved-View"); resView != "" {
 		tc.mu.Lock()
 		tc.lastRenderedView = resView
 		tc.mu.Unlock()
@@ -521,7 +471,6 @@ func (tc *TrackerClient) fetchAndDrawDashboard(ctx context.Context, exitCancel c
 
 	tc.processControlHeaders(ctx, resp.Header)
 
-	// Write dashboard image atomically via temp file in PrivateDir
 	_ = ensurePrivateDir()
 	tmpImg, err := osCreateTemp(PrivateDir, "dash-*.png")
 	if err != nil {
@@ -539,12 +488,10 @@ func (tc *TrackerClient) fetchAndDrawDashboard(ctx context.Context, exitCancel c
 		return serverPollSec
 	}
 
-	// Draw to screen
 	cmd := execCommand("eips", "-f", "-g", ImagePath)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err == nil {
-		// Only commit lastETag after eips succeeded (L2)
 		tc.mu.Lock()
 		if newTag := resp.Header.Get("ETag"); newTag != "" {
 			tc.lastETag = newTag
@@ -559,16 +506,26 @@ func (tc *TrackerClient) fetchAndDrawDashboard(ctx context.Context, exitCancel c
 }
 
 func (tc *TrackerClient) processControlHeaders(ctx context.Context, header http.Header) {
-	tc.setPresentation(header.Get("X-Tracker-Presentation"))
+	tc.setPresentation(header.Get("X-FolioCast-Presentation"))
 
-	// Diagnostics request
-	if diag := header.Get("X-Tracker-Diag"); diag != "" {
-		tc.postDiagnostics(diag == "full")
+	// Diagnostics & quarantined hardware probes
+	if diag := header.Get("X-FolioCast-Diag"); diag != "" {
+		if strings.HasPrefix(diag, "probe:") {
+			probeName := strings.TrimPrefix(diag, "probe:")
+			result, known := runProbe(ctx, probeName)
+			tc.waitForNetwork(ctx)
+			tc.logRemote(fmt.Sprintf("Diagnostic probe %q ->\n%s", probeName, result))
+			if !known {
+				tc.logRemote(fmt.Sprintf("Unknown diagnostic probe %q ignored.", probeName))
+			}
+		} else {
+			tc.postDiagnostics(ctx, diag == "full")
+		}
 	}
 
-	// Named device action
-	if action := header.Get("X-Tracker-Action"); action != "" {
-		result, known := runAction(ctx, action)
+	// Lifecycle device action
+	if action := header.Get("X-FolioCast-Action"); action != "" {
+		result, known := tc.runLifecycleAction(ctx, action)
 		tc.waitForNetwork(ctx)
 		tc.logRemote(fmt.Sprintf("Device action %q ->\n%s", action, result))
 		if !known {
@@ -577,7 +534,7 @@ func (tc *TrackerClient) processControlHeaders(ctx context.Context, header http.
 	}
 
 	// Mode switch request
-	if want := strings.ToLower(strings.TrimSpace(header.Get("X-Tracker-Mode"))); want != "" && want != currentModeName() {
+	if want := strings.ToLower(strings.TrimSpace(header.Get("X-FolioCast-Mode"))); want != "" && want != currentModeName() {
 		if flags := modeFlags(want); flags != nil {
 			tc.logRemote(fmt.Sprintf("Server requested run mode %q; relaunching.", want))
 			rebuiltArgs := buildReexecArgs(stripModeFlags(os.Args), tc.getServerURL(), tc.getViewMode(), tc.isManualViewActive())
@@ -588,21 +545,21 @@ func (tc *TrackerClient) processControlHeaders(ctx context.Context, header http.
 		}
 	}
 
-	// Commute auto-lighting control
+	// Schedule auto-lighting control
 	if !tc.overlayNow().LightingHeld() {
-		brightStr := header.Get("X-Kindle-Brightness")
-		warmStr := header.Get("X-Kindle-Warmth")
+		brightStr := header.Get("X-FolioCast-Brightness")
+		warmStr := header.Get("X-FolioCast-Warmth")
 		if brightStr != "" || warmStr != "" {
 			currB := lipcGet("com.lab126.powerd", "flIntensity")
 			currW := lipcGet("com.lab126.powerd", "schedAmberLevel")
 
 			if brightVal, err := strconv.Atoi(brightStr); err == nil && brightVal >= 0 && brightVal <= 24 && brightStr != currB {
 				lipcSet("com.lab126.powerd", "flIntensity", brightStr)
-				tc.logRemote(fmt.Sprintf("Commute auto-lighting applied: brightness %s -> %s", currB, brightStr))
+				tc.logRemote(fmt.Sprintf("Schedule lighting applied: brightness %s -> %s", currB, brightStr))
 			}
 			if warmVal, err := strconv.Atoi(warmStr); err == nil && warmVal >= 0 && warmVal <= 24 && warmStr != currW {
 				lipcSet("com.lab126.powerd", "schedAmberLevel", warmStr)
-				tc.logRemote(fmt.Sprintf("Commute auto-lighting applied: warmth %s -> %s", currW, warmStr))
+				tc.logRemote(fmt.Sprintf("Schedule lighting applied: warmth %s -> %s", currW, warmStr))
 			}
 		}
 	}

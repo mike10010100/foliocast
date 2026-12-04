@@ -1,16 +1,12 @@
 """
-Server identity and per-response authentication (security spec §2/§3).
+Server identity and per-response authentication for FolioCast v2.
 
-The release key (never present on the server) signs a small certificate that
-delegates trust to a per-build server Ed25519 key. For authenticated requests
-(``GET /dashboard.png``, ``GET /identity``) carrying a valid
-``X-Tracker-Nonce``, the server signs a message that binds the nonce, path,
-status, body hash and a fixed list of control headers, and returns it as
-``X-Tracker-Auth`` together with the certificate in ``X-Tracker-Cert``.
-
-If the ``cryptography`` package or the identity files are missing, signing is
-disabled (loudly) and the server keeps serving unsigned responses, which signed
-clients will refuse.
+The offline Ed25519 release key signs a small certificate delegating trust to a
+per-build server Ed25519 key. For authenticated requests (``GET /dashboard.png``,
+``GET /dashboards/<id>.png``, ``GET /identity``) carrying a valid
+``X-FolioCast-Nonce``, the server signs a canonical message binding the nonce,
+path, status, body SHA-256, and every control header in ``SIGNED_HEADERS``,
+returning ``X-FolioCast-Cert`` and ``X-FolioCast-Auth``.
 """
 
 if __name__ == "identity":
@@ -42,37 +38,30 @@ except ImportError:  # pragma: no cover - exercised only when the dep is missing
 
 KEY_NAME = "server_identity.key"
 CERT_NAME = "server_identity.cert.json"
-CERT_FORMAT = "transit-tracker-server-v1"
-RESP_FORMAT_V1 = "transit-tracker-resp-v1"
-RESP_FORMAT_V2 = "transit-tracker-resp-v2"
-RESP_FORMAT = RESP_FORMAT_V2
+CERT_FORMAT = "foliocast-server-v2"
+RESP_FORMAT = "foliocast-resp-v2"
 
-NONCE_HEADER = "X-Tracker-Nonce"
-CERT_HEADER = "X-Tracker-Cert"
-AUTH_HEADER = "X-Tracker-Auth"
+NONCE_HEADER = "X-FolioCast-Nonce"
+CERT_HEADER = "X-FolioCast-Cert"
+AUTH_HEADER = "X-FolioCast-Auth"
 
 _NONCE_RE = re.compile(r"\A[0-9a-f]{32}\Z")
 
-# Signed headers for v1 (legacy clients, e.g. v1.35.x)
-SIGNED_HEADERS_V1 = (
+SIGNED_HEADERS = (
     "etag",
-    "x-kindle-poll-interval",
-    "x-tracker-presentation",
-    "x-tracker-mode",
-    "x-tracker-action",
-    "x-tracker-diag",
-    "x-kindle-brightness",
-    "x-kindle-warmth",
-    "x-tracker-version",
-    "x-tracker-sha256",
-    "x-resolved-view",
-    "x-tracker-view",
+    "x-foliocast-poll-interval",
+    "x-foliocast-presentation",
+    "x-foliocast-mode",
+    "x-foliocast-action",
+    "x-foliocast-diag",
+    "x-foliocast-brightness",
+    "x-foliocast-warmth",
+    "x-foliocast-version",
+    "x-foliocast-sha256",
+    "x-foliocast-resolved-view",
+    "x-foliocast-view",
+    "x-foliocast-policy",
 )
-
-# Signed headers for v2 (mandated by spec §3 with policy header)
-SIGNED_HEADERS_V2 = SIGNED_HEADERS_V1 + ("x-tracker-policy",)
-
-SIGNED_HEADERS = SIGNED_HEADERS_V2
 
 
 class IdentityError(Exception):
@@ -100,12 +89,10 @@ def build_response_message(
     status: int,
     body: bytes,
     headers: Mapping[str, str],
-    resp_format: str = RESP_FORMAT_V2,
 ) -> bytes:
     """
-    Builds the §3 response message: fixed preamble lines, then one
-    `<name>=<value>` line per signed header (empty when the header is absent),
-    joined by LF with no trailing newline.
+    Builds the v2 canonical response message: fixed preamble lines, then one
+    ``<name>=<value>`` line per signed header (empty when absent), joined by LF.
     """
     if any("\r" in s or "\n" in s for s in (nonce, path)):
         raise IdentityError("CR or LF in nonce or path")
@@ -114,24 +101,20 @@ def build_response_message(
         if any("\r" in s or "\n" in s for s in (name, value)):
             raise IdentityError(f"CR or LF in header {name}")
         lower[name.lower()] = value
-    signed_hdrs = (
-        SIGNED_HEADERS_V1 if resp_format == RESP_FORMAT_V1 else SIGNED_HEADERS_V2
-    )
-    fmt_str = RESP_FORMAT_V1 if resp_format == RESP_FORMAT_V1 else RESP_FORMAT_V2
     lines = [
-        fmt_str,
+        RESP_FORMAT,
         f"nonce={nonce}",
         f"path={path}",
         f"status={int(status)}",
         f"body-sha256={hashlib.sha256(body).hexdigest()}",
     ]
-    for name in signed_hdrs:
+    for name in SIGNED_HEADERS:
         lines.append(f"{name}={lower.get(name, '')}")
     return "\n".join(lines).encode("utf-8")
 
 
 def cert_message(public_key_b64: str, issued_at: int) -> bytes:
-    """The §2 certificate message signed by the release key."""
+    """Canonical certificate message signed by the offline release key."""
     return "\n".join(
         [
             CERT_FORMAT,
@@ -201,12 +184,9 @@ class ServerIdentity:
         status: int,
         body: bytes,
         headers: Mapping[str, str],
-        resp_format: str = RESP_FORMAT_V2,
     ) -> list[tuple[str, str]]:
-        """Returns the X-Tracker-Cert / X-Tracker-Auth headers for a response."""
-        msg = build_response_message(
-            nonce, path, status, body, headers, resp_format=resp_format
-        )
+        """Returns the X-FolioCast-Cert / X-FolioCast-Auth headers for a response."""
+        msg = build_response_message(nonce, path, status, body, headers)
         return [(CERT_HEADER, self.cert_header), (AUTH_HEADER, self.sign(msg))]
 
 
@@ -223,8 +203,7 @@ def load_identity(
 ) -> tuple[Optional[ServerIdentity], str]:
     """
     Loads the server identity. Returns (identity, human-readable status).
-    identity is None when signing is unavailable; the status explains why.
-    Never raises.
+    identity is None when signing is unavailable. Never raises.
     """
     if not CRYPTO_AVAILABLE:
         return None, "the 'cryptography' package is not installed"

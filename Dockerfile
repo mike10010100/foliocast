@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1.7
-# Multi-architecture Dockerfile for FolioCast Server
+# Multi-architecture Dockerfile for FolioCast v2 Server
 # Supports linux/amd64 (x86_64 PC/servers) and linux/arm64 (Raspberry Pi 3/4/5, Apple Silicon)
 
-# Stage 1: Compile + sign the static Kindle ARM client (tracker-arm)
+# Stage 1: Compile + sign the static Kindle ARM client (foliocast-arm)
 #
 # The release signing key is provided as a BuildKit secret (never a build arg,
 # never copied into a layer). Its public half is embedded in the binary, the
-# binary is signed (tracker-arm.manifest.json), and a per-build server identity
+# binary is signed (foliocast-arm.manifest.json), and a per-build server identity
 # certificate is minted so devices can authenticate this server's responses.
 FROM golang:1.27-alpine AS builder
 ARG ALLOW_UNSIGNED_OTA=0
@@ -29,10 +29,8 @@ RUN --mount=type=secret,id=ota_signing_key \
     fi; \
     CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 \
         go build -ldflags="-s -w -X main.Version=${VERSION} -X main.OTAPublicKey=${PUB}" -o /out/foliocast-arm .; \
-    cp /out/foliocast-arm /out/tracker-arm; \
     if [ -n "$PUB" ]; then \
         go run ./cmd/otasign sign -key "$KEY" -version "$VERSION" -in /out/foliocast-arm -out /out/foliocast-arm.manifest.json; \
-        cp /out/foliocast-arm.manifest.json /out/tracker-arm.manifest.json; \
         go run ./cmd/otasign server-cert -key "$KEY" -out-key /out/server_identity.key -out-cert /out/server_identity.cert.json; \
         go run ./cmd/otasign verify -pub "$PUB" -manifest /out/foliocast-arm.manifest.json -in /out/foliocast-arm; \
     fi
@@ -47,7 +45,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Set default timezone to US Eastern for accurate schedule countdowns
+# Set default timezone (override via TZ env var or site.json)
 ENV TZ=America/New_York
 RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 
@@ -61,7 +59,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy server and dashboard rendering application files.
+# Copy server, providers, and bundled data files.
 # VERSION must be present at runtime: server.py reports it to clients.
 COPY VERSION .
 COPY server/ ./

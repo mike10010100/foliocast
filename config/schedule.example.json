@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "default_phase": "offpeak",
   "phases": {
     "peak": {
@@ -8,7 +8,8 @@
       "status_note": "",
       "lighting": { "brightness": 8, "warmth": 12 },
       "realtime": true,
-      "suspend": false
+      "suspend": false,
+      "views": ["transit_bus", "micromobility", "weather"]
     },
     "offpeak": {
       "poll_interval": 600,
@@ -16,7 +17,8 @@
       "status_note": "PRESS POWER BUTTON TO INTERACT",
       "lighting": { "brightness": 0, "warmth": 0 },
       "realtime": true,
-      "suspend": true
+      "suspend": true,
+      "views": ["transit_bus", "micromobility", "weather"]
     },
     "overnight": {
       "poll_interval": 3600,
@@ -24,13 +26,36 @@
       "status_note": "SLEEPING — back at {until} · press power to interact",
       "lighting": { "brightness": 0, "warmth": 0 },
       "realtime": false,
-      "suspend": true
+      "suspend": true,
+      "view": "weather",
+      "views": ["transit_bus", "micromobility", "weather"],
+      "interaction_view": "transit_bus"
     }
   },
   "windows": [
-    { "phase": "peak", "days": ["mon", "tue", "wed", "thu", "fri"], "start": "07:30", "end": "09:30", "view": "morning" },
-    { "phase": "peak", "days": ["mon", "tue", "wed", "thu", "fri"], "start": "16:30", "end": "19:00", "view": "evening" },
-    { "phase": "overnight", "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], "start": "22:00", "end": "06:00" }
+    {
+      "phase": "peak",
+      "days": ["mon", "tue", "wed", "thu", "fri"],
+      "start": "07:30",
+      "end": "09:30",
+      "view": "micromobility",
+      "views": ["micromobility", "transit_bus", "weather"]
+    },
+    {
+      "phase": "peak",
+      "days": ["mon", "tue", "wed", "thu", "fri"],
+      "start": "16:30",
+      "end": "19:00",
+      "view": "transit_bus",
+      "views": ["transit_bus", "micromobility", "weather"]
+    },
+    {
+      "phase": "overnight",
+      "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+      "start": "22:00",
+      "end": "06:00",
+      "view": "weather"
+    }
   ],
   "interaction": {
     "session_timeout": 90,

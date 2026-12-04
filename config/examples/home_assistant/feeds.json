@@ -1,0 +1,35 @@
+{
+  "version": 2,
+  "feeds": {
+    "ha_living_room": {
+      "type": "http_json",
+      "url": "http://homeassistant.local:8123/api/states/sensor.living_room_temperature",
+      "headers": {
+        "Authorization": "Bearer ${HA_TOKEN}"
+      },
+      "cache_ttl": 60
+    },
+    "ha_front_door": {
+      "type": "http_json",
+      "url": "http://homeassistant.local:8123/api/states/binary_sensor.front_door",
+      "headers": {
+        "Authorization": "Bearer ${HA_TOKEN}"
+      },
+      "cache_ttl": 30
+    },
+    "ha_thermostat": {
+      "type": "http_json",
+      "url": "http://homeassistant.local:8123/api/states/climate.main_floor",
+      "headers": {
+        "Authorization": "Bearer ${HA_TOKEN}"
+      },
+      "cache_ttl": 60
+    },
+    "weather": {
+      "type": "open_meteo"
+    },
+    "system": {
+      "type": "system"
+    }
+  }
+}

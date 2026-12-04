@@ -1,6 +1,6 @@
-// Package otasig implements the transit-tracker release-signing protocol
-// (security spec v1): the signed release manifest (§1), the server identity
-// certificate (§2) and per-response authentication (§3).
+// Package otasig implements the FolioCast v2 release-signing protocol:
+// the signed release manifest (§1), the server identity certificate (§2),
+// and per-response authentication (§3).
 //
 // Every signed message is a set of UTF-8 lines joined by "\n" with no
 // trailing newline. All base64 is standard base64 with padding and all hex is
@@ -27,11 +27,9 @@ import (
 // Protocol format identifiers. They are the first line of each signed message
 // and the "format" field of the JSON documents.
 const (
-	ManifestFormat   = "transit-tracker-ota-v1"
-	CertFormat       = "transit-tracker-server-v1"
-	ResponseFormatV1 = "transit-tracker-resp-v1"
-	ResponseFormatV2 = "transit-tracker-resp-v2"
-	ResponseFormat   = ResponseFormatV2
+	ManifestFormat = "foliocast-ota-v2"
+	CertFormat     = "foliocast-server-v2"
+	ResponseFormat = "foliocast-resp-v2"
 )
 
 // Size bounds shared by the client and the build tooling.
@@ -44,47 +42,28 @@ const (
 
 // Header names used by per-response authentication.
 const (
-	NonceHeader = "X-Tracker-Nonce"
-	CertHeader  = "X-Tracker-Cert"
-	AuthHeader  = "X-Tracker-Auth"
+	NonceHeader = "X-FolioCast-Nonce"
+	CertHeader  = "X-FolioCast-Cert"
+	AuthHeader  = "X-FolioCast-Auth"
 )
 
-// SignedHeadersV1 lists the response header names covered by v1 signatures.
-var SignedHeadersV1 = []string{
-	"etag",
-	"x-kindle-poll-interval",
-	"x-tracker-presentation",
-	"x-tracker-mode",
-	"x-tracker-action",
-	"x-tracker-diag",
-	"x-kindle-brightness",
-	"x-kindle-warmth",
-	"x-tracker-version",
-	"x-tracker-sha256",
-	"x-resolved-view",
-	"x-tracker-view",
-}
-
-// SignedHeadersV2 lists the response header names covered by v2 signatures (§3).
-var SignedHeadersV2 = []string{
-	"etag",
-	"x-kindle-poll-interval",
-	"x-tracker-presentation",
-	"x-tracker-mode",
-	"x-tracker-action",
-	"x-tracker-diag",
-	"x-kindle-brightness",
-	"x-kindle-warmth",
-	"x-tracker-version",
-	"x-tracker-sha256",
-	"x-resolved-view",
-	"x-tracker-view",
-	"x-tracker-policy",
-}
-
 // SignedHeaders lists, in signing order, the lowercase response header names
-// covered by a response signature (§3). Treat it as read-only.
-var SignedHeaders = SignedHeadersV2
+// covered by a v2 response signature (§3). Treat it as read-only.
+var SignedHeaders = []string{
+	"etag",
+	"x-foliocast-poll-interval",
+	"x-foliocast-presentation",
+	"x-foliocast-mode",
+	"x-foliocast-action",
+	"x-foliocast-diag",
+	"x-foliocast-brightness",
+	"x-foliocast-warmth",
+	"x-foliocast-version",
+	"x-foliocast-sha256",
+	"x-foliocast-resolved-view",
+	"x-foliocast-view",
+	"x-foliocast-policy",
+}
 
 var (
 	versionRe = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
@@ -344,7 +323,7 @@ func VerifyCert(releasePub ed25519.PublicKey, data []byte) (ed25519.PublicKey, C
 	return serverPub, c, nil
 }
 
-// VerifyCertHeader decodes an X-Tracker-Cert header value (base64 of the
+// VerifyCertHeader decodes an X-FolioCast-Cert header value (base64 of the
 // certificate JSON) and verifies it like VerifyCert.
 func VerifyCertHeader(releasePub ed25519.PublicKey, header string) (ed25519.PublicKey, error) {
 	raw, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(header))
@@ -382,23 +361,19 @@ func NewNonce() (string, error) {
 // ValidNonce reports whether s matches ^[0-9a-f]{32}$.
 func ValidNonce(s string) bool { return nonceRe.MatchString(s) }
 
-// ResponseMessageFor builds the bytes signed for an authenticated response for the given format.
+// ResponseMessage builds the bytes signed for an authenticated v2 response.
 // bodySHA256Hex is the hex SHA-256 of the exact body bytes (sha256("") when
 // the body is empty). Header values containing CR or LF are rejected.
-func ResponseMessageFor(format string, nonce, path string, status int, bodySHA256Hex string, headers HeaderGetter) ([]byte, error) {
-	signedHdrs := SignedHeadersV2
-	if format == ResponseFormatV1 {
-		signedHdrs = SignedHeadersV1
-	}
-	lines := make([]string, 0, 5+len(signedHdrs))
+func ResponseMessage(nonce, path string, status int, bodySHA256Hex string, headers HeaderGetter) ([]byte, error) {
+	lines := make([]string, 0, 5+len(SignedHeaders))
 	lines = append(lines,
-		format,
+		ResponseFormat,
 		"nonce="+nonce,
 		"path="+path,
 		"status="+strconv.Itoa(status),
 		"body-sha256="+bodySHA256Hex,
 	)
-	for _, name := range signedHdrs {
+	for _, name := range SignedHeaders {
 		v := ""
 		if headers != nil {
 			v = headers.Get(name)
@@ -416,12 +391,7 @@ func ResponseMessageFor(format string, nonce, path string, status int, bodySHA25
 	return joinLines(lines...), nil
 }
 
-// ResponseMessage builds the bytes signed for an authenticated response using the default v2 format.
-func ResponseMessage(nonce, path string, status int, bodySHA256Hex string, headers HeaderGetter) ([]byte, error) {
-	return ResponseMessageFor(ResponseFormatV2, nonce, path, status, bodySHA256Hex, headers)
-}
-
-// SignResponse returns the base64 X-Tracker-Auth value for a response.
+// SignResponse returns the base64 X-FolioCast-Auth value for a response.
 func SignResponse(serverPriv ed25519.PrivateKey, nonce, path string, status int, bodySHA256Hex string, headers HeaderGetter) (string, error) {
 	if len(serverPriv) != ed25519.PrivateKeySize {
 		return "", fmt.Errorf("%w: server key is %d bytes", ErrKey, len(serverPriv))
@@ -436,34 +406,16 @@ func SignResponse(serverPriv ed25519.PrivateKey, nonce, path string, status int,
 	return sign(serverPriv, msg), nil
 }
 
-// VerifyResponse verifies an X-Tracker-Auth signature over a response.
-// It verifies against the modern v2 format first. It falls back to v1 ONLY when
-// X-Tracker-Policy is absent (genuine pre-v1.36 servers); responses carrying
-// X-Tracker-Policy MUST verify under v2 so a MITM cannot downgrade to v1 and
-// tamper with unauthenticated policy directives.
+// VerifyResponse verifies an X-FolioCast-Auth signature strictly under foliocast-resp-v2.
 func VerifyResponse(serverPub ed25519.PublicKey, nonce, path string, status int, bodySHA256Hex string, headers HeaderGetter, sigB64 string) error {
 	if !ValidNonce(nonce) {
 		return ErrNonce
 	}
-	// Try v2 format first
-	msgV2, err := ResponseMessageFor(ResponseFormatV2, nonce, path, status, bodySHA256Hex, headers)
+	msg, err := ResponseMessage(nonce, path, status, bodySHA256Hex, headers)
 	if err != nil {
 		return err
 	}
-	errV2 := verify(serverPub, msgV2, sigB64)
-	if errV2 == nil {
-		return nil
-	}
-	// Refuse v1 downgrade whenever X-Tracker-Policy is present in the response
-	if headers != nil && headers.Get("X-Tracker-Policy") != "" {
-		return errV2
-	}
-	// Fall back to v1 format for backward compatibility with pre-v1.36 servers
-	msgV1, err := ResponseMessageFor(ResponseFormatV1, nonce, path, status, bodySHA256Hex, headers)
-	if err != nil {
-		return err
-	}
-	return verify(serverPub, msgV1, sigB64)
+	return verify(serverPub, msg, sigB64)
 }
 
 // ---------------------------------------------------------------------------

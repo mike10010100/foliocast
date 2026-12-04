@@ -1,0 +1,40 @@
+{
+  "version": 2,
+  "feeds": {
+    "ch_transit": {
+      "type": "gtfs",
+      "agency": "SBB / VBZ",
+      "mode": "rail",
+      "static_url": "https://opentransportdata.swiss/en/dataset/timetable-2025-gtfs2020/permalink",
+      "trip_updates_url": "https://api.opentransportdata.swiss/la/gtfs-rt",
+      "headers": {
+        "Authorization": "${OPENTRANSPORTDATA_KEY}"
+      },
+      "stops": [
+        {
+          "id": "8503000",
+          "name": "Zürich HB",
+          "subtitle": "SBB / S-Bahn • Hauptbahnhof",
+          "lat": 47.3779,
+          "lon": 8.5402
+        }
+      ],
+      "title": "Zürich HB Departures",
+      "subtitle": "SBB & VBZ • GTFS-RT",
+      "limit": 6
+    },
+    "publibike": {
+      "type": "gbfs",
+      "network": "PubliBike Zürich",
+      "gbfs_url": "https://api.publibike.ch/v1/public/gbfs/gbfs.json",
+      "max_stations": 6,
+      "max_walk_minutes": 15
+    },
+    "weather": {
+      "type": "open_meteo"
+    },
+    "system": {
+      "type": "system"
+    }
+  }
+}

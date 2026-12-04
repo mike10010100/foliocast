@@ -1,6 +1,6 @@
 # FolioCast Documentation Hub
 
-Welcome to the **FolioCast** technical documentation. This hub covers quick local exploration, Kindle Paperwhite 5 deployment, system architecture, HTTP APIs, cryptographic security, and developer quality gates.
+Welcome to the **FolioCast v2** technical documentation. This hub covers quick local exploration, worldwide transit/IoT feed configuration, Kindle Paperwhite 5 deployment, system architecture, HTTP APIs, cryptographic security, and developer quality gates.
 
 ---
 
@@ -8,10 +8,10 @@ Welcome to the **FolioCast** technical documentation. This hub covers quick loca
 
 | Document | Target Audience | Primary Focus |
 |---|---|---|
-| **[Architecture & System Design](architecture.md)** | System Engineers & Maintainers | System topology, multi-tier arrival engine, native canvas rendering, modular DSL, schedule governor, location discovery, and fleet registry. |
-| **[Hardware & Kindle Paperwhite Guide](hardware_kindle.md)** | Kindle Deployers & Hardware Users | PW5 hardware specs, jailbreak prerequisites, automated USB installer, bootstrap launcher, touch controls, `lipc` power management, and FAQ. |
-| **[HTTP API & Protocol Reference](api.md)** | Developers & Integrators | Rendering endpoints, telemetry headers, JSON schemas, OTA distribution, schedule & location APIs, custom dashboards, and control plane commands. |
-| **[Security Specification & Cryptographic Model](security.md)** | Security Auditors & Developers | Ed25519 root trust chain, signed OTA manifests, server identity certificates, constant-time verification, control-plane auth, CSP, and container hardening. |
+| **[Architecture & System Design](architecture.md)** | System Engineers & Maintainers | System topology, site/feed/observation model, worldwide GTFS/GBFS/weather providers, declarative DSL, schedule v2, fleet registry, and Go client. |
+| **[Hardware & Kindle Paperwhite Guide](hardware_kindle.md)** | Kindle Deployers & Hardware Users | PW5 hardware specs, jailbreak prerequisites, automated USB installer, `FolioCast.sh` launcher, dynamic touch zones, `lipc` power management, and FAQ. |
+| **[HTTP API & Protocol Reference](api.md)** | Developers & Integrators | Rendering endpoints, `X-FolioCast-*` telemetry headers, Site/Feeds/Schedule APIs, OTA distribution, custom dashboards, and POST-only control plane. |
+| **[Security Specification & Cryptographic Model](security.md)** | Security Auditors & Developers | Ed25519 trust chain, `foliocast-*-v2` signing formats, constant-time verification, control-plane auth, probe quarantine, CSP, and container hardening. |
 | **[Developer Guide & Quality Verification](development.md)** | Contributors & CI/CD Engineers | `mise` toolchain (Go 1.27, Python 3.14), Makefile targets, linters, fuzzing & mutation testing, coverage gates, and CI/CD release pipelines. |
 
 ---
@@ -20,66 +20,59 @@ Welcome to the **FolioCast** technical documentation. This hub covers quick loca
 
 ### "I just want to run the dashboard and see it working."
 1. Follow the **[Quick Start Guide](../README.md#quick-start--2-minutes)** to launch FolioCast via Docker Compose or Python.
-2. Open [`http://localhost:8000`](http://localhost:8000) in your web browser to view the interactive dashboard, fleet table, and schedule editor.
-3. Open [`http://localhost:8000/dashboard.png?kindle=pw5&rotate=0`](http://localhost:8000/dashboard.png?kindle=pw5&rotate=0) to inspect the native 300 PPI Kindle PW5 e-ink rendering in landscape orientation.
+2. Open [`http://localhost:8000`](http://localhost:8000) in your web browser to view the live dashboard preview, Site/Feeds/Schedule editors, and fleet manager.
+3. Preview any built-in view at native Kindle PW5 landscape resolution: [`transit_bus`](http://localhost:8000/dashboards/transit_bus.png?kindle=pw5&rotate=0), [`transit_rail`](http://localhost:8000/dashboards/transit_rail.png?kindle=pw5&rotate=0), [`micromobility`](http://localhost:8000/dashboards/micromobility.png?kindle=pw5&rotate=0), or [`weather`](http://localhost:8000/dashboards/weather.png?kindle=pw5&rotate=0).
+
+### "I want to configure FolioCast for my city, transit agency, or smart home."
+1. Browse **[`config/examples/`](../config/examples/README.md)** for ready-to-copy packs:
+   - `njt_bus_hoboken/` — NJ Transit Bus Route 126 + Citi Bike (Hoboken, NJ)
+   - `njt_rail_hoboken/` — NJ Transit Rail DepartureVision (`transit_rail`)
+   - `generic_gtfs_boston/` — Generic GTFS Static+RT (MBTA) + Generic GBFS (Bluebikes)
+   - `zurich_metric/` — Metric European setup (`°C`, `km/h`, `Europe/Zurich`)
+   - `home_assistant/` — Non-transit smart-home dashboard (`http_json` with `${HA_TOKEN}`)
+2. Customize `config/site.json` (coordinates, units, timezone) and `config/feeds.json` (data providers), or edit them live in the Web UI / via `POST /api/site` and `POST /api/feeds`.
+3. See **[Site, Feed & Provider Architecture](architecture.md#21-site-configuration-feed-registry--typed-observations)** and **[Site & Feeds Configuration API](api.md#5-site--feeds-configuration-api)**.
 
 ### "I have a Kindle Paperwhite and want to set it up."
 1. Ensure your device is jailbroken (e.g. **WinterBreak** or **LanguageBreak** on FW 5.14.x–5.18.x).
-2. Follow the automated USB installer or manual setup in **[Kindle Installation](hardware_kindle.md#3-installation)**.
-3. Review the **[Touch Gestures & Button Zones](hardware_kindle.md#4-touch-gestures--button-zones)** to learn about the bottom button bar, brightness toggle, and hardware power button behavior.
-4. If your Kindle cannot locate the server automatically or you need to exit dedicated sleep mode, consult **[Troubleshooting & FAQ](hardware_kindle.md#7-troubleshooting--faq)**.
+2. Run `./scripts/install_kindle_usb.sh` or copy `FolioCast.sh` manually as described in **[Kindle Installation](hardware_kindle.md#3-installation)**.
+3. Review **[Touch Gestures & Button Zones](hardware_kindle.md#4-touch-gestures--button-zones)** and **[Troubleshooting & FAQ](hardware_kindle.md#7-troubleshooting--faq)**.
 
 ### "I want to adjust commute hours, screen dimming, or poll rates."
-1. Open the Web UI at `http://localhost:8000` and scroll to **State Machine Schedule**.
-2. Use the in-browser JSON editor to customize phases and time windows, then click **Save & Apply Schedule** (non-destructive auto-refresh pauses page reloads while editing).
-3. For file-based configuration, copy `config/schedule.example.json` to `config/schedule.json` and edit it directly (hot-reloads automatically).
-4. Detailed state machine behavior is documented in **[Schedule State Machine](architecture.md#24-schedule-state-machine-serverstate_machinepy-serverschedulepy)**.
-
-### "I want to customize my home location, bus stops, or Citi Bike stations."
-1. Copy `config/location.example.json` to `config/location.json` and set your coordinates, address, and transit preferences (or set `TRACKER_*` env vars in `.env`).
-2. FolioCast automatically discovers the nearest Citi Bike stations and pairs the closest inbound Washington St and Clinton St Route 126 stops.
-3. For runtime inspection and updates, call `GET /api/location` or `POST /api/location` (documented in **[Location Configuration & Auto-Discovery API](api.md#5-location-configuration--auto-discovery-api)**).
-4. See **[Location Configuration & Multi-Modal Transit Auto-Discovery](architecture.md#26-location-configuration--multi-modal-transit-auto-discovery-serverlocationpy-servercitibike_discoverypy-servertransit_providerpy-servertransit_catalogpy)** for the provider design and pedestrian geometry model.
+1. Open the Web UI at `http://localhost:8000` and edit **Schedule State Machine**, or copy `config/schedule.example.json` to `config/schedule.json` (hot-reloads automatically).
+2. See **[Schedule State Machine](architecture.md#23-schedule-state-machine-serverstate_machinepy)** for `version: 2` phase, window, `views`, and `interaction_view` behavior.
 
 ### "I want to inspect or audit the security model."
-1. Read the **[Cryptographic Trust Chain](security.md#1-cryptographic-trust-chain)** to understand how Ed25519 keys authenticate OTA updates and server responses.
-2. Review **[Constant-Time Timing Attack Defenses](security.md#4-constant-time-timing-attack-defenses)** to verify timing side-channel mitigations.
-3. Inspect **[Control Plane Authentication & Web UI Hardening](security.md#5-control-plane-authentication--web-ui-hardening)** governing administrative tokens and Content Security Policy (CSP).
+1. Read **[Cryptographic Trust Chain](security.md#1-cryptographic-trust-chain)** for Ed25519 root keys, `foliocast-ota-v2`, `foliocast-server-v2`, and `foliocast-resp-v2`.
+2. Review **[Constant-Time Timing Attack Defenses](security.md#4-constant-time-timing-attack-defenses)** and **[Control Plane Authentication & Probe Quarantine](security.md#5-control-plane-authentication--web-ui-hardening)**.
 
 ### "I want to contribute code or run verification tests."
 1. Read **[Prerequisites](development.md#1-prerequisites)** to set up `mise` (Go 1.27, Python 3.14, linters).
-2. Run `make check` to execute format checks, linters, Mermaid validation, tests, audits, and coverage gates across all stacks.
-3. Review the non-negotiable engineering invariants in [`AGENTS.md`](../AGENTS.md).
+2. Run `make check` and review the invariants in [`AGENTS.md`](../AGENTS.md).
 
 ---
 
 ## Key Concepts & Terminology
 
-- **Multi-Tier Arrival Engine**: Queries NJ Transit's GTFS-BUS static schedule merged with GTFS-RT protobuf trip updates and vehicle occupancy first; if unavailable, falls back to NJ Transit DepartureVision (BUSDV2 JSON) and NJ Transit's public GraphQL API without interrupting the display.
-- **Multi-Corridor Transit Auto-Discovery**: Evaluates user coordinates against a curated 14-stop Route 126 catalog to pair the closest inbound Washington St stop with the closest inbound Clinton St stop using pedestrian walking distance (1.25× urban circuity, 80 m/min).
-- **Adaptive Layout Engine**: When coordinates fall outside Citi Bike coverage or micro-mobility is disabled, the morning layout dynamically expands bus departure cards to full height with zero dead space.
-- **Hero Presentation Views**:
-  - `morning` (5:00 AM – 12:00 PM): Citi Bike dock & e-bike hero with compact Route 126 bus bar.
-  - `evening` (12:00 PM – 5:00 AM): Route 126 departure hero (showing live minute countdowns, clock times for 60+ min horizons, and honest `ON TIME` vs `SCHEDULED` badges) with Citi Bike summary bar.
-  - `weather`: Current conditions, 3-column telemetry grid, precipitation probability gauge, and 4-day forecast strip.
-- **Conditional Polling (ETag 304)**: The Kindle client requests images with `If-None-Match`. When rendered pixels have not changed, the server returns `304 Not Modified`, conserving Wi-Fi radio power and preventing unnecessary e-ink screen flashes.
-- **Cascading Discovery**:
-  - **Bootstrap Launcher (`FolioCast.sh`)**: Tier 1 mDNS (`foliocast.local`) → Tier 2 default gateway & ARP neighbors → Tier 3 batched `/24` subnet sweep, verified against `/identity` and `/healthz`.
-  - **Go Client (`client-go/discovery.go`)**: UDP broadcast (`FOLIOCAST_DISCOVER` / `FOLIOCAST_OFFER` on port 8001) → parallel `/24` subnet sweep, authenticated via signed `/identity` responses.
-- **Interaction Overlay**: Client-side state machine (`idle` → `session` → `hold`) coordinating frontlight illumination, manual view holds, and temporary fast-polling on physical device interaction.
+- **Site vs. Feeds Separation**: `config/site.json` stores pure geographic identity (coordinates, city, units, timezone); `config/feeds.json` binds arbitrary feed IDs to pluggable providers (`gtfs`, `gbfs`, `open_meteo`, `njt_bus`, `njt_rail`, `citibike_nyc`, `http_json`, `static`, `system`).
+- **Typed `Observation[T]` Envelopes**: Every provider returns an `Observation` carrying `status` (`ok`, `stale`, `empty`, `error`), `as_of`, `source`, `is_live`, `is_mock`, and `error`, allowing widgets to render honest stale or outage cards without fabricating data.
+- **Demand-Driven `FeedManager`**: Only queries feeds referenced by the rendered dashboard (`DashboardSpec.referenced_feeds()`), and automatically invalidates cached provider state whenever `site.json` or `feeds.json` changes.
+- **Unified Declarative Views**: Built-in views (`transit_bus`, `transit_rail`, `micromobility`, `weather`) and custom `config/dashboards/*.json` layouts all render through the same rect-bound DSL (`server/dashboard_dsl.py`).
+- **Dynamic Policy Touch Zones (`X-FolioCast-Policy` `v=2`)**: The server sends `views=<v1,v2,v3>` inside the signed policy header so the Kindle client dynamically maps bottom-bar buttons without hardcoding view names.
+- **Conditional Polling (ETag 304)**: The Kindle sends `If-None-Match`; unchanged renders return `304 Not Modified` (still carrying frontlight, policy, action, and OTA headers) so the panel skips unnecessary e-ink refreshes.
 
 ---
 
 ## Frequently Asked Questions
 
 ### Do I need a Kindle to use FolioCast?
-No. You can view and manage FolioCast in any desktop or mobile browser at `http://localhost:8000`, or embed `/dashboard.png` (or `/dashboards/<id>.png`) into Home Assistant or any e-ink / smart display.
+No. View and manage FolioCast in any browser at `http://localhost:8000`, or embed `/dashboard.png` / `/dashboards/<id>.png` in Home Assistant or any e-ink display.
 
 ### Where is the control token stored?
-If `TRACKER_CONTROL_TOKEN` is not explicitly set in `.env` or container environment variables, the server generates a cryptographically random 128-bit hex token on first start, logs it to stdout, and persists it with `0600` permissions at `<CACHE_DIR>/control_token` (`/app/cache/control_token` in Docker, or `cache/control_token` locally).
+If `FOLIOCAST_CONTROL_TOKEN` is unset in `.env` or container environment variables, the server generates a cryptographically random 128-bit hex token on first start, logs it to stdout, and saves it (`0600`) at `<CACHE_DIR>/control_token` (`/app/cache/control_token` in Docker, or `cache/control_token` locally).
 
-### What Kindle models are supported?
-The client is built and tested for **Kindle Paperwhite 5 (11th Gen, 2021)** running 32-bit Linux ARMv7 (`GOARM=7`). The server dynamically detects panel geometry from client `w` and `h` query parameters and supports both standard 800×480 displays and native 1648×1236 PW5 panels.
+### Can Kindles running v1.x auto-OTA to v2.0.0?
+No. `v2.0.0` is a clean breaking protocol release (`X-FolioCast-*` headers, `foliocast-*-v2` signing formats, `foliocast-arm` binary). Re-flash existing Kindles over USB once with `./scripts/install_kindle_usb.sh`; all subsequent `v2.x` releases update seamlessly over the air.
 
-### How does the Kindle update itself?
-The Go binary reads `X-Tracker-Version` and `X-Tracker-SHA256` headers on authenticated dashboard polls. When a newer signed release is available, it fetches the signed manifest and binary, verifies the Ed25519 signature, strict SemVer increase, exact byte size, and SHA-256 digest, updates the on-device backup, and hot-reloads via `syscall.Exec`. It also embeds `FolioCast.sh` via `//go:embed` and atomically self-updates the launcher script on disk.
+### How does the Kindle update itself on v2.x?
+`foliocast-arm` checks `X-FolioCast-Version` and `X-FolioCast-SHA256` on authenticated polls, downloads `/foliocast-arm.manifest` and `/foliocast-arm`, verifies the `foliocast-ota-v2` Ed25519 signature, strict SemVer increase, exact byte size, and constant-time SHA-256 digest, updates `/mnt/us/documents/foliocast_backup`, and hot-reloads via `syscall.Exec`. It also embeds `FolioCast.sh` via `//go:embed` to self-update the launcher script on disk.

@@ -74,22 +74,6 @@ func TestEnterSuspend_ReportsElapsed(t *testing.T) {
 	}
 }
 
-func TestReleaseScreenSaver(t *testing.T) {
-	patchRuntime(t)
-	var setKey, setVal string
-	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
-		if name == "lipc-set-prop" && len(arg) >= 4 {
-			setKey, setVal = arg[2], arg[3]
-		}
-		return exec.CommandContext(ctx, "true")
-	}
-	tc := NewTrackerClient("http://127.0.0.1:8000", "auto")
-	tc.releaseScreenSaver()
-	if setKey != "preventScreenSaver" || setVal != "0" {
-		t.Errorf("expected preventScreenSaver=0, got %s=%s", setKey, setVal)
-	}
-}
-
 func TestSleepModeHoldsScreensaverWhileRendering(t *testing.T) {
 	patchRuntime(t)
 	png := []byte{0x89, 0x50, 0x4E, 0x47}
@@ -98,7 +82,7 @@ func TestSleepModeHoldsScreensaverWhileRendering(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		w.Header().Set("X-Kindle-Poll-Interval", "1")
+		w.Header().Set("X-FolioCast-Poll-Interval", "1")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -152,7 +136,7 @@ func TestRunSleepLoop_WallClockKeepsRefreshing(t *testing.T) {
 			return
 		}
 		atomic.AddInt32(&fetches, 1)
-		w.Header().Set("X-Kindle-Poll-Interval", "1")
+		w.Header().Set("X-FolioCast-Poll-Interval", "1")
 		w.Header().Set("ETag", `"x"`)
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
@@ -199,7 +183,7 @@ func TestRunSleepLoop_SuspendArmsWifiAndSleeps(t *testing.T) {
 			return
 		}
 		atomic.AddInt32(&fetches, 1)
-		w.Header().Set("X-Kindle-Poll-Interval", "600") // >= minSuspendInterval
+		w.Header().Set("X-FolioCast-Poll-Interval", "600") // >= minSuspendInterval
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -302,7 +286,7 @@ func TestRunSleepLoop_ArmFailureFallsBackToWallClock(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -433,7 +417,7 @@ func TestInteractionAwake_TimesOutAndResets(t *testing.T) {
 	patchRuntime(t)
 	png := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -478,7 +462,7 @@ func TestInteractionAwake_TouchKeepsAlive(t *testing.T) {
 	patchRuntime(t)
 	png := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -514,7 +498,7 @@ func TestRunSleepLoop_PowerButtonWake(t *testing.T) {
 	patchRuntime(t)
 	png := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -577,7 +561,7 @@ func TestRunSleepLoop_SuspendFailureFallback(t *testing.T) {
 	patchRuntime(t)
 	png := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -653,7 +637,7 @@ func TestRunSleepLoop_ArmSysfsWakeFailure(t *testing.T) {
 	patchRuntime(t)
 	png := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -703,7 +687,7 @@ func TestInteractionAwake_RefreshChannelAndInitialCancel(t *testing.T) {
 	var fetchCount int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&fetchCount, 1)
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -766,8 +750,8 @@ func TestRunSleepLoop_PolicySuspendFalseStaysAwake(t *testing.T) {
 	patchRuntime(t)
 	png := []byte{0x89, 0x50, 0x4E, 0x47}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
-		w.Header().Set("X-Tracker-Policy", "v=1;phase=peak;suspend=0;session=90;fast=600;hold=2700;sl=8,12")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Policy", "v=2;phase=peak;suspend=0;session=90;fast=600;hold=2700;sl=8,12")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -819,8 +803,8 @@ func TestRunSleepLoop_BoundaryClampedWake(t *testing.T) {
 	png := []byte{0x89, 0x50, 0x4E, 0x47}
 	untilEpoch := time.Now().Add(180 * time.Second).Unix()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
-		w.Header().Set("X-Tracker-Policy", fmt.Sprintf("v=1;phase=offpeak;until=%d;suspend=1;session=90;fast=600;hold=2700;sl=8,12", untilEpoch))
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Policy", fmt.Sprintf("v=2;phase=offpeak;until=%d;suspend=1;session=90;fast=600;hold=2700;sl=8,12", untilEpoch))
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -898,12 +882,12 @@ func TestRunSleepLoop_NeverReleasesScreenSaverAcrossSuspendAndPeakTransition(t *
 		n := atomic.AddInt32(&pollCount, 1)
 		if n == 1 {
 			// Poll 1: offpeak (suspend=1)
-			w.Header().Set("X-Kindle-Poll-Interval", "600")
-			w.Header().Set("X-Tracker-Policy", "v=1;phase=offpeak;suspend=1;session=90;fast=600;hold=2700;sl=8,12")
+			w.Header().Set("X-FolioCast-Poll-Interval", "600")
+			w.Header().Set("X-FolioCast-Policy", "v=2;phase=offpeak;suspend=1;session=90;fast=600;hold=2700;sl=8,12")
 		} else {
 			// Poll 2+: morning commute peak (suspend=0)
-			w.Header().Set("X-Kindle-Poll-Interval", "60")
-			w.Header().Set("X-Tracker-Policy", "v=1;phase=peak;suspend=0;session=90;fast=600;hold=2700;sl=8,12")
+			w.Header().Set("X-FolioCast-Poll-Interval", "60")
+			w.Header().Set("X-FolioCast-Policy", "v=2;phase=peak;suspend=0;session=90;fast=600;hold=2700;sl=8,12")
 		}
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
@@ -977,7 +961,7 @@ func TestInteractionAwake_ClearsFrontlightOnExit(t *testing.T) {
 	patchRuntime(t)
 	png := []byte{0x89, 0x50, 0x4E, 0x47}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))
@@ -1040,8 +1024,8 @@ func TestRunSleepLoop_AwakeBranchClampsToBoundary(t *testing.T) {
 			return
 		}
 		atomic.AddInt32(&pollCount, 1)
-		w.Header().Set("X-Kindle-Poll-Interval", "600")
-		w.Header().Set("X-Tracker-Policy", fmt.Sprintf("v=1;phase=offpeak;until=%d;suspend=0;session=90;fast=600;hold=2700;sl=8,12", untilEpoch))
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Policy", fmt.Sprintf("v=2;phase=offpeak;until=%d;suspend=0;session=90;fast=600;hold=2700;sl=8,12", untilEpoch))
 		w.WriteHeader(http.StatusOK)
 		w.Write(png)
 	}))

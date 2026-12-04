@@ -88,11 +88,11 @@ jobs:
           PUB=$(go run ./cmd/otasign pubkey -key "$KEY")
           VERSION=$(tr -d '[:space:]' < ../VERSION)
           CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build \
-            -ldflags="-s -w -X main.Version=${VERSION} -X main.OTAPublicKey=${PUB}" -o ../tracker-arm .
-          go run ./cmd/otasign sign -key "$KEY" -version "$VERSION" -in ../tracker-arm -out ../tracker-arm.manifest.json
+            -ldflags="-s -w -X main.Version=${VERSION} -X main.OTAPublicKey=${PUB}" -o ../foliocast-arm .
+          go run ./cmd/otasign sign -key "$KEY" -version "$VERSION" -in ../foliocast-arm -out ../foliocast-arm.manifest.json
           go run ./cmd/otasign server-cert -key "$KEY" -out-key "$RUNNER_TEMP/server_identity.key" -out-cert "$RUNNER_TEMP/server_identity.cert.json"
-          go run ./cmd/otasign verify -pub "$PUB" -manifest ../tracker-arm.manifest.json -in ../tracker-arm
-          ls -lh ../tracker-arm
+          go run ./cmd/otasign verify -pub "$PUB" -manifest ../foliocast-arm.manifest.json -in ../foliocast-arm
+          ls -lh ../foliocast-arm
 
   shell:
     name: Shell scripts (syntax, shellcheck, tests)
@@ -174,12 +174,14 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm --entrypoint sh foliocast:ci -c \
-            'test -s tracker-arm && test -s tracker-arm.manifest.json && test -s server_identity.cert.json && test -s server_identity.key && command -v setpriv'
-          docker run -d --name tt -p 18000:8000 foliocast:ci
+            'test -s foliocast-arm && test -s foliocast-arm.manifest.json && test -s server_identity.cert.json && test -s server_identity.key && command -v setpriv'
+          docker run -d --name fc-ci -p 18000:8000 foliocast:ci
           for i in $(seq 1 30); do curl -fsS http://localhost:18000/healthz && break; sleep 1; done
-          curl -fsS -o /dev/null http://localhost:18000/tracker-arm.manifest
-          docker top tt | grep 'server.py' | grep -vq '^root'
-          docker rm -f tt
+          curl -fsS -o /dev/null http://localhost:18000/foliocast-arm.manifest
+          curl -fsS -o /dev/null http://localhost:18000/api/site
+          curl -fsS -o /dev/null http://localhost:18000/api/feeds
+          docker top fc-ci | grep 'server.py' | grep -vq '^root'
+          docker rm -f fc-ci
 
   release:
     name: Auto-Create GitHub Release

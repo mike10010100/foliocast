@@ -18,7 +18,7 @@ func FuzzVerifyManifest(f *testing.F) {
 	}
 	f.Add([]byte(`{}`))
 	f.Add([]byte(`{"format":"invalid"}`))
-	f.Add([]byte(`{"format":"transit-tracker-ota-v1","version":"1.0.0","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size":100,"signature":""}`))
+	f.Add([]byte(`{"format":"foliocast-ota-v2","version":"2.0.0","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size":100,"signature":""}`))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		m, err := VerifyManifest(relPub, data)
@@ -49,7 +49,7 @@ func FuzzVerifyCert(f *testing.F) {
 		}
 	}
 	f.Add([]byte(`{}`))
-	f.Add([]byte(`{"format":"transit-tracker-server-v1","public_key":"invalid","issued_at":123,"signature":""}`))
+	f.Add([]byte(`{"format":"foliocast-server-v2","public_key":"invalid","issued_at":123,"signature":""}`))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_, _, _ = VerifyCert(relPub, data)

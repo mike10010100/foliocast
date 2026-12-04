@@ -311,7 +311,7 @@ func TestGatherLauncherInfo_ListsPaths(t *testing.T) {
 		"/mnt/us/emergency.sh",
 		"--- /etc/crontab/root ---",
 		"--- /var/local/kmc/run_hotfix.sh ---",
-		"--- /mnt/us/documents/BusTracker.sh ---",
+		"--- /mnt/us/documents/FolioCast.sh ---",
 		"--- process tree ---",
 	} {
 		if !strings.Contains(out, want) {
@@ -375,132 +375,39 @@ func TestRunAction_Allowlist(t *testing.T) {
 	if _, ok := runAction(context.Background(), "rm-rf-everything"); ok {
 		t.Error("expected unknown action to be rejected")
 	}
-	// Known action runs and returns output.
+	// Known lifecycle action runs and returns output.
 	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
 		return exec.Command("echo", "did-the-thing")
 	}
-	out, ok := runAction(context.Background(), "framework-state")
+	out, ok := runAction(context.Background(), "clear_backup")
 	if !ok {
-		t.Fatal("expected framework-state to be a known action")
+		t.Fatal("expected clear_backup to be a known action")
 	}
 	if !strings.Contains(out, "did-the-thing") {
 		t.Errorf("unexpected action output: %q", out)
 	}
-}
-
-func TestActionRTCSuspend_RunsSequence(t *testing.T) {
-	patchRuntime(t)
-	var scripts []string
-	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
-		if name == "sh" && len(arg) >= 2 {
-			scripts = append(scripts, arg[1])
-		}
-		return exec.Command("echo", "ok")
+	// Quarantined diagnostic probe runs via runProbe, not runAction.
+	if _, ok := runAction(context.Background(), "probe-lipc"); ok {
+		t.Error("probe-lipc must not be accepted as a lifecycle action")
 	}
-	out := actionRTCSuspend(context.Background())
-	// The sequence must arm the RTC, disable wifi, suspend, then re-enable wifi.
-	joined := strings.Join(scripts, "\n")
-	for _, want := range []string{"stop lab126_gui", "wakealarm", "wirelessEnable 0", "/sys/power/state", "wirelessEnable 1"} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("rtc-suspend sequence missing %q\nran:\n%s", want, joined)
-		}
+	pout, pok := runProbe(context.Background(), "probe-lipc")
+	if !pok || !strings.Contains(pout, "did-the-thing") {
+		t.Errorf("runProbe(probe-lipc) = (%q, %v), want output", pout, pok)
 	}
-	if !strings.Contains(out, "RESULT:") {
-		t.Errorf("expected a RESULT line, got:\n%s", out)
+	if _, ok := runProbe(context.Background(), "unknown-probe"); ok {
+		t.Error("unknown probe must be rejected")
 	}
 }
 
-func TestActionInputWakeProbe_EnumeratesDevices(t *testing.T) {
-	patchRuntime(t)
-	var scripts []string
-	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
-		if name == "sh" && len(arg) >= 2 {
-			scripts = append(scripts, arg[1])
-		}
-		return exec.Command("echo", "event0 touchscreen")
-	}
-	out := actionInputWakeProbe(context.Background())
-	joined := strings.Join(scripts, "\n")
-	for _, want := range []string{"/sys/class/input/event*", "wakeup", "control"} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("input-wake-probe missing %q\nran:\n%s", want, joined)
-		}
-	}
-	if out == "" {
-		t.Error("expected non-empty probe output")
-	}
-}
-
-func TestWakeupCountersChanged(t *testing.T) {
-	before := "2-0024 0 0 0 0\nbd70528-rtc 0 4 4 0"
-	afterTouch := "2-0024 0 3 3 0\nbd70528-rtc 0 4 4 0"
-	afterRtc := "2-0024 0 0 0 0\nbd70528-rtc 0 5 5 0"
-
-	if !wakeupCountersChanged(before, afterTouch, "2-0024") {
-		t.Error("touch counters should read as moved")
-	}
-	if wakeupCountersChanged(before, afterTouch, "bd70528-rtc") {
-		t.Error("rtc counters should not read as moved")
-	}
-	if !wakeupCountersChanged(before, afterRtc, "bd70528-rtc") {
-		t.Error("rtc counters should read as moved")
-	}
-	if wakeupCountersChanged(before, "<unavailable>", "2-0024") {
-		t.Error("unavailable snapshot must not read as moved")
-	}
-	if wakeupCountersChanged(before, before, "2-0024") {
-		t.Error("identical snapshots must not read as moved")
-	}
-}
-
-func TestActionTouchWakeProbe_ReportsDeviceAndIRQ(t *testing.T) {
-	patchRuntime(t)
-	var scripts []string
-	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
-		if name == "sh" && len(arg) >= 2 {
-			scripts = append(scripts, arg[1])
-		}
-		return exec.Command("echo", "2-0024 name=pt_mt irq=42/1")
-	}
-	out := actionTouchWakeProbe(context.Background())
-	joined := strings.Join(scripts, "\n")
-	for _, want := range []string{"/proc/bus/input/devices", "2-0024", "power/wakeup", "/proc/interrupts", "wakeup_sources", "dmesg"} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("touch-wake-probe missing %q\nran:\n%s", want, joined)
-		}
-	}
-	if out == "" {
-		t.Error("expected non-empty probe output")
-	}
-}
-
-func TestActionTouchWakeTest_ArmsSafetyAndTogglesWakeup(t *testing.T) {
-	patchRuntime(t)
-	var scripts []string
-	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
-		if name == "sh" && len(arg) >= 2 {
-			scripts = append(scripts, arg[1])
-		}
-		return exec.Command("echo", "ok")
-	}
-	out := actionTouchWakeTest(context.Background())
-	joined := strings.Join(scripts, "\n")
-	// Must arm the RTC before suspending (safety net), snapshot + toggle touch
-	// wakeup, suspend, and restore the exact prior wakeup state afterward.
-	for _, want := range []string{"wakealarm", "power/wakeup", "/tmp/transit-tracker/wakeup_before", "wirelessEnable 0", "/sys/power/state", "wirelessEnable 1"} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("touch-wake-test missing %q\nran:\n%s", want, joined)
-		}
-	}
-	if !strings.Contains(out, "RESULT:") {
-		t.Errorf("expected a RESULT line, got:\n%s", out)
-	}
-}
-
-func TestDeviceActions_AreAllRegistered(t *testing.T) {
-	for _, name := range []string{"disable-ads", "stop-framework", "start-framework", "framework-state", "sleep-test", "rtc-suspend", "input-wake-probe", "touch-wake-test", "touch-wake-probe"} {
+func TestDeviceActionsAndProbes_AreAllRegistered(t *testing.T) {
+	for _, name := range []string{"restart", "reboot", "update", "clear_backup"} {
 		if _, ok := deviceActions[name]; !ok {
-			t.Errorf("action %q not registered", name)
+			t.Errorf("lifecycle action %q not registered", name)
+		}
+	}
+	for _, name := range []string{"probe-frontlight", "probe-touch", "probe-touch-raw", "probe-rtc", "probe-lipc", "disable-ads"} {
+		if _, ok := diagnosticProbes[name]; !ok {
+			t.Errorf("diagnostic probe %q not registered", name)
 		}
 	}
 }

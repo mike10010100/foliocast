@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "name": "Hoboken Terminal",
+  "address": "1 Hudson Pl",
+  "city": "Hoboken",
+  "state": "NJ",
+  "country": "US",
+  "latitude": 40.7351,
+  "longitude": -74.0292,
+  "units": "imperial",
+  "timezone": "America/New_York"
+}
