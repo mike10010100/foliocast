@@ -30,8 +30,9 @@ cache/
 .mutmut-cache
 mutants/
 
-# Local schedule state machine config (see config/schedule.example.json).
+# Local runtime configuration (see config/*.example.json and config/examples/).
+config/site.json
+config/feeds.json
 config/schedule.json
-
-# Local location configuration (see config/location.example.json).
 config/location.json
+config/dashboards/*.json

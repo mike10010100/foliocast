@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.0.1] - 2026-12-03
+
+### Fixed
+
+- **Git & Docker Ignore Rules for v2 Runtime Configs** (`.gitignore`, `.dockerignore`):
+  - Added local runtime configuration files `config/site.json`, `config/feeds.json`, and `config/dashboards/*.json` alongside `config/schedule.json` so personal coordinates, addresses, and custom dashboards are never tracked by Git or sent into Docker build contexts.
+
+---
+
 ## [2.0.0] - 2026-12-03
 
 > **Breaking Release — Complete Ontological Overhaul**
