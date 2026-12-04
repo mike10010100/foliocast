@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.3] - 2026-12-04
+
+### Added
+
+- **Browser Tab SVG Favicon (`server/web_ui.py`, `tests/test_server_http.py`)**:
+  - Added an inline SVG `data:image/svg+xml` browser tab favicon (`FAVICON_SVG` / `FAVICON_DATA_URI`) to the FolioCast web control plane UI matching FolioCast's matte-slate bezel, warm e-paper canvas, modular dashboard cards, and amber status indicator.
+  - Added HTTP integration assertions in `tests/test_server_http.py` verifying the `<link rel="icon">` markup, valid SVG XML payload, and `img-src 'self' data:` CSP allowance.
+
+---
+
 ## [2.3.2] - 2026-12-04
 
 ### Documentation
