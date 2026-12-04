@@ -8,8 +8,10 @@ hardcoded city, agency, or coordinate assumptions.
 from __future__ import annotations
 
 import datetime
+import re
 from dataclasses import dataclass, field
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from canvas import (
     HEIGHT,
@@ -17,9 +19,12 @@ from canvas import (
     draw_battery_indicator,
     draw_bottom_button_bar,
     draw_brightness_button,
+    draw_centered_text,
     draw_header_badge,
     draw_mock_badge,
+    draw_refresh_button,
     draw_status_strip,
+    draw_vector_bolt,
     ellipsize_to_width,
     format_hero_eta,
     get_font,
@@ -397,29 +402,61 @@ def _draw_card_frame(
         bb = draw.textbbox((0, 0), badge, font=font_badge)
         bw = int(round(bb[2] - bb[0]))
         bx0 = rect.x1 - bw - 22
+        by0 = rect.y0 + 7
+        by1 = rect.y0 + header_h - 7
         draw.rounded_rectangle(
-            [bx0, rect.y0 + 7, rect.x1 - 10, rect.y0 + header_h - 7],
+            [bx0, by0, rect.x1 - 10, by1],
             radius=4,
             fill="black",
         )
-        draw.text(
-            (bx0 + 6, rect.y0 + (header_h - 14) // 2),
-            badge,
-            fill="white",
-            font=font_badge,
+        draw_centered_text(
+            draw, bx0, by0, rect.x1 - 10, by1, badge, font_badge, "white"
         )
         badge_w = bw + 28
     font_title = get_font(14 if header_h >= 34 else 12, bold=True)
     fit_title = ellipsize_to_width(
         draw, title, font_title, max(40, rect.w - 28 - badge_w)
     )
+    tb = draw.textbbox((0, 0), fit_title, font=font_title)
+    ty = rect.y0 + (header_h - (tb[3] - tb[1])) / 2.0 - tb[1]
     draw.text(
-        (rect.x0 + 14, rect.y0 + (header_h - 16) // 2),
+        (rect.x0 + 14, ty),
         fit_title,
         fill="black",
         font=font_title,
     )
     return rect.y0 + header_h
+
+
+_CLOCK_EXTRACT_RE = re.compile(r"\b(\d{1,2}:\d{2}\s*[AP]M)\b", re.IGNORECASE)
+
+
+def _format_dep_clock(dep: Any, site: SiteConfig) -> str:
+    """Returns a concise local departure clock string ('12:35 AM') when available."""
+    if dep.epoch is not None:
+        try:
+            tz = ZoneInfo(site.timezone)
+        except Exception:
+            tz = None
+        dt = (
+            datetime.datetime.fromtimestamp(float(dep.epoch), tz=tz)
+            if tz is not None
+            else datetime.datetime.fromtimestamp(float(dep.epoch))
+        )
+        return dt.strftime("%I:%M %p").lstrip("0")
+    m = _CLOCK_EXTRACT_RE.search(dep.eta_text or "")
+    return m.group(1).upper() if m else ""
+
+
+def _clean_headsign(route: str, headsign: str) -> str:
+    """Strips a duplicated leading route prefix from a departure headsign."""
+    hs = (headsign or "").strip()
+    rt = (route or "").strip()
+    if rt and hs.upper().startswith(rt.upper() + " "):
+        trimmed = hs[len(rt) :].strip(" -•:")
+        if trimmed:
+            return trimmed
+    return hs
 
 
 def _format_as_of(as_of: float | None) -> str:
@@ -430,7 +467,7 @@ def _format_as_of(as_of: float | None) -> str:
 
 
 class HeaderWidget(Widget):
-    """Standard dashboard header supporting {site.*} templates."""
+    """Standard dashboard header with fixed-coordinate action cluster."""
 
     def __init__(
         self,
@@ -441,6 +478,7 @@ class HeaderWidget(Widget):
         show_battery: bool = True,
         show_date: bool = True,
         show_brightness: bool = True,
+        show_refresh: bool = True,
         show_divider: bool = True,
     ) -> None:
         self.badge = badge
@@ -450,6 +488,7 @@ class HeaderWidget(Widget):
         self.show_battery = show_battery
         self.show_date = show_date
         self.show_brightness = show_brightness
+        self.show_refresh = show_refresh
         self.show_divider = show_divider
 
     def render(self, draw: Any, rect: Rect, ctx: RenderContext) -> None:
@@ -460,8 +499,10 @@ class HeaderWidget(Widget):
         time_str = ctx.now.strftime("%-I:%M %p")
         date_str = ctx.now.strftime("%A, %b %-d")
 
-        y_top = rect.y0 + (12 if rect.h >= 54 else max(2, (rect.h - 38) // 2))
-        y_sub = y_top + 24
+        btn_size = 34
+        y_btn = rect.y0 + max(2, (rect.h - btn_size) // 2)
+        y_top = y_btn - 1
+        y_sub = y_top + 23
 
         time_x = rect.x1
         if self.show_time:
@@ -475,39 +516,51 @@ class HeaderWidget(Widget):
             date_x = int(round(rect.x1 - (db[2] - db[0])))
             draw.text((date_x, y_sub), date_str, fill="#555555", font=font_sub)
 
+        # Fixed-coordinate action cluster immune to clock/date width jitter
+        # Clock column reserves rect.x1 - 124 .. rect.x1 (656..780 on 800px canvas)
         right_boundary = min(time_x, date_x)
-        if self.show_brightness and ctx.presentation == "interactive":
-            bright_x0 = right_boundary - 30 - 10
-            draw_brightness_button(draw, bright_x0, y_top + 2, size=30)
-            right_boundary = bright_x0
-
-        if ctx.is_mock:
-            font_mock = get_font(11, bold=True)
-            mw = mock_badge_width(draw, font_mock)
-            mock_x = right_boundary - mw - 10
-            draw_mock_badge(draw, mock_x, y_top + 6, font=font_mock)
-            right_boundary = mock_x
+        if ctx.presentation == "interactive":
+            if self.show_refresh:
+                refresh_x0 = rect.x1 - 170  # 610..644 when rect.x1=780
+                draw_refresh_button(draw, refresh_x0, y_btn, size=btn_size)
+                right_boundary = refresh_x0
+            if self.show_brightness:
+                bright_x0 = (
+                    rect.x1 - 216 if self.show_refresh else rect.x1 - 170
+                )  # 564..598 when both shown
+                draw_brightness_button(draw, bright_x0, y_btn, size=btn_size)
+                right_boundary = bright_x0
 
         batt_x = right_boundary
         if self.show_battery and ctx.batt_level is not None:
             font_batt = get_font(13, bold=True)
             label = f"{ctx.batt_level}%"
             bb = draw.textbbox((0, 0), label, font=font_batt)
-            bolt_w = 12 if ctx.is_charging else 0
+            bolt_w = 13 if ctx.is_charging else 0
             total_w = int(round(bolt_w + (bb[2] - bb[0]) + 6 + 31))
             batt_x = right_boundary - total_w - 12
+            y_batt = rect.y0 + (rect.h - 16) // 2
             draw_battery_indicator(
                 draw,
                 batt_x,
-                y_top + 4,
+                y_batt,
                 ctx.batt_level,
                 is_charging=ctx.is_charging,
                 font=font_batt,
             )
+            right_boundary = batt_x
+
+        if ctx.is_mock:
+            font_mock = get_font(10, bold=True)
+            mw = mock_badge_width(draw, font_mock)
+            mock_x = right_boundary - mw - 10
+            y_mock = rect.y0 + (rect.h - 20) // 2
+            draw_mock_badge(draw, mock_x, y_mock, font=font_mock)
+            right_boundary = mock_x
 
         badge_text = ctx.resolve_text(self.badge)
-        bx1 = draw_header_badge(draw, rect.x0, y_top, badge_text, font_title, pad_x=12)
-        avail_w = max(40, batt_x - bx1 - 16)
+        bx1 = draw_header_badge(draw, rect.x0, y_btn, badge_text, font_title, pad_x=12)
+        avail_w = max(40, right_boundary - bx1 - 16)
         title_text = ellipsize_to_width(
             draw, ctx.resolve_text(self.title), font_title, avail_w
         )
@@ -522,7 +575,7 @@ class HeaderWidget(Widget):
 
 
 class ButtonBarWidget(Widget):
-    """Dynamic bottom button bar (or inert status strip when non-interactive)."""
+    """Dynamic bottom view-switcher bar (or inert status strip when non-interactive)."""
 
     def __init__(self, buttons: list[tuple[str, str]] | None = None) -> None:
         self.custom_buttons = buttons
@@ -537,15 +590,15 @@ class ButtonBarWidget(Widget):
         if self.custom_buttons:
             btn_list = list(self.custom_buttons)
         else:
-            views = list(ctx.available_views[:3]) or [
+            views = list(ctx.available_views[:5]) or [
                 "transit_bus",
+                "transit_rail",
                 "micromobility",
                 "weather",
             ]
             btn_list = [
                 (ctx.view_labels.get(v, v.replace("_", " ").upper()), v) for v in views
             ]
-            btn_list.append(("↻ REFRESH", "refresh"))
 
         draw_bottom_button_bar(
             draw,
@@ -846,7 +899,7 @@ class WeatherHeroWidget(Widget):
         badge_text = (
             _format_as_of(obs.as_of)
             if (obs is not None and obs.status == STATUS_STALE)
-            else (wx.location_name if wx else ctx.site.display_region).upper()
+            else ""
         )
         body_y0 = (
             _draw_card_frame(
@@ -865,8 +918,8 @@ class WeatherHeroWidget(Widget):
             return
 
         is_tall = rect.h >= 240
-        body_top = body_y0 + (14 if is_tall else 10)
-        icon_size = 80 if is_tall else (66 if rect.h >= 180 else 48)
+        body_top = body_y0 + (16 if is_tall else 10)
+        icon_size = 82 if is_tall else (66 if rect.h >= 180 else 48)
         draw_weather_icon(
             draw, rect.x0 + 16, body_top, size=icon_size, glyph=wx.condition_glyph
         )
@@ -879,7 +932,7 @@ class WeatherHeroWidget(Widget):
         tb = draw.textbbox((0, 0), temp_str, font=font_temp)
         tw = int(round(tb[2] - tb[0]))
         draw.text(
-            (temp_x + tw + 2, body_top + 2), wx.temp_unit, fill="black", font=font_deg
+            (temp_x + tw + 2, body_top + 4), wx.temp_unit, fill="black", font=font_deg
         )
 
         hl_x = temp_x + tw + 46
@@ -887,13 +940,13 @@ class WeatherHeroWidget(Widget):
         font_cond = get_font(20 if is_tall else 17, bold=True)
         font_hl = get_font(13, bold=True)
         draw.text(
-            (hl_x, body_top + 4),
+            (hl_x, body_top + 6),
             ellipsize_to_width(draw, wx.condition, font_cond, max_cond_w),
             fill="black",
             font=font_cond,
         )
         draw.text(
-            (hl_x, body_top + (32 if is_tall else 26)),
+            (hl_x, body_top + (34 if is_tall else 28)),
             ellipsize_to_width(
                 draw, f"High: {wx.temp_max}° • Low: {wx.temp_min}°", font_hl, max_cond_w
             ),
@@ -901,21 +954,37 @@ class WeatherHeroWidget(Widget):
             font=font_hl,
         )
 
+        metric = wx.units == "metric"
         if self.show_details and is_tall:
             div_y = body_top + icon_size + 14
             draw.line(
                 [(rect.x0 + 16, div_y), (rect.x1 - 16, div_y)], fill="#e0e0e0", width=1
             )
-            stat_y = div_y + 12
+            stat_y = div_y + 14
             col_w = (rect.w - 32) // 3
+            diff = wx.apparent_temp - wx.temp
+            feels_sub = "Matches actual" if diff == 0 else f"{diff:+d}° vs actual"
+            hum_sub = (
+                "Humid air"
+                if wx.humidity >= 75
+                else ("Dry air" if wx.humidity < 35 else "Comfortable")
+            )
+            wind_val = wx.wind_speed
+            wind_sub = (
+                "Windy"
+                if wind_val >= (32 if metric else 20)
+                else (
+                    "Breezy"
+                    if wind_val >= (18 if metric else 11)
+                    else (
+                        "Light breeze" if wind_val >= (6 if metric else 4) else "Calm"
+                    )
+                )
+            )
             cols = [
-                (
-                    "FEELS LIKE",
-                    f"{wx.apparent_temp}°",
-                    f"Range {wx.temp_min}°–{wx.temp_max}°",
-                ),
-                ("HUMIDITY", f"{wx.humidity}%", "Relative moisture"),
-                ("WIND", f"{wx.wind_speed} {wx.speed_unit}", "Surface wind"),
+                ("FEELS LIKE", f"{wx.apparent_temp}°", feels_sub),
+                ("HUMIDITY", f"{wx.humidity}%", hum_sub),
+                ("WIND", f"{wx.wind_speed} {wx.speed_unit}", wind_sub),
             ]
             font_lbl = get_font(11, bold=True)
             font_val = get_font(26, bold=True)
@@ -924,7 +993,7 @@ class WeatherHeroWidget(Widget):
                 cx = rect.x0 + 16 + idx * col_w
                 if idx > 0:
                     draw.line(
-                        [(cx - 6, div_y + 10), (cx - 6, div_y + 74)],
+                        [(cx - 6, div_y + 10), (cx - 6, div_y + 78)],
                         fill="#e8e8e8",
                         width=1,
                     )
@@ -933,7 +1002,7 @@ class WeatherHeroWidget(Widget):
                 draw.text(
                     (cx + 4, stat_y + 52),
                     ellipsize_to_width(draw, sub, font_sub, col_w - 12),
-                    fill="#777777",
+                    fill="#666666",
                     font=font_sub,
                 )
         elif self.show_details:
@@ -956,27 +1025,25 @@ class WeatherHeroWidget(Widget):
                 outline="black",
                 width=1,
             )
-            metric = wx.units == "metric"
-            chilly = wx.temp <= (3 if metric else 38)
-            hot = wx.temp >= (29 if metric else 85)
+            freezing = wx.apparent_temp <= (0 if metric else 32)
+            chilly = wx.apparent_temp <= (10 if metric else 50)
+            hot = wx.apparent_temp >= (29 if metric else 85)
             breezy = wx.wind_speed >= (24 if metric else 15)
-            if wx.precip_prob >= 50:
-                advisory = "▲ RAIN EXPECTED TODAY • CARRY UMBRELLA"
-            elif breezy:
-                advisory = "● BREEZY CONDITIONS • DRESS ACCORDINGLY"
-            elif chilly:
-                advisory = "● CHILLY COMMUTE • WARM COAT RECOMMENDED"
+            if freezing:
+                advisory = "● FREEZING • HEAVY WINTER COAT"
             elif hot:
                 advisory = "● HIGH HEAT • STAY HYDRATED"
+            elif breezy and chilly:
+                advisory = "● CHILLY & BREEZY • LAYER UP"
+            elif chilly:
+                advisory = "● COOL OUTDOORS • JACKET RECOMMENDED"
+            elif breezy:
+                advisory = "● BREEZY CONDITIONS • LIGHT WINDBREAKER"
             else:
-                advisory = "● FAVORABLE OUTDOOR CONDITIONS"
+                advisory = "● MILD TEMPERATURES • COMFORTABLE OUTDOORS"
             font_adv = get_font(11, bold=True)
-            ab = draw.textbbox((0, 0), advisory, font=font_adv)
-            draw.text(
-                (rect.x0 + 14 + (rect.w - 28 - (ab[2] - ab[0])) // 2, bot_y0 + 7),
-                advisory,
-                fill="black",
-                font=font_adv,
+            draw_centered_text(
+                draw, rect.x0 + 14, bot_y0, rect.x1 - 14, bot_y1, advisory, font_adv
             )
 
 
@@ -988,7 +1055,7 @@ class PrecipCardWidget(Widget):
         feed: str = "weather",
         title: str = "PRECIPITATION",
         subtitle: str = "Rain probability today",
-        badge: str = "RADAR",
+        badge: str = "TODAY",
         border: bool = True,
     ) -> None:
         self.feed = feed
@@ -1024,7 +1091,7 @@ class PrecipCardWidget(Widget):
             return
 
         prob = max(0, min(100, int(wx.precip_prob)))
-        body_top = body_y0 + 12
+        body_top = body_y0 + 14
         icon_s = 56 if rect.h >= 220 else 44
         draw_weather_icon(draw, rect.x0 + 14, body_top, size=icon_s, glyph="UMBRELLA")
 
@@ -1039,14 +1106,14 @@ class PrecipCardWidget(Widget):
         draw.text((text_x, body_top), pval_str, fill="black", font=font_val)
 
         draw.text(
-            (rect.x0 + 16, body_top + icon_s + 8),
+            (rect.x0 + 16, body_top + icon_s + 10),
             ellipsize_to_width(draw, self.subtitle, get_font(12), rect.w - 32),
             fill="#555555",
             font=get_font(12),
         )
 
         mx0, mx1 = rect.x0 + 16, rect.x1 - 16
-        meter_y0 = body_top + icon_s + 32
+        meter_y0 = body_top + icon_s + 34
         meter_h = 14
         if meter_y0 + meter_h + 44 <= rect.y1:
             draw.rounded_rectangle(
@@ -1064,14 +1131,18 @@ class PrecipCardWidget(Widget):
                     fill="black",
                 )
             f_m = get_font(10)
-            draw.text((mx0, meter_y0 + meter_h + 3), "0%", fill="#777777", font=f_m)
+            draw.text((mx0, meter_y0 + meter_h + 4), "0%", fill="#777777", font=f_m)
+            b100 = draw.textbbox((0, 0), "100%", font=f_m)
             draw.text(
-                (mx1 - 26, meter_y0 + meter_h + 3), "100%", fill="#777777", font=f_m
+                (mx1 - (b100[2] - b100[0]), meter_y0 + meter_h + 4),
+                "100%",
+                fill="#777777",
+                font=f_m,
             )
 
         bot_y0, bot_y1 = rect.y1 - 36, rect.y1 - 10
         if prob >= 60:
-            p_text, bg, fg = "RAIN EXPECTED", "black", "white"
+            p_text, bg, fg = "RAIN EXPECTED • UMBRELLA", "black", "white"
         elif prob >= 20:
             p_text, bg, fg = "CHANCE OF RAIN", "#f4f4f4", "black"
         else:
@@ -1084,12 +1155,9 @@ class PrecipCardWidget(Widget):
             width=1,
         )
         font_pill = get_font(11, bold=True)
-        pb = draw.textbbox((0, 0), p_text, font=font_pill)
-        draw.text(
-            (rect.x0 + 14 + (rect.w - 28 - (pb[2] - pb[0])) // 2, bot_y0 + 7),
-            p_text,
-            fill=fg,
-            font=font_pill,
+        fit_pill = ellipsize_to_width(draw, p_text, font_pill, rect.w - 36)
+        draw_centered_text(
+            draw, rect.x0 + 14, bot_y0, rect.x1 - 14, bot_y1, fit_pill, font_pill, fg
         )
 
 
@@ -1107,9 +1175,9 @@ class WeatherForecastWidget(Widget):
         return {self.feed}
 
     def render(self, draw: Any, rect: Rect, ctx: RenderContext) -> None:
-        banner = f"{self.days}-DAY OUTLOOK • {ctx.site.display_region.upper()}"
+        banner = f"{self.days}-DAY OUTLOOK"
         body_y0 = (
-            _draw_card_frame(draw, rect, banner, header_h=28)
+            _draw_card_frame(draw, rect, banner, header_h=30)
             if self.border
             else rect.y0
         )
@@ -1130,45 +1198,65 @@ class WeatherForecastWidget(Widget):
 
         items = list(wx.forecast[: self.days])
         col_w = rect.w // len(items)
-        is_tall = rect.h >= 140
+        body_h = rect.y1 - body_y0
+        is_tall = body_h >= 105
         font_day = get_font(13, bold=True)
-        font_hl = get_font(15 if is_tall else 13, bold=True)
+        font_hl = get_font(16 if is_tall else 13, bold=True)
         font_cond = get_font(11)
         font_rain = get_font(11, bold=True)
 
+        content_h = 92 if is_tall else 72
+        top_y = body_y0 + max(8, (body_h - content_h) // 2)
+
         for i, f in enumerate(items):
             cx0 = rect.x0 + i * col_w
+            cx1 = rect.x1 if i == len(items) - 1 else cx0 + col_w
             if i > 0:
                 draw.line(
-                    [(cx0, body_y0 + 6), (cx0, rect.y1 - 6)], fill="#dddddd", width=1
+                    [(cx0, body_y0 + 8), (cx0, rect.y1 - 8)], fill="#dddddd", width=1
                 )
-            draw.text(
-                (cx0 + 12, body_y0 + 8), f.day.upper(), fill="black", font=font_day
-            )
-            icon_s = 48 if is_tall else 38
+            draw.text((cx0 + 12, top_y), f.day.upper(), fill="black", font=font_day)
+            icon_s = 50 if is_tall else 38
             draw_weather_icon(
-                draw, cx0 + 10, body_y0 + 28, size=icon_s, glyph=f.condition_glyph
+                draw, cx0 + 10, top_y + 22, size=icon_s, glyph=f.condition_glyph
             )
             tx = cx0 + icon_s + 18
-            tw = max(30, col_w - icon_s - 24)
+            tw = max(30, (cx1 - cx0) - icon_s - 28)
             draw.text(
-                (tx, body_y0 + 28),
+                (tx, top_y + 22),
                 f"{f.temp_max}° / {f.temp_min}°",
                 fill="black",
                 font=font_hl,
             )
             draw.text(
-                (tx, body_y0 + 48),
+                (tx, top_y + (44 if is_tall else 40)),
                 ellipsize_to_width(draw, f.condition, font_cond, tw),
                 fill="#555555",
                 font=font_cond,
             )
             draw.text(
-                (tx, body_y0 + 66),
+                (tx, top_y + (61 if is_tall else 56)),
                 f"{f.precip_prob}% rain",
                 fill="#111111",
                 font=font_rain,
             )
+            if is_tall:
+                bar_y = top_y + 84
+                bx0, bx1 = cx0 + 12, cx1 - 12
+                if bar_y + 5 < rect.y1 - 4 and bx1 > bx0 + 10:
+                    draw.rounded_rectangle(
+                        [bx0, bar_y, bx1, bar_y + 5],
+                        radius=2,
+                        fill="#eeeeee",
+                        outline="#cccccc",
+                        width=1,
+                    )
+                    prob = max(0, min(100, int(f.precip_prob)))
+                    fw = int(round((bx1 - bx0) * (prob / 100.0)))
+                    if fw > 0:
+                        draw.rounded_rectangle(
+                            [bx0, bar_y, bx0 + fw, bar_y + 5], radius=2, fill="black"
+                        )
 
 
 # ---------------------------------------------------------------------------
@@ -1240,12 +1328,17 @@ class TransitDeparturesWidget(Widget):
             return
 
         if snap.mode == "rail":
-            self._render_rail_board(draw, rect, obs, snap)
+            self._render_rail_board(draw, rect, obs, snap, ctx)
         else:
-            self._render_stop_cards(draw, rect, obs, snap)
+            self._render_stop_cards(draw, rect, obs, snap, ctx)
 
     def _render_rail_board(
-        self, draw: Any, rect: Rect, obs: Observation[Any], snap: TransitSnapshot
+        self,
+        draw: Any,
+        rect: Rect,
+        obs: Observation[Any],
+        snap: TransitSnapshot,
+        ctx: RenderContext,
     ) -> None:
         primary = snap.stops[0]
         badge = (
@@ -1282,9 +1375,10 @@ class TransitDeparturesWidget(Widget):
         font_hdr = get_font(11, bold=True)
         w = rect.w - pad * 2
         x_line = rect.x0 + pad
-        x_dest = x_line + int(w * 0.14)
-        x_train = x_line + int(w * 0.46)
-        x_trk = x_line + int(w * 0.59)
+        line_pill_w = 62
+        x_dest = x_line + line_pill_w + 12
+        x_train = x_line + int(w * 0.48)
+        x_trk = x_line + int(w * 0.60)
         x_stat = x_line + int(w * 0.71)
         x_eta = rect.x1 - pad
 
@@ -1307,13 +1401,14 @@ class TransitDeparturesWidget(Widget):
         )
 
         deps = list(primary.departures[: self.max_departures])
-        rows_top = col_y + 24
-        row_h = max(36, (rect.y1 - rows_top - 8) // max(1, len(deps)))
-        font_line = get_font(13, bold=True)
+        rows_top = col_y + 22
+        row_h = max(36, (rect.y1 - rows_top - 6) // max(1, len(deps)))
+        font_line = get_font(12, bold=True)
         font_dest = get_font(16, bold=True)
         font_meta = get_font(13)
         font_trk = get_font(13, bold=True)
         font_eta = get_font(17, bold=True)
+        font_eta_sub = get_font(10)
 
         for i, dep in enumerate(deps):
             ry = rows_top + i * row_h
@@ -1321,75 +1416,131 @@ class TransitDeparturesWidget(Widget):
                 break
             if i > 0:
                 draw.line(
-                    [(rect.x0 + pad, ry - 3), (rect.x1 - pad, ry - 3)],
-                    fill="#e0e0e0",
+                    [(rect.x0 + pad, ry - 2), (rect.x1 - pad, ry - 2)],
+                    fill="#e4e4e4",
                     width=1,
                 )
-            mid_y = ry + max(2, (row_h - 24) // 2)
+            pill_h = 24
+            mid_y = ry + max(2, (row_h - pill_h) // 2)
 
-            # Line badge
+            # Centered compact Line badge
             draw.rounded_rectangle(
-                [x_line, mid_y, x_dest - 10, mid_y + 24],
+                [x_line, mid_y, x_line + line_pill_w, mid_y + pill_h],
                 radius=4,
                 fill="#eeeeee",
                 outline="black",
                 width=1,
             )
-            line_fit = ellipsize_to_width(
-                draw, dep.route, font_line, (x_dest - x_line) - 18
+            line_fit = ellipsize_to_width(draw, dep.route, font_line, line_pill_w - 8)
+            draw_centered_text(
+                draw,
+                x_line,
+                mid_y,
+                x_line + line_pill_w,
+                mid_y + pill_h,
+                line_fit,
+                font_line,
             )
-            draw.text((x_line + 6, mid_y + 4), line_fit, fill="black", font=font_line)
 
-            # Destination
+            # Destination (vertically aligned with pill center)
             dest_fit = ellipsize_to_width(
                 draw, dep.headsign, font_dest, (x_train - x_dest) - 10
             )
-            draw.text((x_dest, mid_y + 2), dest_fit, fill="black", font=font_dest)
+            db = draw.textbbox((0, 0), dest_fit, font=font_dest)
+            draw.text(
+                (x_dest, mid_y + (pill_h - (db[3] - db[1])) / 2.0 - db[1]),
+                dest_fit,
+                fill="black",
+                font=font_dest,
+            )
 
             # Train ID
+            tid = dep.train_id or "--"
+            tb = draw.textbbox((0, 0), tid, font=font_meta)
             draw.text(
-                (x_train, mid_y + 4),
-                dep.train_id or "--",
-                fill="#444444",
+                (x_train, mid_y + (pill_h - (tb[3] - tb[1])) / 2.0 - tb[1]),
+                tid,
+                fill="#555555",
                 font=font_meta,
             )
 
-            # Track
+            # Track (bold black when assigned, muted gray for TBD)
             trk_text = dep.track or "TBD"
-            draw.text((x_trk, mid_y + 4), trk_text, fill="black", font=font_trk)
+            is_tbd = trk_text.upper() == "TBD"
+            trk_font = font_meta if is_tbd else font_trk
+            trkb = draw.textbbox((0, 0), trk_text, font=trk_font)
+            draw.text(
+                (x_trk, mid_y + (pill_h - (trkb[3] - trkb[1])) / 2.0 - trkb[1]),
+                trk_text,
+                fill="#888888" if is_tbd else "black",
+                font=trk_font,
+            )
 
-            # Status pill
+            # Status pill (optically centered)
             st = (dep.status_text or ("LIVE" if dep.is_live else "SCHED"))[:11]
             is_urgent = any(k in st for k in ("BOARD", "DELAY", "CANCEL"))
             sb = draw.textbbox((0, 0), st, font=font_hdr)
-            sw = int(round((sb[2] - sb[0]) + 12))
+            sw = int(round((sb[2] - sb[0]) + 14))
             draw.rounded_rectangle(
-                [x_stat, mid_y + 2, x_stat + sw, mid_y + 22],
+                [x_stat, mid_y + 1, x_stat + sw, mid_y + pill_h - 1],
                 radius=4,
-                fill="black" if is_urgent else "#f0f0f0",
+                fill="black" if is_urgent else "#f2f2f2",
                 outline="black",
                 width=1,
             )
-            draw.text(
-                (x_stat + 6, mid_y + 5),
+            draw_centered_text(
+                draw,
+                x_stat,
+                mid_y + 1,
+                x_stat + sw,
+                mid_y + pill_h - 1,
                 st,
+                font_hdr,
                 fill="white" if is_urgent else "black",
-                font=font_hdr,
             )
 
-            # Countdown / clock
+            # Countdown / clock (with subtle clock sub-label when showing minutes)
             cd, unit = format_hero_eta(dep)
             eta_disp = f"{cd} {unit}".strip()
             etb = draw.textbbox((0, 0), eta_disp, font=font_eta)
-            draw.text(
-                (x_eta - (etb[2] - etb[0]), mid_y + 1),
-                eta_disp,
-                fill="black",
-                font=font_eta,
+            clock_sub = (
+                _format_dep_clock(dep, ctx.site)
+                if unit in ("MIN", "") and cd != "--" and row_h >= 46
+                else ""
             )
+            if clock_sub and clock_sub != eta_disp:
+                eta_y = ry + max(2, (row_h - 32) // 2)
+                draw.text(
+                    (x_eta - (etb[2] - etb[0]), eta_y),
+                    eta_disp,
+                    fill="black",
+                    font=font_eta,
+                )
+                csb = draw.textbbox((0, 0), clock_sub, font=font_eta_sub)
+                draw.text(
+                    (x_eta - (csb[2] - csb[0]), eta_y + 20),
+                    clock_sub,
+                    fill="#666666",
+                    font=font_eta_sub,
+                )
+            else:
+                draw.text(
+                    (
+                        x_eta - (etb[2] - etb[0]),
+                        mid_y + (pill_h - (etb[3] - etb[1])) / 2.0 - etb[1],
+                    ),
+                    eta_disp,
+                    fill="black",
+                    font=font_eta,
+                )
 
     def _render_stop_cards(
-        self, draw: Any, rect: Rect, obs: Observation[Any], snap: TransitSnapshot
+        self,
+        draw: Any,
+        rect: Rect,
+        obs: Observation[Any],
+        snap: TransitSnapshot,
+        ctx: RenderContext,
     ) -> None:
         stops = list(snap.stops[: self.max_stops])
         gap = 14
@@ -1403,6 +1554,7 @@ class TransitDeparturesWidget(Widget):
                 sched,
                 obs.status == STATUS_STALE,
                 obs.as_of,
+                ctx,
             )
 
     def _render_single_stop_card(
@@ -1412,6 +1564,7 @@ class TransitDeparturesWidget(Widget):
         sched: TransitStopSchedule,
         is_stale: bool,
         as_of: float | None,
+        ctx: RenderContext,
     ) -> None:
         badge = (
             _format_as_of(as_of)
@@ -1425,60 +1578,127 @@ class TransitDeparturesWidget(Widget):
         body_y0 = _draw_card_frame(
             draw, rect, sched.stop.name.upper(), badge=badge, header_h=38
         )
+        is_tall = rect.h >= 240
+        footer_h = 26 if (is_tall and sched.stop.subtitle) else 0
+        body_y1 = rect.y1 - footer_h
+
+        if footer_h:
+            draw.line(
+                [(rect.x0 + 1, body_y1), (rect.x1 - 1, body_y1)],
+                fill="#dddddd",
+                width=1,
+            )
+            font_foot = get_font(11)
+            foot_txt = ellipsize_to_width(
+                draw, sched.stop.subtitle, font_foot, rect.w - 28
+            )
+            fb = draw.textbbox((0, 0), foot_txt, font=font_foot)
+            draw.text(
+                (rect.x0 + 14, body_y1 + (footer_h - (fb[3] - fb[1])) / 2.0 - fb[1]),
+                foot_txt,
+                fill="#666666",
+                font=font_foot,
+            )
 
         if sched.status == STATUS_ERROR:
-            draw.text(
-                (rect.x0 + 16, body_y0 + 28),
+            draw_centered_text(
+                draw,
+                rect.x0 + 16,
+                body_y0 + 12,
+                rect.x1 - 16,
+                body_y1 - 12,
                 "Live arrivals unavailable — retrying",
-                fill="black",
-                font=get_font(14, bold=True),
+                get_font(14, bold=True),
             )
             return
         if not sched.departures:
-            draw.text(
-                (rect.x0 + 16, body_y0 + 28),
-                "No departures tracked in next hour",
-                fill="#555555",
-                font=get_font(14),
+            cy = body_y0 + (body_y1 - body_y0) // 2
+            draw_centered_text(
+                draw,
+                rect.x0 + 16,
+                cy - 22,
+                rect.x1 - 16,
+                cy,
+                "NO UPCOMING SERVICE",
+                get_font(14, bold=True),
+                fill="#444444",
+            )
+            draw_centered_text(
+                draw,
+                rect.x0 + 16,
+                cy + 2,
+                rect.x1 - 16,
+                cy + 22,
+                "No departures scheduled in next hour",
+                get_font(12),
+                fill="#777777",
             )
             return
 
         first = sched.departures[0]
         digits, unit = format_hero_eta(first)
-        is_tall = rect.h >= 240
-        font_big = get_font(62 if is_tall else 48, bold=True)
+        font_big = get_font(74 if is_tall else 50, bold=True)
         font_unit = get_font(22 if is_tall else 18, bold=True)
 
-        y_hero = body_y0 + 10
-        draw.text((rect.x0 + 16, y_hero), digits, fill="black", font=font_big)
+        y_hero = body_y0 + (12 if is_tall else 8)
         db = draw.textbbox((0, 0), digits, font=font_big)
         dw = int(round(db[2] - db[0]))
+        dh = int(round(db[3] - db[1]))
+        draw.text(
+            (rect.x0 + 16 - db[0], y_hero - db[1]), digits, fill="black", font=font_big
+        )
         if unit:
+            ub = draw.textbbox((0, 0), unit, font=font_unit)
+            uh = ub[3] - ub[1]
+            # Optically align unit baseline with hero digits baseline
             draw.text(
-                (rect.x0 + 22 + dw, y_hero + 10), unit, fill="black", font=font_unit
+                (rect.x0 + 22 + dw, y_hero + dh - uh - ub[1]),
+                unit,
+                fill="#222222",
+                font=font_unit,
             )
 
         pill = resolve_departure_badge(
             first, sched.stop.walk_min, compact=(rect.w < 360)
         )
+        pill_y1 = y_hero + 24
         if pill:
             p_lbl, p_bg, p_fg = pill
             font_p = get_font(11, bold=True)
             pb = draw.textbbox((0, 0), p_lbl, font=font_p)
-            pw = int(round((pb[2] - pb[0]) + 14))
+            pw = int(round((pb[2] - pb[0]) + 16))
             px0 = rect.x1 - 14 - pw
+            py0, py1 = y_hero + 2, y_hero + 24
             draw.rounded_rectangle(
-                [px0, y_hero + 8, rect.x1 - 14, y_hero + 30],
+                [px0, py0, rect.x1 - 14, py1],
                 radius=4,
                 fill=p_bg,
                 outline="black",
                 width=1,
             )
-            draw.text((px0 + 7, y_hero + 12), p_lbl, fill=p_fg, font=font_p)
+            draw_centered_text(draw, px0, py0, rect.x1 - 14, py1, p_lbl, font_p, p_fg)
+            pill_y1 = py1
 
-        meta_y = y_hero + (72 if is_tall else 58)
+        hero_clock = _format_dep_clock(first, ctx.site)
+        if hero_clock and unit in ("MIN", ""):
+            font_hc = get_font(12, bold=True)
+            hc_txt = f"Departs {hero_clock}"
+            hcb = draw.textbbox((0, 0), hc_txt, font=font_hc)
+            draw.text(
+                (rect.x1 - 14 - (hcb[2] - hcb[0]), pill_y1 + 8),
+                hc_txt,
+                fill="#444444",
+                font=font_hc,
+            )
+
+        meta_y = y_hero + dh + (14 if is_tall else 10)
         mark = "● LIVE" if first.is_live else "○ SCHED"
-        meta = f"{mark} • Route {first.route} → {first.headsign}"
+        clean_hs = _clean_headsign(first.route, first.headsign)
+        meta = (
+            f"{mark} • Route {first.route} → {clean_hs}"
+            if clean_hs
+            else f"{mark} • Route {first.route}"
+        )
         draw.text(
             (rect.x0 + 16, meta_y),
             ellipsize_to_width(draw, meta, get_font(12, bold=True), rect.w - 32),
@@ -1486,31 +1706,75 @@ class TransitDeparturesWidget(Widget):
             font=get_font(12, bold=True),
         )
 
-        # Upcoming departures list
-        list_y = meta_y + 24
+        # Upcoming departures list — adaptive row height, zero duplicated dots/minutes
+        list_y = meta_y + (24 if is_tall else 20)
         draw.line(
             [(rect.x0 + 14, list_y), (rect.x1 - 14, list_y)], fill="#dddddd", width=1
         )
-        row_y = list_y + 8
-        font_row = get_font(13, bold=True)
-        font_row_sub = get_font(12)
-        for dep in sched.departures[1 : self.max_departures]:
-            if row_y + 22 > rect.y1 - 8:
+        upcoming = list(sched.departures[1 : self.max_departures])
+        if not upcoming:
+            return
+        avail_h = max(24, body_y1 - list_y - 10)
+        row_h = min(40, max(24, avail_h // len(upcoming))) if is_tall else 24
+        font_row = get_font(14 if is_tall else 13, bold=True)
+        font_row_clock = get_font(13 if is_tall else 12)
+        font_tag = get_font(10, bold=True)
+
+        for idx, dep in enumerate(upcoming):
+            ry0 = list_y + 4 + idx * row_h
+            if ry0 + 20 > body_y1 - 4:
                 break
+            if idx > 0:
+                draw.line(
+                    [(rect.x0 + 16, ry0), (rect.x1 - 16, ry0)],
+                    fill="#eeeeee",
+                    width=1,
+                )
             cd, un = format_hero_eta(dep)
             lhs = f"{'●' if dep.is_live else '○'} {cd} {un}".strip()
-            draw.text((rect.x0 + 16, row_y), lhs, fill="black", font=font_row)
-            rhs = ellipsize_to_width(
-                draw, dep.eta_text, font_row_sub, max(40, rect.w - 130)
-            )
-            rb = draw.textbbox((0, 0), rhs, font=font_row_sub)
+            lb = draw.textbbox((0, 0), lhs, font=font_row)
             draw.text(
-                (rect.x1 - 16 - (rb[2] - rb[0]), row_y + 1),
-                rhs,
-                fill="#444444",
-                font=font_row_sub,
+                (rect.x0 + 16, ry0 + (row_h - (lb[3] - lb[1])) / 2.0 - lb[1]),
+                lhs,
+                fill="black",
+                font=font_row,
             )
-            row_y += 24
+
+            # Right side: concise departure clock + subtle live/sched tag
+            clock_str = _format_dep_clock(dep, ctx.site)
+            tag_str = "LIVE" if dep.is_live else "SCHED"
+            tb = draw.textbbox((0, 0), tag_str, font=font_tag)
+            tw = int(round((tb[2] - tb[0]) + 10))
+            tx0 = rect.x1 - 14 - tw
+            ty0 = ry0 + (row_h - 18) // 2
+            draw.rounded_rectangle(
+                [tx0, ty0, rect.x1 - 14, ty0 + 18],
+                radius=3,
+                fill="#111111" if dep.is_live else "#f2f2f2",
+                outline="#111111" if dep.is_live else "#cccccc",
+                width=1,
+            )
+            draw_centered_text(
+                draw,
+                tx0,
+                ty0,
+                rect.x1 - 14,
+                ty0 + 18,
+                tag_str,
+                font_tag,
+                fill="white" if dep.is_live else "#555555",
+            )
+            if clock_str and clock_str != f"{cd} {un}".strip():
+                cb = draw.textbbox((0, 0), clock_str, font=font_row_clock)
+                draw.text(
+                    (
+                        tx0 - 10 - (cb[2] - cb[0]),
+                        ry0 + (row_h - (cb[3] - cb[1])) / 2.0 - cb[1],
+                    ),
+                    clock_str,
+                    fill="#444444",
+                    font=font_row_clock,
+                )
 
     def _render_bar(
         self,
@@ -1565,9 +1829,12 @@ class TransitDeparturesWidget(Widget):
                     fill="#dddddd",
                     width=1,
                 )
+            walk_suffix = f" ({sched.stop.walk_min}m)" if sched.stop.walk_min else ""
             draw.text(
-                (cx0, rect.y0 + 24),
-                ellipsize_to_width(draw, sched.stop.name, font_name, col_w - 10),
+                (cx0, rect.y0 + 23),
+                ellipsize_to_width(
+                    draw, f"{sched.stop.name}{walk_suffix}", font_name, col_w - 10
+                ),
                 fill="black",
                 font=font_name,
             )
@@ -1576,8 +1843,8 @@ class TransitDeparturesWidget(Widget):
             elif not sched.departures:
                 eta = "No departures"
             else:
-                eta = " • ".join(
-                    f"{format_hero_eta(d)[0]} {format_hero_eta(d)[1]}".strip()
+                eta = "  •  ".join(
+                    f"{'●' if d.is_live else '○'} {format_hero_eta(d)[0]} {format_hero_eta(d)[1]}".strip()
                     for d in sched.departures[:2]
                 )
             draw.text(
@@ -1667,7 +1934,9 @@ class MicromobilityWidget(Widget):
 
         font_name = get_font(14, bold=True)
         font_walk = get_font(11, bold=True)
-        font_big = get_font(28 if card_h >= 82 else 22, bold=True)
+        font_big = get_font(28 if card_h >= 94 else 22, bold=True)
+        font_mid = get_font(20, bold=True)
+        font_lbl = get_font(9, bold=True)
         font_sub = get_font(12, bold=False)
 
         for idx, st in enumerate(stations):
@@ -1676,44 +1945,139 @@ class MicromobilityWidget(Widget):
             x1 = rect.x1 if c_idx == cols - 1 else x0 + card_w
             y0 = grid_y0 + r_idx * (card_h + gap_y)
             y1 = min(rect.y1, y0 + card_h)
+            has_ebikes = st.ebikes > 0 and not st.is_offline
 
             draw.rounded_rectangle(
                 [x0, y0, x1, y1],
                 radius=8,
                 fill="#f6f6f6" if st.is_offline else "white",
-                outline="black",
-                width=2 if (st.ebikes > 0 and not st.is_offline) else 1,
+                outline="black" if has_ebikes else "#888888",
+                width=2 if has_ebikes else 1,
             )
             walk_lbl = "OFFLINE" if st.is_offline else f"{st.walk_min} MIN"
             wb = draw.textbbox((0, 0), walk_lbl, font=font_walk)
-            ww = int(round((wb[2] - wb[0]) + 12))
+            ww = int(round((wb[2] - wb[0]) + 14))
             wx0 = x1 - 10 - ww
+            wy0, wy1 = y0 + 8, y0 + 26
             draw.rounded_rectangle(
-                [wx0, y0 + 8, x1 - 10, y0 + 26],
+                [wx0, wy0, x1 - 10, wy1],
                 radius=4,
-                fill="black" if (st.ebikes > 0 and not st.is_offline) else "#e8e8e8",
+                fill="black" if has_ebikes else "#e8e8e8",
             )
-            draw.text(
-                (wx0 + 6, y0 + 10),
+            draw_centered_text(
+                draw,
+                wx0,
+                wy0,
+                x1 - 10,
+                wy1,
                 walk_lbl,
-                fill="white" if (st.ebikes > 0 and not st.is_offline) else "black",
-                font=font_walk,
+                font_walk,
+                fill="white" if has_ebikes else "#444444",
             )
 
             name_fit = ellipsize_to_width(draw, st.name, font_name, (wx0 - x0) - 18)
-            draw.text((x0 + 12, y0 + 9), name_fit, fill="black", font=font_name)
+            nb = draw.textbbox((0, 0), name_fit, font=font_name)
+            draw.text(
+                (x0 + 12, wy0 + (18 - (nb[3] - nb[1])) / 2.0 - nb[1]),
+                name_fit,
+                fill="black" if not st.is_offline else "#666666",
+                font=font_name,
+            )
 
             if st.is_offline:
                 msg = "Status unknown" if st.is_unknown else "Station offline"
-                draw.text((x0 + 12, y0 + 36), msg, fill="#666666", font=font_sub)
+                draw.text((x0 + 12, y0 + 40), msg, fill="#666666", font=font_sub)
+            elif card_h >= 94:
+                # 3-column KPI strip + capacity fill bar for tall PW5 cards
+                kpi_top = y0 + 36
+                bar_y0 = y1 - 14
+                inner_w = (x1 - x0) - 24
+                col1_w = int(inner_w * 0.42)
+                col2_w = int(inner_w * 0.29)
+                c1_x = x0 + 12
+                c2_x = c1_x + col1_w
+                c3_x = c2_x + col2_w
+
+                # Col 1: Vector bolt + E-Bikes count
+                eb_fill = "black" if has_ebikes else "#888888"
+                bw_bolt = draw_vector_bolt(
+                    draw, c1_x, kpi_top + 4, height=22.0, fill=eb_fill
+                )
+                eb_str = str(st.ebikes)
+                ebb = draw.textbbox((0, 0), eb_str, font=font_big)
+                draw.text(
+                    (c1_x + bw_bolt + 6, kpi_top - ebb[1] + 2),
+                    eb_str,
+                    fill=eb_fill,
+                    font=font_big,
+                )
+                draw.text(
+                    (c1_x, kpi_top + 34), "E-BIKES", fill="#666666", font=font_lbl
+                )
+
+                # Vertical hairlines & Col 2 (Classic) + Col 3 (Docks)
+                for cx, val, lbl in (
+                    (c2_x, str(st.classic_bikes), "CLASSIC"),
+                    (c3_x, str(st.docks), "DOCKS"),
+                ):
+                    draw.line(
+                        [(cx - 6, kpi_top + 2), (cx - 6, kpi_top + 44)],
+                        fill="#e4e4e4",
+                        width=1,
+                    )
+                    vb = draw.textbbox((0, 0), val, font=font_mid)
+                    draw.text(
+                        (cx + 2, kpi_top + 8 - vb[1]),
+                        val,
+                        fill="#222222",
+                        font=font_mid,
+                    )
+                    draw.text(
+                        (cx + 2, kpi_top + 34), lbl, fill="#666666", font=font_lbl
+                    )
+
+                # Bottom capacity fill bar (black=e-bikes, gray=classic, white=open docks)
+                bx0, bx1 = x0 + 12, x1 - 12
+                total_cap = max(1, st.ebikes + st.classic_bikes + st.docks)
+                bar_w = bx1 - bx0
+                draw.rounded_rectangle(
+                    [bx0, bar_y0, bx1, bar_y0 + 6],
+                    radius=3,
+                    fill="white",
+                    outline="#bbbbbb",
+                    width=1,
+                )
+                eb_w = int(round(bar_w * (st.ebikes / total_cap)))
+                cl_w = int(round(bar_w * (st.classic_bikes / total_cap)))
+                if eb_w > 0:
+                    draw.rounded_rectangle(
+                        [bx0, bar_y0, min(bx1, bx0 + eb_w), bar_y0 + 6],
+                        radius=3,
+                        fill="black",
+                    )
+                if cl_w > 0:
+                    cl_x0 = min(bx1, bx0 + eb_w)
+                    cl_x1 = min(bx1, cl_x0 + cl_w)
+                    if cl_x1 > cl_x0:
+                        draw.rectangle(
+                            [cl_x0, bar_y0 + 1, cl_x1, bar_y0 + 5], fill="#999999"
+                        )
             else:
-                eb_txt = f"⚡ {st.ebikes}"
-                draw.text((x0 + 12, y0 + 32), eb_txt, fill="black", font=font_big)
+                eb_fill = "black" if has_ebikes else "#888888"
+                bw_bolt = draw_vector_bolt(
+                    draw, x0 + 12, y0 + 36, height=18.0, fill=eb_fill
+                )
+                eb_txt = str(st.ebikes)
+                draw.text(
+                    (x0 + 16 + bw_bolt, y0 + 32), eb_txt, fill=eb_fill, font=font_big
+                )
                 eb_w = int(round(draw.textbbox((0, 0), eb_txt, font=font_big)[2]))
                 detail = f"e-bikes  •  {st.classic_bikes} classic  •  {st.docks} docks"
                 draw.text(
-                    (x0 + 20 + eb_w, y0 + (42 if card_h >= 82 else 37)),
-                    ellipsize_to_width(draw, detail, font_sub, (x1 - x0) - eb_w - 28),
+                    (x0 + 24 + bw_bolt + eb_w, y0 + 38),
+                    ellipsize_to_width(
+                        draw, detail, font_sub, (x1 - x0) - int(bw_bolt) - eb_w - 32
+                    ),
                     fill="#333333",
                     font=font_sub,
                 )
@@ -1777,20 +2141,33 @@ class MicromobilityWidget(Widget):
                     fill="#dddddd",
                     width=1,
                 )
+            walk_suffix = f" ({st.walk_min}m)" if st.walk_min else ""
             draw.text(
-                (cx0, rect.y0 + 24),
-                ellipsize_to_width(draw, st.name, font_name, col_w - 10),
+                (cx0, rect.y0 + 23),
+                ellipsize_to_width(
+                    draw, f"{st.name}{walk_suffix}", font_name, col_w - 10
+                ),
                 fill="black",
                 font=font_name,
             )
-            stat_txt = (
-                "Offline"
-                if st.is_offline
-                else f"⚡ {st.ebikes} e-bikes • {st.docks} docks"
-            )
-            draw.text(
-                (cx0, rect.y0 + 42),
-                ellipsize_to_width(draw, stat_txt, font_stat, col_w - 10),
-                fill="#222222",
-                font=font_stat,
-            )
+            if st.is_offline:
+                draw.text(
+                    (cx0, rect.y0 + 42), "Offline", fill="#666666", font=font_stat
+                )
+            else:
+                bw_bolt = draw_vector_bolt(
+                    draw,
+                    cx0,
+                    rect.y0 + 43,
+                    height=12.0,
+                    fill="black" if st.ebikes > 0 else "#888888",
+                )
+                stat_txt = f"{st.ebikes} e-bikes • {st.docks} docks"
+                draw.text(
+                    (cx0 + bw_bolt + 4, rect.y0 + 42),
+                    ellipsize_to_width(
+                        draw, stat_txt, font_stat, col_w - int(bw_bolt) - 14
+                    ),
+                    fill="#222222",
+                    font=font_stat,
+                )

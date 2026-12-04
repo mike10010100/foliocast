@@ -88,7 +88,8 @@ def render_dashboard_image(
         status_note=status_note,
         active_view=active_view,
         available_views=list(
-            available_views or ["transit_bus", "micromobility", "weather"]
+            available_views
+            or ["transit_bus", "transit_rail", "micromobility", "weather"]
         ),
         view_labels=reg.view_labels(),
         is_mock=is_mock,

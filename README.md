@@ -74,16 +74,16 @@ All built-in and custom views share one unified rect-bound declarative DSL (`ser
 
 ```text
 +-------------------------------------------------------------------------+
-| [BUS]   HOBOKEN CITY HALL                  87% [⚡]  (☼)    8:15 AM     |
-|         Hoboken, NJ • Live Bus Departures                  Thu, Dec 3   |
+| [BUS]   HOBOKEN CITY HALL             87% [⚡] [☼] [↻]       8:15 AM    |
+|         Hoboken, NJ • Live Bus Departures                  Friday, Dec 4|
 +------------------------------------+------------------------------------+
-|  NJ TRANSIT BUS 126                |  CLINTON & 1ST (6 MIN WALK)        |
-|  Washington & 1st: 3 min, 11 min   |  Clinton & 1st:   6 min, 18 min    |
-|  Badges: WALK NOW / ON TIME        |  Badges: GET READY / SCHEDULED     |
+|  WASHINGTON & 9TH     [3 MIN WALK] |  CLINTON & 9TH        [3 MIN WALK] |
+|  4 MIN                [WALK NOW]   |  7 MIN                [GET READY]  |
+|  ● 12 MIN            8:27 AM  LIVE |  ○ 19 MIN            8:34 AM SCHED |
 +------------------------------------+------------------------------------+
-|  CITI BIKE NEARBY: Washington & 1st (12 bikes, 6 ⚡) • Hudson & 1st ... |
+|  CITI BIKE NEARBY DOCKS: Clinton & 9th (3m) ⚡ 5 e-bikes • 9 docks ...  |
 +-------------------------------------------------------------------------+
-| [ ● BUS ]       [ BIKES ]       [ WEATHER ]       [ ↻ REFRESH ]         |
+| [ ● BUS ]         [ RAIL ]          [ BIKES ]          [ WEATHER ]      |
 +-------------------------------------------------------------------------+
 ```
 
@@ -134,17 +134,16 @@ On first launch, `FolioCast.sh` probes `foliocast.local` via mDNS, the default g
 
 ## Touch Controls & Hardware Gestures
 
-When running interactively on a Kindle Paperwhite, bottom-bar touch zones map dynamically to the `views=<v1,v2,v3>` list sent in `X-FolioCast-Policy`:
+When running interactively on a Kindle Paperwhite, bottom-bar touch zones map dynamically to the `views=<v1..v5>` list sent in `X-FolioCast-Policy`:
 
 | Input / Gesture | Location | Action |
 |---|---|---|
-| **View Buttons (1–3)** | Bottom button bar | Switches to the policy's configured views (e.g. `BUS`, `BIKES`, `WEATHER`, `RAIL`, or custom dashboard IDs) and arms manual hold. |
-| **↻ REFRESH** | Bottom button bar (rightmost) | Forces an immediate data refresh. |
-| **Brightness (☼)** | Top-right header | Cycles frontlight: **Off (0)** → **Cozy (8, warmth 12)** → **Bright (18, warmth 8)** → **Off (0)**. |
+| **View Tabs (1–5)** | Bottom button bar | Switches to the policy's configured views (default: `BUS`, `RAIL`, `BIKES`, `WEATHER`; up to 5 views including custom dashboard IDs) and arms manual hold. |
+| **Brightness (☼)** | Top-right header (`x: 556..604`) | Cycles frontlight: **Off (0)** → **Cozy (8, warmth 12)** → **Bright (18, warmth 8)** → **Off (0)**. |
+| **Refresh (↻) / Clock** | Top-right header (`x: 605..800`) | Forces an immediate data refresh (tapping the `[↻]` icon or forgivingly tapping the clock/date beside it). |
 | **Single Tap** | Main content area | Extends an active interaction session without altering the view or frontlight. |
 | **Double Tap** | Main content area (< 380ms) | Forces an immediate refresh (deliberately does not exit). |
-| **Top-Left / Top-Right Tap** | Top corners | Forces an immediate refresh. |
-| **Bottom-Left Tap** | Bottom-left corner | Cycles across active policy views. |
+| **Top-Left Tap** | Top-left header (`x < 160, y <= 72`) | Forces an immediate refresh. |
 | **Power Button** | Hardware button | **Sleep/suspend mode (default)**: wakes suspended device into a 90s interactive session (ignored while awake). **Resident mode**: cleanly exits back to Kindle Home. |
 
 > [!NOTE]

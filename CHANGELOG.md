@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.0] - 2026-12-04
+
+### Changed
+
+- **Header Refresh Relocation & Fixed-Coordinate Touch Cluster** (`server/canvas.py`, `server/dashboard_dsl.py`, `server/dashboards.py`, `client-go/gesture.go`, `client-go/input.go`, `client-go/interaction.go`):
+  - Relocated the **Refresh (`↻`)** button out of the bottom navigation bar into the header right beside **Brightness (`☼`)**, freeing ~25% of bottom-bar horizontal space for view tabs.
+  - Pinned the `[☼]` (`x: 564..598`, hit box `556..604, y <= 72`) and `[↻]` (`x: 610..644`, hit box `605..652, y <= 72`) header icons to fixed design coordinates immune to variable-width clock/date text and `?mock=1` badges, eliminating prior brightness/refresh touch-zone overlap.
+  - Made the clock/date region (`x > 652, y <= 72`) a forgiving secondary Refresh target, tightened top-left header tap strictly to `y <= 72`, and disabled the overlapping bottom-left corner zone by default so card taps never hijack views.
+- **4 Default Bottom Tabs & Up to 5 Policy Views** (`server/state_machine.py`, `server/render_dashboard.py`, `config/schedule.example.json`, `client-go/input.go`, `client-go/interaction.go`):
+  - Raised `MAX_BUTTON_VIEWS` / `maxButtonViews` from `3` to `5` and updated default schedule `views` to display all four built-in views (`BUS | RAIL | BIKES | WEATHER`) by default.
+  - Slimmed the bottom button bar height from `42px` to `38px` (`BottomBarThresholdY: designH - 48`).
+- **Page-by-Page E-Ink Visual Polish Across All 4 Dashboards** (`server/canvas.py`, `server/dashboard_dsl.py`, `server/dashboards.py`):
+  - Added optical bbox text centering (`draw_centered_text`) and crisp vector icons (`draw_refresh_button`, `draw_vector_bolt`) replacing blurry/boxy fallback glyphs across header badges, pills, battery indicators, and bottom tabs.
+  - **Transit Bus (`transit_bus`)**: Enlarged hero countdown to `74pt` with baseline-aligned `MIN`, added `"Departs HH:MM AM"` directly beneath the urgency pill, deduplicated route prefixes in headsigns, replaced duplicated minute/dot strings in upcoming rows with clean clock times + `LIVE`/`SCHED` badges, added subtle stop-code footers, and centered empty-service notices.
+  - **Transit Rail (`transit_rail`)**: Expanded departure board to 7 rows on PW5, centered `LINE` and `STATUS` pills, muted `TBD` track cells, and added subtle clock sub-labels beneath `< 60 min` countdowns.
+  - **Micromobility (`micromobility`)**: Upgraded PW5 station cards to a 3-column KPI strip (`[bolt] E-BIKES | CLASSIC | DOCKS`) with a bottom 3-segment dock capacity fill bar, muted zero-ebike cards, and added `(Xm)` walk times + live/sched dots to the compact bus strip.
+  - **Weather (`weather`)**: Standardized header layout (`{site.name}` + `{site.region} • Local Weather`), dropped redundant live location badge, replaced placeholder KPI sub-labels with live feels-like/humidity/wind descriptors, differentiated left-card thermal advisories from the right-card precipitation pill (renamed `"RADAR"` → `"TODAY"`), and vertically centered the 4-day outlook with per-day mini rain-probability bars.
+
+### Fixed
+
+- **NJ Transit Rail Midnight AM/PM Timestamp Parsing** (`server/providers/gtfs_generic.py`):
+  - Updated `_CLOCK_RE` in `estimate_departure_epoch()` to parse optional seconds (`(?::\d{2})?`) before `AM`/`PM`, fixing NJT RAILDATA timestamps like `04-Dec-2026 12:39:00 AM` that previously dropped `AM` and rendered `12:39 PM` after midnight.
+
+---
+
 ## [2.0.1] - 2026-12-03
 
 ### Fixed

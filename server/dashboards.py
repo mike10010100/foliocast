@@ -103,6 +103,7 @@ def parse_widget(data: dict[str, Any]) -> Widget:
             show_battery=bool(data.get("show_battery", True)),
             show_date=bool(data.get("show_date", True)),
             show_brightness=bool(data.get("show_brightness", True)),
+            show_refresh=bool(data.get("show_refresh", True)),
             show_divider=bool(data.get("show_divider", True)),
         )
     if wtype in ("transit_departures", "transit_hero", "transit_bar"):
@@ -133,7 +134,7 @@ def parse_widget(data: dict[str, Any]) -> Widget:
             feed=str(data.get("feed", "weather")),
             title=str(data.get("title", "PRECIPITATION")),
             subtitle=str(data.get("subtitle", "Rain probability today")),
-            badge=str(data.get("badge", "RADAR")),
+            badge=str(data.get("badge", "TODAY")),
             border=bool(data.get("border", True)),
         )
     if wtype == "weather_forecast":
@@ -322,7 +323,7 @@ def _builtin_transit_bus_spec() -> DashboardSpec:
                     "style": "bar",
                     "height": 68,
                 },
-                {"type": "button_bar", "height": 42},
+                {"type": "button_bar", "height": 38},
             ],
         },
     )
@@ -352,10 +353,10 @@ def _builtin_transit_rail_spec() -> DashboardSpec:
                     "type": "transit_departures",
                     "feed": "njt_rail",
                     "style": "hero",
-                    "max_departures": 6,
+                    "max_departures": 7,
                     "flex": 1.0,
                 },
-                {"type": "button_bar", "height": 42},
+                {"type": "button_bar", "height": 38},
             ],
         },
     )
@@ -394,7 +395,7 @@ def _builtin_micromobility_spec() -> DashboardSpec:
                     "style": "bar",
                     "height": 68,
                 },
-                {"type": "button_bar", "height": 42},
+                {"type": "button_bar", "height": 38},
             ],
         },
     )
@@ -416,8 +417,8 @@ def _builtin_weather_spec() -> DashboardSpec:
                 {
                     "type": "header",
                     "badge": "WEATHER",
-                    "title": "{site.region} Forecast",
-                    "subtitle": "{site.name} • Local Meteorology",
+                    "title": "{site.name}",
+                    "subtitle": "{site.region} • Local Weather",
                     "height": 60,
                 },
                 {
@@ -444,7 +445,7 @@ def _builtin_weather_spec() -> DashboardSpec:
                     "flex": 1.0,
                     "days": 4,
                 },
-                {"type": "button_bar", "height": 42},
+                {"type": "button_bar", "height": 38},
             ],
         },
     )

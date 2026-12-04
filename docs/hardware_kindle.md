@@ -85,26 +85,25 @@ The Go client reads raw Linux evdev input streams across `/dev/input/event*` (`c
 
 ### 4.1 Dynamic On-Screen Tactile Button Bar
 
-During interactive phases or power-button sessions, bottom-edge touch zones (`y >= 556` on a 600-tall design layout) map dynamically to the `views=<v1,v2,v3>` list sent in `X-FolioCast-Policy`, plus the rightmost refresh button:
+During interactive phases or power-button sessions, bottom-edge touch zones (`y >= 552` on a 600-tall design layout) map dynamically to the `views=<v1..v5>` list sent in `X-FolioCast-Policy`:
 
 | Button | Action | Behavior |
 |---|---|---|
-| **View Slot 1–3** | Switch View | Activates the corresponding dashboard ID from `X-FolioCast-Policy` (default: `transit_bus`, `micromobility`, `weather`; customizable to `transit_rail` or any custom dashboard ID) and arms manual view/fast-poll hold. |
-| **↻ REFRESH** | Immediate Fetch | Bypasses remaining poll countdown and forces an immediate refresh. |
+| **View Slot 1–5** | Switch View | Activates the corresponding dashboard ID from `X-FolioCast-Policy` (default: `transit_bus`, `transit_rail`, `micromobility`, `weather`; up to 5 slots including custom dashboard IDs) and arms manual view/fast-poll hold. |
 
-*(During non-interactive `idle` or `dormant` phases, the server replaces the button bar with an inert status strip—e.g. `PRESS POWER BUTTON TO INTERACT`—because touch rails are powered off during kernel suspend.)*
+*(During non-interactive `idle` or `dormant` phases, the server replaces the button bar with an inert status strip—e.g. `PRESS POWER BUTTON TO INTERACT`—and hides the header action buttons because touch rails are powered off during kernel suspend.)*
 
-### 4.2 Top-Right Brightness Toggle & Content / Corner Gestures
+### 4.2 Header Action Cluster (`☼` & `↻`) & Content Gestures
 
-- **Top-Right Brightness Button (☼)**: Situated immediately left of the clock and date (`x: 580..660, y <= 70`), tapping cycles frontlight intensity and warmth:
+- **Header Brightness Button (`☼`)**: Fixed-coordinate button left of Refresh (`x: 556..604, y <= 72`, unaffected by clock width or `MOCK` badges). Tapping cycles frontlight intensity and warmth:
   - **Off**: `flIntensity = 0`, `schedAmberLevel = 0`
   - **Cozy**: `flIntensity = 8`, `schedAmberLevel = 12`
   - **Bright**: `flIntensity = 18`, `schedAmberLevel = 8`
   - Loops back to **Off**.
+- **Header Refresh Button (`↻`) & Forgiving Clock/Date**: Fixed-coordinate button right of Brightness (`x: 605..652, y <= 72`). Tapping `[↻]`—or forgivingly tapping the clock/date immediately to its right (`x > 652, y <= 72`)—bypasses remaining poll countdown and forces an immediate refresh.
+- **Top-Left Header Tap** (`x < 160, y <= 72`): Forces an immediate refresh.
 - **Single Tap (Main Content Area)**: Acknowledges touch to reset the active interaction session timeout without altering the view or frontlight.
 - **Double Tap (< 380ms)**: Forces an immediate data refresh (deliberately does **not** exit).
-- **Top-Left / Top-Right Corner Tap**: Forces an immediate refresh.
-- **Bottom-Left Corner Tap** (`x < 160, y > 480`): Cycles across assigned policy views.
 
 ### 4.3 Hardware Power Button
 
