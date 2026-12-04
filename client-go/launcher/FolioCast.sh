@@ -291,7 +291,7 @@ persist_server_url() {
     discovered="$1"
     [ -n "$discovered" ] || return 0
 
-    # 1. Primary config: /mnt/us/documents/tracker_server.txt
+    # 1. Primary config: /mnt/us/documents/foliocast_server.txt (or legacy tracker_server.txt)
     prim_dir="$(dirname "$SERVER_CONFIG")"
     if [ -d "$prim_dir" ] || mkdir -p "$prim_dir" 2>/dev/null; then
         tmp_p="${SERVER_CONFIG}.tmp.$$"
@@ -300,7 +300,7 @@ persist_server_url() {
         fi
     fi
 
-    # 2. Fallback config: /tmp/tracker_server.txt
+    # 2. Fallback config: /tmp/foliocast_server.txt
     fb_dir="$(dirname "$FALLBACK_CONFIG")"
     if [ -d "$fb_dir" ] || mkdir -p "$fb_dir" 2>/dev/null; then
         tmp_f="${FALLBACK_CONFIG}.tmp.$$"
@@ -411,13 +411,13 @@ fi
 # 3. Fallback: Display cannot connect message
 if command -v eips >/dev/null 2>&1; then
     eips -c
-    eips 15 18 "Cannot connect to Transit Tracker server at:"
+    eips 15 18 "Cannot connect to FolioCast server at:"
     eips 15 20 "${SERVER:-unknown}"
     eips 15 23 "Please start server and retry."
     sleep 8
     eips -c
 else
-    echo "Cannot connect to Transit Tracker server at: ${SERVER:-unknown}" >&2
+    echo "Cannot connect to FolioCast server at: ${SERVER:-unknown}" >&2
 fi
 
 if command -v lipc-set-prop >/dev/null 2>&1; then

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.42.12] - 2026-12-03
+
+### Changed
+
+- **FolioCast Documentation Refresh & Accuracy Sweep** (`README.md`, `AGENTS.md`, `docs/README.md`, `docs/architecture.md`, `docs/api.md`, `docs/hardware_kindle.md`, `docs/security.md`, `docs/development.md`, `config/dashboards.example/README.md`):
+  - Standardized project documentation on **FolioCast** branding, repository clone URL (`foliocast.git`), `FolioCast.sh` launcher, `foliocast_server.txt`, `foliocast.local` mDNS, `FOLIOCAST_DISCOVER` UDP discovery, and `foliocast:foliocast` container user.
+  - Documented the automated Kindle USB installer (`scripts/install_kindle_usb.sh`), Python 3.14 / Go 1.27 toolchain, Go fuzzing (`make fuzz`), Python mutation testing (`make mutate-py`), and updated test/coverage counts (698 Python tests across 27 modules).
+  - Corrected factual drift across technical specifications: GTFS-BUS primary arrival engine priority (before BUSDV2 JSON and GraphQL fallbacks), actual `/healthz`, `/identity`, manifest, and server certificate schemas, `/dashboard.png` `rotate=90` default and `205 Reset Content` status, Kindle `schedAmberLevel` LIPC property, `eips -f -g /tmp/transit-tracker/dashboard.png` invocation, accurate double-tap/power-button and dedicated-mode exit instructions, exact `VerifySHA256` implementation, CSP header, `<CACHE_DIR>/control_token` path, loopback rejection in `IsAdoptableIP`, and fixed broken Markdown heading anchors.
+- **Repository Housekeeping & Runtime Polish** (`.env.example`, `.dockerignore`, `Makefile`, `docker-compose.yml`, `scripts/deploy.sh`, `scripts/reproduce_precip_collision.py`, `server/server.py`, `server/discovery.py`, `client-go/launcher/FolioCast.sh`, `tests/test_launcher.sh`):
+  - Expanded `.env.example` with location, schedule override, storage, and fleet limit variables; excluded `.agents`, `build`, `client-go/*.out`, and `foliocast-arm*` in `.dockerignore` and `make clean`.
+  - Updated `Makefile` `LAUNCHER` and `tests/test_launcher.sh` to reference canonical `client-go/launcher/FolioCast.sh` and added `scripts/check_version_bump.sh` and `tests/test_version_bump.sh` to `make check-sh`.
+  - Updated server HTML title, startup banner (`FolioCast Server` / `_foliocast._tcp.local.`), `discovery.py` docstring, `deploy.sh` / `docker-compose.yml` comments, `FolioCast.sh` fallback banner, and replaced the hardcoded personal macOS font path in `scripts/reproduce_precip_collision.py`.
+
+---
+
 ## [1.42.11] - 2026-11-07
 
 ### Dependencies
