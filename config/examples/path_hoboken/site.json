@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "name": "Hoboken City Hall",
+  "address": "94 Washington St, Hoboken, NJ 07030",
+  "city": "Hoboken",
+  "state": "NJ",
+  "country": "US",
+  "latitude": 40.73766,
+  "longitude": -74.03095,
+  "units": "imperial",
+  "timezone": "America/New_York"
+}

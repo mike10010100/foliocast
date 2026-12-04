@@ -30,7 +30,12 @@ from observations import (
 from paths import resolve_cache_dir
 from site_config import SiteConfig
 
-from providers import FeedProvider, is_valid_http_url, resolve_env_headers
+from providers import (
+    FeedProvider,
+    is_valid_http_url,
+    resolve_env_headers,
+    resolve_env_string,
+)
 
 try:
     from google.transit import gtfs_realtime_pb2
@@ -168,10 +173,13 @@ class GenericGTFSProvider(FeedProvider):
         mode: str = "bus",
         static_url: str = "",
         trip_updates_url: str = "",
+        trip_updates_urls: list[str] | None = None,
         vehicle_positions_url: str = "",
+        vehicle_positions_urls: list[str] | None = None,
         headers: dict[str, str] | None = None,
         routes: list[str] | None = None,
         stops: list[dict[str, Any]] | None = None,
+        headsigns: dict[str, str] | None = None,
         title: str = "",
         subtitle: str = "",
         limit: int = 4,
@@ -185,11 +193,30 @@ class GenericGTFSProvider(FeedProvider):
         self.agency = agency
         self.mode = mode
         self.static_url = static_url.strip()
-        self.trip_updates_url = trip_updates_url.strip()
-        self.vehicle_positions_url = vehicle_positions_url.strip()
+        tu_urls: list[str] = []
+        for u in [trip_updates_url, *(trip_updates_urls or [])]:
+            su = str(u or "").strip()
+            if su and su not in tu_urls:
+                tu_urls.append(su)
+        self.trip_updates_urls = tu_urls
+        self.trip_updates_url = tu_urls[0] if tu_urls else ""
+
+        vp_urls: list[str] = []
+        for u in [vehicle_positions_url, *(vehicle_positions_urls or [])]:
+            su = str(u or "").strip()
+            if su and su not in vp_urls:
+                vp_urls.append(su)
+        self.vehicle_positions_urls = vp_urls
+        self.vehicle_positions_url = vp_urls[0] if vp_urls else ""
+
         self.headers = dict(headers or {})
         self.routes = [str(r).strip() for r in (routes or []) if str(r).strip()]
         self.stop_configs = [dict(s) for s in (stops or [])]
+        self.headsigns = {
+            str(k).strip(): str(v).strip()
+            for k, v in (headsigns or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
         self.title = title or f"{agency} {mode.title()}"
         self.subtitle = subtitle
         self.limit = max(1, int(limit))
@@ -209,6 +236,7 @@ class GenericGTFSProvider(FeedProvider):
         self._build_thread: threading.Thread | None = None
         self._realtime: dict[str, dict[str, Any]] | None = None
         self._realtime_at: float = 0.0
+        self._realtime_ok: bool = False
         self._occupancy: dict[str, dict[str, Any]] | None = None
 
     @property
@@ -216,12 +244,27 @@ class GenericGTFSProvider(FeedProvider):
         safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.feed_id)
         return os.path.join(self.cache_dir, f"gtfs_{safe}_index.json")
 
+    @staticmethod
+    def _member_stop_ids(stop_cfg: dict[str, Any]) -> list[str]:
+        out: list[str] = []
+        primary = str(stop_cfg.get("id") or "").strip()
+        if primary:
+            out.append(primary)
+        raw_ids = stop_cfg.get("ids") or stop_cfg.get("stop_ids") or []
+        if isinstance(raw_ids, list):
+            for x in raw_ids:
+                sx = str(x or "").strip()
+                if sx and sx not in out:
+                    out.append(sx)
+        return out
+
     def _stop_ids(self, site: SiteConfig | None = None) -> list[str]:
-        return [
-            str(s.get("id") or "").strip()
-            for s in self.stop_configs
-            if str(s.get("id") or "").strip()
-        ]
+        out: list[str] = []
+        for s in self.stop_configs:
+            for sid in self._member_stop_ids(s):
+                if sid not in out:
+                    out.append(sid)
+        return out
 
     def invalidate(self) -> None:
         with self._realtime_lock:
@@ -262,11 +305,12 @@ class GenericGTFSProvider(FeedProvider):
             pass
 
     def _download_static_zip(self) -> bytes:
-        if not is_valid_http_url(self.static_url):
-            raise ValueError(f"Invalid GTFS static URL: {self.static_url!r}")
+        resolved = resolve_env_string(self.static_url)
+        if not is_valid_http_url(resolved):
+            raise ValueError(f"Invalid GTFS static URL: {redact(self.static_url)!r}")
         with self._session_lock:
             resp = self.session.get(
-                self.static_url,
+                resolved,
                 headers=resolve_env_headers(self.headers),
                 timeout=180,
             )
@@ -274,11 +318,12 @@ class GenericGTFSProvider(FeedProvider):
             return resp.content
 
     def _download_rt_bytes(self, url: str, timeout: int) -> bytes:
-        if not is_valid_http_url(url):
-            raise ValueError(f"Invalid GTFS-RT URL: {url!r}")
+        resolved = resolve_env_string(url)
+        if not is_valid_http_url(resolved):
+            raise ValueError(f"Invalid GTFS-RT URL: {redact(url)!r}")
         with self._session_lock:
             resp = self.session.get(
-                url,
+                resolved,
                 headers=resolve_env_headers(self.headers),
                 timeout=timeout,
             )
@@ -313,10 +358,13 @@ class GenericGTFSProvider(FeedProvider):
                 pass
 
             stop_meta: dict[str, dict[str, Any]] = {}
+            children_map: dict[str, list[str]] = {sid: [sid] for sid in stop_ids}
+            reverse_stop_map: dict[str, list[str]] = {sid: [sid] for sid in stop_ids}
             try:
                 with z.open("stops.txt") as f:
                     for r in csv.DictReader(io.TextIOWrapper(f, "utf-8-sig")):
-                        sid = r.get("stop_id", "")
+                        sid = (r.get("stop_id") or "").strip()
+                        parent = (r.get("parent_station") or "").strip()
                         if sid in stop_set:
                             stop_meta[sid] = {
                                 "name": (r.get("stop_name") or "").strip(),
@@ -327,6 +375,12 @@ class GenericGTFSProvider(FeedProvider):
                                 if r.get("stop_lon")
                                 else None,
                             }
+                        if parent and parent in stop_set and sid:
+                            if sid not in children_map[parent]:
+                                children_map[parent].append(sid)
+                            reverse_stop_map.setdefault(sid, [])
+                            if parent not in reverse_stop_map[sid]:
+                                reverse_stop_map[sid].append(parent)
             except KeyError:
                 pass
 
@@ -357,12 +411,15 @@ class GenericGTFSProvider(FeedProvider):
                 for r in csv.DictReader(io.TextIOWrapper(f, "utf-8-sig")):
                     tid = r["trip_id"]
                     sid = r["stop_id"]
-                    if tid in trips and sid in deps:
+                    if tid in trips and sid in reverse_stop_map:
                         secs = hms_to_secs(
                             r.get("departure_time") or r.get("arrival_time") or ""
                         )
                         if secs >= 0:
-                            deps[sid].append({"trip_id": tid, "secs": secs})
+                            for bucket in reverse_stop_map[sid]:
+                                deps[bucket].append(
+                                    {"trip_id": tid, "secs": secs, "stop_id": sid}
+                                )
             for sid in deps:
                 deps[sid].sort(key=lambda d: d["secs"])
 
@@ -377,6 +434,7 @@ class GenericGTFSProvider(FeedProvider):
                 "built_at": time.time(),
                 "valid_until": valid_until,
                 "stop_meta": stop_meta,
+                "children_map": children_map,
                 "trips": trips,
                 "deps": deps,
                 "services": services,
@@ -460,7 +518,7 @@ class GenericGTFSProvider(FeedProvider):
             self.ensure_index(stop_ids, wait=True)
 
     def _fetch_realtime(
-        self, stop_ids: list[str], known_trips: dict[str, Any]
+        self, stop_ids: list[str], known_trips: dict[str, Any] | None = None
     ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
         with self._realtime_lock:
             if (
@@ -471,72 +529,114 @@ class GenericGTFSProvider(FeedProvider):
 
             rt: dict[str, dict[str, Any]] = {}
             occ: dict[str, dict[str, Any]] = {}
-            if REALTIME_AVAILABLE and self.trip_updates_url:
-                try:
-                    raw = self._download_rt_bytes(self.trip_updates_url, timeout=30)
-                    feed = gtfs_realtime_pb2.FeedMessage()
-                    feed.ParseFromString(raw)
-                    stop_set = set(stop_ids)
-                    for entity in feed.entity:
-                        if not entity.HasField("trip_update"):
-                            continue
-                        tu = entity.trip_update
-                        tid = tu.trip.trip_id
-                        if known_trips and tid not in known_trips:
-                            continue
-                        vid = (
-                            tu.vehicle.id
-                            if tu.HasField("vehicle") and tu.vehicle.id
-                            else ""
-                        )
-                        for stu in tu.stop_time_update:
-                            sid = stu.stop_id
-                            if stop_set and sid not in stop_set:
-                                continue
-                            when = None
-                            delay = None
-                            if stu.HasField("departure"):
-                                if stu.departure.HasField("time"):
-                                    when = stu.departure.time
-                                if stu.departure.HasField("delay"):
-                                    delay = stu.departure.delay
-                            elif stu.HasField("arrival"):
-                                if stu.arrival.HasField("time"):
-                                    when = stu.arrival.time
-                                if stu.arrival.HasField("delay"):
-                                    delay = stu.arrival.delay
-                            rt.setdefault(tid, {})[sid] = {
-                                "time": when,
-                                "delay": delay,
-                                "vehicle_id": vid,
-                            }
-                except Exception as e:
-                    print(f"[GTFS:{self.feed_id}] realtime unavailable ({redact(e)})")
+            stop_set = set(stop_ids)
+            route_filter = set(self.routes)
+            any_tu_ok = False
 
-            if REALTIME_AVAILABLE and self.vehicle_positions_url:
-                try:
-                    raw = self._download_rt_bytes(
-                        self.vehicle_positions_url, timeout=20
-                    )
-                    feed = gtfs_realtime_pb2.FeedMessage()
-                    feed.ParseFromString(raw)
-                    for entity in feed.entity:
-                        if not entity.HasField("vehicle"):
-                            continue
-                        v = entity.vehicle
-                        tid = v.trip.trip_id
-                        if not tid or (known_trips and tid not in known_trips):
-                            continue
-                        occ[tid] = {
-                            "occupancy": _OCCUPANCY.get(v.occupancy_status, ""),
-                            "vehicle_id": v.vehicle.id or "",
-                        }
-                except Exception as e:
-                    print(f"[GTFS:{self.feed_id}] vehicles unavailable ({redact(e)})")
+            if REALTIME_AVAILABLE and self.trip_updates_urls:
+                for url in self.trip_updates_urls:
+                    try:
+                        raw = self._download_rt_bytes(url, timeout=30)
+                        feed = gtfs_realtime_pb2.FeedMessage()
+                        feed.ParseFromString(raw)
+                        any_tu_ok = True
+                        for entity in feed.entity:
+                            if not entity.HasField("trip_update"):
+                                continue
+                            tu = entity.trip_update
+                            if tu.trip.schedule_relationship == 3:
+                                continue
+                            tid = tu.trip.trip_id or entity.id
+                            rid = (tu.trip.route_id or "").strip()
+                            if (
+                                route_filter
+                                and rid
+                                and rid not in route_filter
+                                and (not known_trips or tid not in known_trips)
+                            ):
+                                continue
+                            vid = (
+                                tu.vehicle.id
+                                if tu.HasField("vehicle") and tu.vehicle.id
+                                else ""
+                            )
+                            last_stop = (
+                                tu.stop_time_update[-1].stop_id
+                                if tu.stop_time_update
+                                else ""
+                            )
+                            dir_id = (
+                                str(tu.trip.direction_id)
+                                if tu.trip.HasField("direction_id")
+                                else ""
+                            )
+                            for stu in tu.stop_time_update:
+                                if stu.schedule_relationship == 1:
+                                    continue
+                                sid = stu.stop_id
+                                if stop_set and sid not in stop_set:
+                                    continue
+                                when = None
+                                delay = None
+                                if stu.HasField("departure"):
+                                    if (
+                                        stu.departure.HasField("time")
+                                        and stu.departure.time > 0
+                                    ):
+                                        when = stu.departure.time
+                                    if stu.departure.HasField("delay"):
+                                        delay = stu.departure.delay
+                                if when is None and stu.HasField("arrival"):
+                                    if (
+                                        stu.arrival.HasField("time")
+                                        and stu.arrival.time > 0
+                                    ):
+                                        when = stu.arrival.time
+                                    if delay is None and stu.arrival.HasField("delay"):
+                                        delay = stu.arrival.delay
+                                rt.setdefault(tid, {})[sid] = {
+                                    "time": when,
+                                    "delay": delay,
+                                    "vehicle_id": vid,
+                                    "route_id": rid,
+                                    "direction_id": dir_id,
+                                    "last_stop_id": last_stop,
+                                }
+                    except Exception as e:
+                        print(
+                            f"[GTFS:{self.feed_id}] realtime unavailable ({redact(e)})"
+                        )
+
+            if REALTIME_AVAILABLE and self.vehicle_positions_urls:
+                for url in self.vehicle_positions_urls:
+                    try:
+                        raw = self._download_rt_bytes(url, timeout=20)
+                        feed = gtfs_realtime_pb2.FeedMessage()
+                        feed.ParseFromString(raw)
+                        for entity in feed.entity:
+                            if not entity.HasField("vehicle"):
+                                continue
+                            v = entity.vehicle
+                            tid = v.trip.trip_id
+                            if not tid:
+                                continue
+                            occ[tid] = {
+                                "occupancy": _OCCUPANCY.get(v.occupancy_status, ""),
+                                "vehicle_id": v.vehicle.id or "",
+                            }
+                    except Exception as e:
+                        print(
+                            f"[GTFS:{self.feed_id}] vehicles unavailable ({redact(e)})"
+                        )
+
+            if self.trip_updates_urls and not any_tu_ok and self._realtime is not None:
+                self._realtime_ok = False
+                return self._realtime, self._occupancy or {}
 
             self._realtime = rt
             self._occupancy = occ
             self._realtime_at = time.time()
+            self._realtime_ok = any_tu_ok or not self.trip_updates_urls
             return rt, occ
 
     def _resolve_stops(
@@ -545,9 +645,10 @@ class GenericGTFSProvider(FeedProvider):
         meta = stop_meta or {}
         out: list[TransitStop] = []
         for s in self.stop_configs:
-            sid = str(s.get("id") or "").strip()
-            if not sid:
+            members = self._member_stop_ids(s)
+            if not members:
                 continue
+            sid = members[0]
             gtfs_info = meta.get(sid, {})
             lat = s.get("lat", gtfs_info.get("lat"))
             lon = s.get("lon", gtfs_info.get("lon"))
@@ -582,72 +683,155 @@ class GenericGTFSProvider(FeedProvider):
             )
         return out
 
+    def _expand_stop_members(
+        self,
+        stop_cfg: dict[str, Any],
+        children_map: dict[str, list[str]] | None = None,
+    ) -> list[str]:
+        cmap = children_map or {}
+        expanded: list[str] = []
+        for mid in self._member_stop_ids(stop_cfg):
+            if mid not in expanded:
+                expanded.append(mid)
+            for child in cmap.get(mid, ()):
+                if child not in expanded:
+                    expanded.append(child)
+        return expanded
+
     def _compute_departures(
         self,
-        index: dict[str, Any],
+        index: dict[str, Any] | None,
         stop_id: str,
         now_dt: datetime.datetime,
         realtime: dict[str, dict[str, Any]],
         occupancy: dict[str, dict[str, Any]],
+        *,
+        member_ids: list[str] | None = None,
+        stop_cfg: dict[str, Any] | None = None,
     ) -> list[Departure]:
         now_epoch = now_dt.timestamp()
         tz = now_dt.tzinfo or self.tz
         today = now_dt.astimezone(tz).date() if tz is not None else now_dt.date()
-        service_days = [
-            (
-                self.active_services(index, d),
-                service_day_origin(d, tz),
-            )
-            for d in (today - datetime.timedelta(days=1), today)
-        ]
+        cfg = stop_cfg or {}
+        stop_route_filter = {
+            str(r).strip() for r in (cfg.get("routes") or self.routes) if str(r).strip()
+        }
+        children_map = (index or {}).get("children_map", {})
+        lookup_ids = list(member_ids or [stop_id])
+        expanded_rt_ids: set[str] = set()
+        for mid in lookup_ids:
+            expanded_rt_ids.add(mid)
+            expanded_rt_ids.update(children_map.get(mid, ()))
 
         by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
-        for active, origin in service_days:
-            for d in index.get("deps", {}).get(stop_id, []):
-                trip = index.get("trips", {}).get(d["trip_id"])
-                if not trip or trip["service_id"] not in active:
-                    continue
-                sched_epoch = origin + d["secs"]
-                # Broad pre-filter so delayed departures aren't dropped before applying RT.
-                if (
-                    sched_epoch < now_epoch - DELAY_PREFILTER_LOOKBACK_SECS
-                    or sched_epoch > now_epoch + LOOKAHEAD_SECS
-                ):
-                    continue
-                pred = (realtime.get(d["trip_id"]) or {}).get(stop_id)
-                veh = occupancy.get(d["trip_id"]) or {}
-                if pred and pred.get("time"):
-                    epoch, live = float(pred["time"]), True
-                elif pred and pred.get("delay") is not None:
-                    epoch, live = sched_epoch + float(pred["delay"]), True
-                else:
-                    epoch, live = sched_epoch, False
+        matched_rt_keys: set[tuple[str, str]] = set()
 
+        if index:
+            service_days = [
+                (
+                    self.active_services(index, d),
+                    service_day_origin(d, tz),
+                )
+                for d in (today - datetime.timedelta(days=1), today)
+            ]
+            for active, origin in service_days:
+                for bucket_id in lookup_ids:
+                    for d in index.get("deps", {}).get(bucket_id, []):
+                        trip = index.get("trips", {}).get(d["trip_id"])
+                        if not trip or trip["service_id"] not in active:
+                            continue
+                        route_name = trip.get("route") or (
+                            self.routes[0] if self.routes else ""
+                        )
+                        if stop_route_filter and route_name not in stop_route_filter:
+                            continue
+                        sched_epoch = origin + d["secs"]
+                        if (
+                            sched_epoch < now_epoch - DELAY_PREFILTER_LOOKBACK_SECS
+                            or sched_epoch > now_epoch + LOOKAHEAD_SECS
+                        ):
+                            continue
+                        child_sid = d.get("stop_id") or bucket_id
+                        trip_rt = realtime.get(d["trip_id"]) or {}
+                        pred = trip_rt.get(child_sid) or trip_rt.get(bucket_id)
+                        if pred is not None:
+                            matched_rt_keys.add((d["trip_id"], child_sid))
+                            matched_rt_keys.add((d["trip_id"], bucket_id))
+                        veh = occupancy.get(d["trip_id"]) or {}
+                        if pred and pred.get("time"):
+                            epoch, live = float(pred["time"]), True
+                        elif pred and pred.get("delay") is not None:
+                            epoch, live = sched_epoch + float(pred["delay"]), True
+                        else:
+                            epoch, live = sched_epoch, False
+
+                        if (
+                            epoch < now_epoch - LOOKBACK_SECS
+                            or epoch > now_epoch + LOOKAHEAD_SECS
+                        ):
+                            continue
+
+                        key: tuple[Any, ...] = (
+                            int(sched_epoch // 60),
+                            route_name,
+                            trip["headsign"],
+                            trip["direction"],
+                        )
+                        row = {
+                            "route": route_name,
+                            "headsign": trip["headsign"],
+                            "epoch": epoch,
+                            "live": live,
+                            "vehicle_id": (pred or {}).get("vehicle_id")
+                            or veh.get("vehicle_id")
+                            or "",
+                            "occupancy": veh.get("occupancy") or "",
+                        }
+                        if key not in by_key or (live and not by_key[key]["live"]):
+                            by_key[key] = row
+
+        # Merge RT-only and unscheduled/dynamic GTFS-RT trips (e.g. MTA Subway, added trains)
+        static_trips = (index or {}).get("trips", {})
+        for tid, stop_preds in realtime.items():
+            for sid, pred in stop_preds.items():
+                if sid not in expanded_rt_ids or (tid, sid) in matched_rt_keys:
+                    continue
+                when = pred.get("time")
+                if not when:
+                    continue
+                epoch = float(when)
                 if (
                     epoch < now_epoch - LOOKBACK_SECS
                     or epoch > now_epoch + LOOKAHEAD_SECS
                 ):
                     continue
-
-                key = (
-                    int(sched_epoch // 60),
-                    trip.get("route", ""),
-                    trip["headsign"],
-                    trip["direction"],
+                st_trip = static_trips.get(tid) or {}
+                route_name = str(
+                    pred.get("route_id") or st_trip.get("route") or ""
+                ).strip() or (self.routes[0] if self.routes else "")
+                if stop_route_filter and route_name not in stop_route_filter:
+                    continue
+                last_sid = str(pred.get("last_stop_id") or "")
+                headsign = (
+                    st_trip.get("headsign")
+                    or self.headsigns.get(last_sid)
+                    or self.headsigns.get(route_name)
+                    or str(cfg.get("headsign") or cfg.get("direction") or "").strip()
                 )
-                row = {
-                    "route": trip.get("route")
-                    or (self.routes[0] if self.routes else ""),
-                    "headsign": trip["headsign"],
+                veh = occupancy.get(tid) or {}
+                rt_key: tuple[Any, ...] = (
+                    "rt",
+                    tid,
+                    sid,
+                )
+                by_key[rt_key] = {
+                    "route": route_name,
+                    "headsign": headsign,
                     "epoch": epoch,
-                    "live": live,
-                    "vehicle_id": (pred or {}).get("vehicle_id")
-                    or veh.get("vehicle_id")
-                    or "",
+                    "live": True,
+                    "vehicle_id": pred.get("vehicle_id") or veh.get("vehicle_id") or "",
                     "occupancy": veh.get("occupancy") or "",
                 }
-                if key not in by_key or (live and not by_key[key]["live"]):
-                    by_key[key] = row
 
         rows = sorted(by_key.values(), key=lambda r: r["epoch"])[: self.limit]
         departures: list[Departure] = []
@@ -695,12 +879,20 @@ class GenericGTFSProvider(FeedProvider):
             for j, mins_off in enumerate(offsets):
                 ep = now_epoch + mins_off * 60
                 mins, eta_text = format_eta(ep, now_epoch, live=(j < 2), tz=tz)
+                r_code = (
+                    st.routes[j % len(st.routes)]
+                    if st.routes
+                    else (self.routes[j % len(self.routes)] if self.routes else route)
+                )
                 deps.append(
                     Departure(
-                        route=st.routes[0] if st.routes else route,
-                        headsign=f"{self.agency} Express"
-                        if j == 0
-                        else f"{self.agency} Local",
+                        route=r_code,
+                        headsign=st.direction
+                        or (
+                            f"{self.agency} Express"
+                            if j == 0
+                            else f"{self.agency} Local"
+                        ),
                         stop_id=st.id,
                         eta_text=eta_text,
                         minutes=mins,
@@ -754,27 +946,70 @@ class GenericGTFSProvider(FeedProvider):
                 source=f"gtfs:{self.feed_id}",
             )
 
-        index = self.ensure_index(stop_ids, wait=False)
-        if not index:
+        index: dict[str, Any] | None = None
+        if self.static_url:
+            index = self.ensure_index(stop_ids, wait=False)
+            if not index and not self.trip_updates_urls:
+                return Observation(
+                    data=None,
+                    status=STATUS_ERROR,
+                    as_of=None,
+                    source=f"gtfs:{self.feed_id}",
+                    error="Static GTFS schedule not yet available",
+                )
+        elif not self.trip_updates_urls:
             return Observation(
                 data=None,
                 status=STATUS_ERROR,
                 as_of=None,
                 source=f"gtfs:{self.feed_id}",
-                error="Static GTFS schedule not yet available",
+                error="Neither static_url nor trip_updates_url configured",
             )
+
+        expanded_all: list[str] = []
+        children_map = (index or {}).get("children_map", {})
+        for s_cfg in self.stop_configs:
+            for sid in self._expand_stop_members(s_cfg, children_map):
+                if sid not in expanded_all:
+                    expanded_all.append(sid)
 
         realtime: dict[str, dict[str, Any]] = {}
         occupancy: dict[str, dict[str, Any]] = {}
-        if allow_realtime and (self.trip_updates_url or self.vehicle_positions_url):
-            realtime, occupancy = self._fetch_realtime(stop_ids, index.get("trips", {}))
+        if allow_realtime and (self.trip_updates_urls or self.vehicle_positions_urls):
+            realtime, occupancy = self._fetch_realtime(
+                expanded_all or stop_ids, (index or {}).get("trips")
+            )
 
-        stops = self._resolve_stops(site, index.get("stop_meta"))
+        if not index and not self._realtime_ok and not realtime:
+            return Observation(
+                data=None,
+                status=STATUS_ERROR,
+                as_of=None,
+                source=f"gtfs:{self.feed_id}",
+                error="Realtime GTFS feed unavailable",
+            )
+
+        stops = self._resolve_stops(site, (index or {}).get("stop_meta"))
+        cfg_by_id = {
+            self._member_stop_ids(s)[0]: s
+            for s in self.stop_configs
+            if self._member_stop_ids(s)
+        }
         schedules: list[TransitStopSchedule] = []
         any_live = False
         any_deps = False
         for st in stops:
-            deps = self._compute_departures(index, st.id, now_dt, realtime, occupancy)
+            s_cfg = cfg_by_id.get(st.id, {})
+            members = self._member_stop_ids(s_cfg) or [st.id]
+            deps = self._compute_departures(
+                index,
+                st.id,
+                now_dt,
+                realtime,
+                occupancy,
+                member_ids=members,
+                stop_cfg=s_cfg,
+            )
             any_live = any_live or any(d.is_live for d in deps)
             any_deps = any_deps or bool(deps)
             schedules.append(
@@ -785,7 +1020,9 @@ class GenericGTFSProvider(FeedProvider):
                 )
             )
 
-        stale = not self._index_is_fresh(index, stop_ids)
+        stale = (index is not None and not self._index_is_fresh(index, stop_ids)) or (
+            index is None and not self._realtime_ok
+        )
         overall_status = (
             STATUS_STALE if stale else (STATUS_OK if any_deps else STATUS_EMPTY)
         )
@@ -798,7 +1035,9 @@ class GenericGTFSProvider(FeedProvider):
                 subtitle=self.subtitle,
             ),
             status=overall_status,
-            as_of=now_dt.timestamp(),
+            as_of=self._realtime_at
+            if (not index and self._realtime_at)
+            else now_dt.timestamp(),
             source=f"gtfs:{self.feed_id}",
             is_live=any_live,
         )

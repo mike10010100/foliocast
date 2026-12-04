@@ -1,0 +1,68 @@
+{
+  "version": 2,
+  "default_phase": "offpeak",
+  "phases": {
+    "peak": {
+      "poll_interval": 60,
+      "presentation": "interactive",
+      "status_note": "",
+      "lighting": { "brightness": 8, "warmth": 12 },
+      "realtime": true,
+      "suspend": false,
+      "view": "mta_subway",
+      "views": ["mta_subway", "transit_path", "micromobility", "weather"]
+    },
+    "offpeak": {
+      "poll_interval": 600,
+      "presentation": "idle",
+      "status_note": "PRESS POWER BUTTON TO INTERACT",
+      "lighting": { "brightness": 0, "warmth": 0 },
+      "realtime": true,
+      "suspend": true,
+      "view": "mta_subway",
+      "views": ["mta_subway", "transit_path", "micromobility", "weather"]
+    },
+    "overnight": {
+      "poll_interval": 3600,
+      "presentation": "dormant",
+      "status_note": "SLEEPING — back at {until} · press power to interact",
+      "lighting": { "brightness": 0, "warmth": 0 },
+      "realtime": false,
+      "suspend": true,
+      "view": "weather",
+      "views": ["mta_subway", "transit_path", "micromobility", "weather"],
+      "interaction_view": "mta_subway"
+    }
+  },
+  "windows": [
+    {
+      "phase": "peak",
+      "days": ["mon", "tue", "wed", "thu", "fri"],
+      "start": "07:00",
+      "end": "09:30",
+      "view": "mta_subway",
+      "views": ["mta_subway", "transit_path", "micromobility", "weather"]
+    },
+    {
+      "phase": "peak",
+      "days": ["mon", "tue", "wed", "thu", "fri"],
+      "start": "16:30",
+      "end": "19:30",
+      "view": "mta_subway",
+      "views": ["mta_subway", "transit_path", "micromobility", "weather"]
+    },
+    {
+      "phase": "overnight",
+      "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+      "start": "23:00",
+      "end": "06:00",
+      "view": "weather"
+    }
+  ],
+  "interaction": {
+    "session_timeout": 90,
+    "session_lighting": { "brightness": 8, "warmth": 12 },
+    "fast_poll_hold": 600,
+    "hold": 2700
+  }
+}

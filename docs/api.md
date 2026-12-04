@@ -15,7 +15,7 @@ Renders and delivers the active dashboard PNG image tailored to the requesting K
 | `kindle` | `string` | *(omitted)* | When omitted, renders standard `800×480` browser PNG. When set (e.g. `kindle=pw5`), renders at native Kindle landscape resolution (`1648×1236` default via `ScaledDraw`) and applies `rotate`. |
 | `w`, `h` | `int` | `1648`, `1236` | Explicit Kindle landscape panel dimensions (used when `kindle` is set). |
 | `rotate` | `int` | `90` | Rotation in degrees when `kindle` is set (`0`, `90`, `180`, `270`). Pass `rotate=0` for upright landscape browser preview. |
-| `view` | `string` | `"auto"` | View selection: `auto`, built-ins (`transit_bus`, `transit_rail`, `micromobility`, `weather`), or any custom dashboard ID in `config/dashboards/`. |
+| `view` | `string` | `"auto"` | View selection: `auto`, built-ins (`transit_bus`, `transit_rail`, `transit_path`, `micromobility`, `weather`), or any custom dashboard ID in `config/dashboards/`. |
 | `mock` | `flag` | *(omitted)* | Any presence (`?mock=1`) renders synthetic mock observations without polluting live provider caches. |
 | `present` | `string` | `""` | Set `present=interactive` during a Kindle power-button session to force interactive layout and `interaction_view`. |
 | `batt` / `battery` | `int` | *(omitted)* | Battery percentage (`0`–`100`), fallback to `X-FolioCast-Battery`. |
@@ -167,7 +167,7 @@ Pass `{"action": "reset"}` to restore built-in defaults.
 ### 5.4 `POST /api/feeds`, `POST /api/feeds/<id>`, and `DELETE /api/feeds/<id>`
 All feed mutations require **`X-FolioCast-Token`** (max 256 KiB):
 - **`POST /api/feeds`**: Validates and replaces the entire `feeds.json` (`{"version": 2, "feeds": {...}}`).
-- **`POST /api/feeds/<id>`**: Validates and upserts a single feed specification (`gtfs`, `gbfs`, `open_meteo`, `njt_bus`, `njt_rail`, `citibike_nyc`, `http_json`, `static`, `system`).
+- **`POST /api/feeds/<id>`**: Validates and upserts a single feed specification (`gtfs`, `gbfs`, `open_meteo`, `njt_bus`, `njt_rail`, `path_rail`, `citibike_nyc`, `http_json`, `static`, `system`).
 - **`DELETE /api/feeds/<id>`**: Deletes a feed (refuses deletion of built-in `system`).
 
 ---
@@ -206,7 +206,7 @@ Strictly POST-only (`GET` returns `405 Method Not Allowed`). `POST /stop` causes
 ## 7. Modular Dashboards & Layout Endpoints
 
 ### 7.1 `GET /dashboards` and `GET /dashboards/<id>`
-Lists all registered built-in (`transit_bus`, `transit_rail`, `micromobility`, `weather`) and custom dashboards (`config/dashboards/*.json`), including `button_label`, `layout`, and auto-discovered `feeds`.
+Lists all registered built-in (`transit_bus`, `transit_rail`, `transit_path`, `micromobility`, `weather`) and custom dashboards (`config/dashboards/*.json`), including `button_label`, `layout`, and auto-discovered `feeds`.
 
 ### 7.2 `GET /dashboards/<id>.png`
 Renders dashboard `<id>` directly with the same query parameters, `ETag`/`304`, and `foliocast-resp-v2` signing support as `GET /dashboard.png`.

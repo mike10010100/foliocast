@@ -42,6 +42,11 @@ from providers.njt_rail import (
     _normalize_rail_item,
     select_nearest_rail_station,
 )
+from providers.path_rail import (
+    PATHRailProvider,
+    _normalize_path_message,
+    select_nearest_path_station,
+)
 from providers.weather_openmeteo import (
     OpenMeteoWeatherProvider,
     build_mock_weather,
@@ -482,6 +487,196 @@ class TestGenericGTFSProvider(unittest.TestCase):
             err_obs = prov_err.fetch(self.site, is_mock=False, now=now)
         self.assertEqual(err_obs.status, observations.STATUS_ERROR)
         self.assertIsNone(err_obs.data)
+
+    def test_rt_only_multi_feed_parent_station_and_env_url(self):
+        now = datetime(2026, 12, 4, 8, 0, tzinfo=NY_TZ)
+        now_ts = int(now.timestamp())
+
+        # 1. Parent station resolution in build_index + unscheduled RT trip merge
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("routes.txt", "route_id,route_short_name\nRed,Red\n")
+            zf.writestr(
+                "trips.txt",
+                "route_id,service_id,trip_id,trip_headsign\nRed,SVC,T_STAT,Alewife\n",
+            )
+            zf.writestr(
+                "stops.txt",
+                "stop_id,stop_name,parent_station,stop_lat,stop_lon\n"
+                "place-sstat,South Station,,42.3519,-71.0552\n"
+                "70080,South Station Platform,place-sstat,42.3519,-71.0552\n",
+            )
+            zf.writestr(
+                "stop_times.txt",
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                "T_STAT,08:10:00,08:10:00,70080,1\n",
+            )
+            zf.writestr(
+                "calendar.txt",
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                "SVC,1,1,1,1,1,1,1,20260101,20261231\n",
+            )
+        parent_zip = buf.getvalue()
+
+        # RT feed with dynamic/unscheduled trip_id not in trips.txt
+        feed_dyn = gtfs_realtime_pb2.FeedMessage()
+        feed_dyn.header.gtfs_realtime_version = "2.0"
+        ent = feed_dyn.entity.add()
+        ent.id = "dyn1"
+        ent.trip_update.trip.trip_id = "DYN_99"
+        ent.trip_update.trip.route_id = "Red"
+        stu = ent.trip_update.stop_time_update.add()
+        stu.stop_id = "70080"
+        stu.departure.time = now_ts + 300
+        # Canceled trip + skipped stop must be ignored
+        ent_c = feed_dyn.entity.add()
+        ent_c.id = "canc"
+        ent_c.trip_update.trip.trip_id = "CANC_1"
+        ent_c.trip_update.trip.route_id = "Red"
+        ent_c.trip_update.trip.schedule_relationship = 3
+        ent_sk = feed_dyn.entity.add()
+        ent_sk.id = "skip"
+        ent_sk.trip_update.trip.trip_id = "SKIP_1"
+        ent_sk.trip_update.trip.route_id = "Red"
+        stu_sk = ent_sk.trip_update.stop_time_update.add()
+        stu_sk.stop_id = "70080"
+        stu_sk.schedule_relationship = 1
+        stu_sk.departure.time = now_ts + 120
+
+        prov_parent = GenericGTFSProvider(
+            feed_id="mbta_parent",
+            agency="MBTA",
+            mode="subway",
+            static_url="https://example.com/mbta.zip",
+            trip_updates_url="https://example.com/rt.pb",
+            routes=["Red"],
+            stops=[
+                {"id": "place-sstat", "name": "South Station", "direction": "Alewife"}
+            ],
+            cache_dir=os.path.join(self._td.name, "parent"),
+            tz=NY_TZ,
+        )
+        with (
+            patch.object(prov_parent, "_download_static_zip", return_value=parent_zip),
+            patch.object(
+                prov_parent,
+                "_download_rt_bytes",
+                return_value=feed_dyn.SerializeToString(),
+            ),
+        ):
+            prov_parent.rebuild_index(["place-sstat"])
+            obs_p = prov_parent.fetch(self.site, is_mock=False, now=now)
+        self.assertEqual(obs_p.status, observations.STATUS_OK)
+        deps_p = obs_p.data.stops[0].departures
+        self.assertEqual(len(deps_p), 2)
+        self.assertTrue(deps_p[0].is_live and deps_p[0].minutes == 5)
+        self.assertFalse(deps_p[1].is_live)
+
+        # 2. RT-only multi-feed MTA Subway style (no static_url, multiple trip_updates_urls, multi-platform ids, headsigns)
+        feed_ace = gtfs_realtime_pb2.FeedMessage()
+        feed_ace.header.gtfs_realtime_version = "2.0"
+        e_a = feed_ace.entity.add()
+        e_a.id = "ea1"
+        e_a.trip_update.trip.trip_id = "0800_A..N"
+        e_a.trip_update.trip.route_id = "A"
+        s1 = e_a.trip_update.stop_time_update.add()
+        s1.stop_id = "A31N"
+        s1.arrival.time = now_ts + 240
+        s2 = e_a.trip_update.stop_time_update.add()
+        s2.stop_id = "A02N"
+        s2.arrival.time = now_ts + 1800
+
+        feed_irt = gtfs_realtime_pb2.FeedMessage()
+        feed_irt.header.gtfs_realtime_version = "2.0"
+        e_1 = feed_irt.entity.add()
+        e_1.id = "e1"
+        e_1.trip_update.trip.trip_id = "0801_1..N"
+        e_1.trip_update.trip.route_id = "1"
+        st1 = e_1.trip_update.stop_time_update.add()
+        st1.stop_id = "132N"
+        st1.departure.time = now_ts + 420
+        st2 = e_1.trip_update.stop_time_update.add()
+        st2.stop_id = "101N"
+        st2.departure.time = now_ts + 2400
+
+        prov_mta = GenericGTFSProvider(
+            feed_id="mta_rt",
+            agency="MTA Subway",
+            mode="subway",
+            trip_updates_urls=[
+                "https://mta.example/ace?key=${TEST_MTA_KEY}",
+                "https://mta.example/irt?key=${TEST_MTA_KEY}",
+            ],
+            routes=["A", "1"],
+            stops=[
+                {
+                    "id": "A31N",
+                    "ids": ["A31N", "132N"],
+                    "name": "14th St • Uptown",
+                    "direction": "Uptown",
+                    "walk_min": 3,
+                }
+            ],
+            headsigns={"A02N": "Inwood - 207 St", "101N": "Van Cortlandt Pk"},
+            cache_dir=os.path.join(self._td.name, "mta"),
+            tz=NY_TZ,
+        )
+        seen_urls: list[str] = []
+
+        def fake_get(url, **kwargs):
+            seen_urls.append(url)
+            r = MagicMock()
+            r.raise_for_status.return_value = None
+            r.content = (
+                feed_ace.SerializeToString()
+                if "/ace" in url
+                else feed_irt.SerializeToString()
+            )
+            return r
+
+        with (
+            patch.dict("os.environ", {"TEST_MTA_KEY": "secret-k"}, clear=False),
+            patch.object(prov_mta.session, "get", side_effect=fake_get),
+        ):
+            obs_mta = prov_mta.fetch(self.site, is_mock=False, now=now)
+        self.assertEqual(obs_mta.status, observations.STATUS_OK)
+        self.assertTrue(obs_mta.is_live)
+        self.assertTrue(all("secret-k" in u for u in seen_urls))
+        deps_mta = obs_mta.data.stops[0].departures
+        self.assertEqual(
+            [(d.route, d.headsign) for d in deps_mta],
+            [
+                ("A", "Inwood - 207 St"),
+                ("1", "Van Cortlandt Pk"),
+            ],
+        )
+
+        # Transient RT failure serves previous RT snapshot as STATUS_STALE
+        prov_mta._realtime_at = 0.0
+        with patch.object(prov_mta.session, "get", side_effect=RuntimeError("rt down")):
+            obs_stale = prov_mta.fetch(self.site, is_mock=False, now=now)
+        self.assertEqual(obs_stale.status, observations.STATUS_STALE)
+
+        # Cold RT failure returns STATUS_ERROR; unconfigured feed returns STATUS_ERROR
+        prov_cold = GenericGTFSProvider(
+            feed_id="mta_cold",
+            agency="MTA",
+            mode="subway",
+            trip_updates_url="https://mta.example/fail",
+            stops=[{"id": "A31N"}],
+        )
+        with patch.object(prov_cold.session, "get", side_effect=RuntimeError("down")):
+            self.assertEqual(
+                prov_cold.fetch(self.site, is_mock=False, now=now).status,
+                observations.STATUS_ERROR,
+            )
+        prov_empty_cfg = GenericGTFSProvider(
+            feed_id="empty_gtfs", agency="X", stops=[{"id": "S1"}]
+        )
+        self.assertEqual(
+            prov_empty_cfg.fetch(self.site, is_mock=False, now=now).status,
+            observations.STATUS_ERROR,
+        )
 
 
 class TestGenericGBFSAndCitiBike(unittest.TestCase):
@@ -1186,6 +1381,185 @@ class TestNJTBusAndRailExamples(unittest.TestCase):
         with patch.object(prov_gql.session, "post", side_effect=RuntimeError("down")):
             obs_fail = prov_gql.fetch(self.site, is_mock=False, now=now)
         self.assertEqual(obs_fail.status, observations.STATUS_ERROR)
+
+
+class TestPATHRailProvider(unittest.TestCase):
+    def setUp(self):
+        self.site = site_config.default_site_config()
+
+    def test_station_selection_normalization_live_cache_stale_and_error(self):
+        code, name, walk_min, dist_m = select_nearest_path_station(40.73766, -74.03095)
+        self.assertEqual(code, "HOB")
+        self.assertEqual(name, "Hoboken")
+        self.assertGreater(walk_min, 0)
+        self.assertGreater(dist_m, 0)
+
+        now = datetime(2026, 12, 4, 8, 0, tzinfo=NY_TZ)
+        now_iso = now.isoformat()
+        # Regression: "50 min" must NOT match "0 min" -> ARRIVING
+        d50 = _normalize_path_message(
+            {
+                "target": "33S",
+                "secondsToArrival": "3000",
+                "arrivalTimeMessage": "50 min",
+                "headSign": "33rd Street via Hoboken",
+                "lastUpdated": now_iso,
+            },
+            "HOB:ToNY",
+            now.timestamp(),
+            NY_TZ,
+        )
+        assert d50 is not None
+        self.assertEqual(d50.route, "33RD")
+        self.assertEqual(d50.status_text, "")
+        self.assertEqual(d50.minutes, 50)
+
+        d_arr = _normalize_path_message(
+            {
+                "target": "WTC",
+                "secondsToArrival": "20",
+                "arrivalTimeMessage": "Arriving",
+                "headSign": "World Trade Center",
+                "lastUpdated": now_iso,
+            },
+            "HOB:ToNY",
+            now.timestamp(),
+            NY_TZ,
+        )
+        assert d_arr is not None
+        self.assertEqual(d_arr.status_text, "ARRIVING")
+
+        d_del = _normalize_path_message(
+            {
+                "target": "JSQ",
+                "secondsToArrival": "",
+                "arrivalTimeMessage": "Delayed",
+                "headSign": "Journal Square",
+                "lastUpdated": "not-iso",
+            },
+            "HOB:ToNJ",
+            now.timestamp(),
+            NY_TZ,
+        )
+        assert d_del is not None
+        self.assertEqual(d_del.status_text, "DELAYED")
+        self.assertIsNone(
+            _normalize_path_message({}, "HOB:ToNY", now.timestamp(), NY_TZ)
+        )
+        # Past-cutoff stale train dropped
+        self.assertIsNone(
+            _normalize_path_message(
+                {
+                    "target": "WTC",
+                    "secondsToArrival": "-300",
+                    "arrivalTimeMessage": "0 min",
+                    "headSign": "WTC",
+                    "lastUpdated": now_iso,
+                },
+                "HOB:ToNY",
+                now.timestamp(),
+                NY_TZ,
+            )
+        )
+
+        prov = PATHRailProvider(station="HOB", cache_ttl=30)
+        mock_obs = prov.fetch(self.site, is_mock=True, now=now)
+        self.assertEqual(mock_obs.status, observations.STATUS_OK)
+        self.assertEqual(mock_obs.data.mode, "subway")
+        self.assertEqual(len(mock_obs.data.stops), 2)
+
+        ridepath_payload = {
+            "results": [
+                {
+                    "consideredStation": "HOB",
+                    "destinations": [
+                        {
+                            "label": "ToNJ",
+                            "messages": [
+                                {
+                                    "target": "JSQ",
+                                    "secondsToArrival": "420",
+                                    "arrivalTimeMessage": "7 min",
+                                    "headSign": "Journal Square via Hoboken",
+                                    "lastUpdated": now_iso,
+                                }
+                            ],
+                        },
+                        {
+                            "label": "ToNY",
+                            "messages": [
+                                {
+                                    "target": "WTC",
+                                    "secondsToArrival": "180",
+                                    "arrivalTimeMessage": "3 min",
+                                    "headSign": "World Trade Center",
+                                    "lastUpdated": now_iso,
+                                },
+                                {
+                                    "target": "33S",
+                                    "secondsToArrival": "600",
+                                    "arrivalTimeMessage": "10 min",
+                                    "headSign": "33rd Street",
+                                    "lastUpdated": now_iso,
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ]
+        }
+        with patch(
+            "urllib.request.urlopen", return_value=_FakeURLResp(ridepath_payload)
+        ):
+            obs_live = prov.fetch(self.site, is_mock=False, now=now)
+        self.assertEqual(obs_live.status, observations.STATUS_OK)
+        self.assertTrue(obs_live.is_live)
+        # ToNY ordered before ToNJ
+        self.assertEqual(obs_live.data.stops[0].stop.name, "TO NEW YORK")
+        self.assertEqual(obs_live.data.stops[1].stop.name, "TO NEW JERSEY")
+        self.assertEqual(obs_live.data.stops[0].departures[0].route, "WTC")
+
+        # Cache hit
+        self.assertEqual(
+            prov.fetch(self.site, is_mock=False, now=now).status,
+            observations.STATUS_OK,
+        )
+
+        # Transient error falls back to STATUS_STALE
+        prov._cache_at -= 120
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("down")):
+            obs_stale = prov.fetch(self.site, is_mock=False, now=now)
+        self.assertEqual(obs_stale.status, observations.STATUS_STALE)
+
+        # Invalidate + cold error -> STATUS_ERROR
+        prov.invalidate()
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("down")):
+            obs_err = prov.fetch(self.site, is_mock=False, now=now)
+        self.assertEqual(obs_err.status, observations.STATUS_ERROR)
+
+        # Direction filter + auto station + unknown station + invalid URL
+        prov_ny_only = PATHRailProvider(directions=["ToNY"])
+        with patch(
+            "urllib.request.urlopen", return_value=_FakeURLResp(ridepath_payload)
+        ):
+            obs_ny = prov_ny_only.fetch(self.site, is_mock=False, now=now)
+        self.assertEqual(len(obs_ny.data.stops), 1)
+        self.assertEqual(obs_ny.data.stops[0].stop.name, "TO NEW YORK")
+
+        prov_custom = PATHRailProvider(station="ZZZ")
+        with patch(
+            "urllib.request.urlopen", return_value=_FakeURLResp(ridepath_payload)
+        ):
+            self.assertEqual(
+                prov_custom.fetch(self.site, is_mock=False, now=now).status,
+                observations.STATUS_EMPTY,
+            )
+
+        prov_bad = PATHRailProvider(url="file:///etc/passwd")
+        self.assertEqual(
+            prov_bad.fetch(self.site, is_mock=False, now=now).status,
+            observations.STATUS_ERROR,
+        )
 
 
 if __name__ == "__main__":

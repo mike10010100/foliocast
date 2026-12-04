@@ -27,7 +27,14 @@ class TestFeedsConfigAndManager(IsolatedConfigMixin, unittest.TestCase):
     def test_default_and_validate_feeds_config(self):
         cfg = feeds.default_feeds_config()
         self.assertEqual(cfg["version"], 2)
-        for fid in ("njt_bus", "njt_rail", "citibike", "weather", "system"):
+        for fid in (
+            "njt_bus",
+            "njt_rail",
+            "path_rail",
+            "citibike",
+            "weather",
+            "system",
+        ):
             self.assertIn(fid, cfg["feeds"])
 
         for bad in (
@@ -42,6 +49,15 @@ class TestFeedsConfigAndManager(IsolatedConfigMixin, unittest.TestCase):
                 "feeds": {"x": {"type": "http_json", "url": "file:///etc/passwd"}},
             },
             {"version": 2, "feeds": {"x": {"type": "gtfs", "static_url": "ftp://bad"}}},
+            {
+                "version": 2,
+                "feeds": {"x": {"type": "gtfs", "trip_updates_urls": "not-a-list"}},
+            },
+            {
+                "version": 2,
+                "feeds": {"x": {"type": "gtfs", "trip_updates_urls": ["file:///bad"]}},
+            },
+            {"version": 2, "feeds": {"x": {"type": "path_rail", "url": "ftp://bad"}}},
             {"version": 2, "feeds": {"x": {"type": "gbfs"}}},
         ):
             with self.assertRaises(feeds.FeedConfigError, msg=f"bad={bad!r}"):
@@ -135,8 +151,65 @@ class TestFeedsConfigAndManager(IsolatedConfigMixin, unittest.TestCase):
             ).feed_id,
             "cb",
         )
+        self.assertEqual(
+            feeds.instantiate_provider(
+                "pr", {"type": "path_rail", "station": "HOB", "directions": ["ToNY"]}
+            ).feed_id,
+            "pr",
+        )
+        self.assertEqual(
+            feeds.instantiate_provider(
+                "mta",
+                {
+                    "type": "gtfs",
+                    "agency": "MTA Subway",
+                    "mode": "subway",
+                    "trip_updates_urls": ["https://mta.example/ace"],
+                    "headsigns": {"A02N": "Inwood - 207 St"},
+                },
+            ).feed_id,
+            "mta",
+        )
         with self.assertRaises(feeds.FeedConfigError):
             feeds.instantiate_provider("bad", {"type": "nope"})
+
+    def test_all_example_packs_validate(self):
+        import glob
+
+        import dashboards
+        import state_machine
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        packs = sorted(
+            d
+            for d in glob.glob(os.path.join(root, "config", "examples", "*"))
+            if os.path.isdir(d)
+        )
+        self.assertGreaterEqual(len(packs), 7)
+        for pack in packs:
+            site_p = os.path.join(pack, "site.json")
+            if os.path.exists(site_p):
+                with open(site_p, encoding="utf-8") as f:
+                    site_config.parse_site_config(json.load(f))
+            feeds_p = os.path.join(pack, "feeds.json")
+            if os.path.exists(feeds_p):
+                with open(feeds_p, encoding="utf-8") as f:
+                    feeds.validate_feeds_config(json.load(f))
+            reg = dashboards.DashboardRegistry(
+                dashboards_dir=os.path.join(pack, "dashboards")
+            )
+            sched_p = os.path.join(pack, "schedule.json")
+            if os.path.exists(sched_p):
+                with (
+                    open(sched_p, encoding="utf-8") as f,
+                    patch.object(
+                        state_machine,
+                        "_known_views",
+                        return_value=set(state_machine.BUILTIN_VIEWS)
+                        | set(reg.list_ids()),
+                    ),
+                ):
+                    state_machine.parse_config(json.load(f))
 
     def test_store_crud_hot_reload_and_manager_lifecycle(self):
         with tempfile.TemporaryDirectory() as td:

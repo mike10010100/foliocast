@@ -1,0 +1,37 @@
+{
+  "id": "mta_subway",
+  "title": "MTA Subway",
+  "button_label": "SUBWAY",
+  "description": "Live MTA Subway arrivals merged across multiple GTFS-RT divisions with nearby Citi Bike strip",
+  "layout": {
+    "type": "vstack",
+    "padding_x": 20,
+    "padding_y": 8,
+    "gap": 10,
+    "children": [
+      {
+        "type": "header",
+        "badge": "SUBWAY",
+        "title": "{site.name}",
+        "subtitle": "{site.region} • Live MTA Subway",
+        "height": 60
+      },
+      {
+        "type": "transit_departures",
+        "feed": "mta_subway",
+        "style": "hero",
+        "max_stops": 2,
+        "max_departures": 6,
+        "flex": 3.0
+      },
+      {
+        "type": "micromobility",
+        "feed": "citibike",
+        "style": "bar",
+        "max_stations": 3,
+        "height": 68
+      },
+      { "type": "button_bar", "height": 38 }
+    ]
+  }
+}

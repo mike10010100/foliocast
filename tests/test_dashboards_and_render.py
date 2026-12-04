@@ -332,7 +332,13 @@ class TestDashboardDSLAndWidgets(IsolatedConfigMixin, unittest.TestCase):
         )
 
     def test_all_builtin_dashboards_render_cleanly_including_metric_europe(self):
-        for view_id in ("transit_bus", "transit_rail", "micromobility", "weather"):
+        for view_id in (
+            "transit_bus",
+            "transit_rail",
+            "transit_path",
+            "micromobility",
+            "weather",
+        ):
             for h in (600, 480):
                 for pres in ("interactive", "idle", "dormant"):
                     img, resolved, obs_map = render_dashboard.render_dashboard_image(
@@ -427,6 +433,82 @@ class TestDashboardDSLAndWidgets(IsolatedConfigMixin, unittest.TestCase):
             dashboard_dsl.PrecipCardWidget(feed="weather").render(
                 draw_w, dashboard_dsl.Rect(534, 80, 780, 360), ctx_w
             )
+
+        # Subway/rapid-transit hero widget with circle bullets (A, 1), pills (33RD), urgent & empty cards
+        subway_snap = observations.TransitSnapshot(
+            agency="MTA Subway",
+            mode="subway",
+            title="14th St Subway",
+            stops=(
+                observations.TransitStopSchedule(
+                    stop=observations.TransitStop(
+                        id="A31N",
+                        name="14th St • Uptown",
+                        subtitle="8th Ave (A/C/E) & 7th Ave (1/2/3)",
+                        walk_min=3,
+                        mode="subway",
+                    ),
+                    departures=(
+                        observations.Departure(
+                            route="A",
+                            headsign="Inwood - 207 St",
+                            stop_id="A31N",
+                            eta_text="0 MIN",
+                            minutes=0,
+                            epoch=datetime(2026, 12, 4, 8, 30, tzinfo=NY).timestamp(),
+                            status_text="ARRIVING",
+                            is_live=True,
+                            mode="subway",
+                        ),
+                        observations.Departure(
+                            route="1",
+                            headsign="Van Cortlandt Pk - 242 St",
+                            stop_id="A31N",
+                            eta_text="5 MIN",
+                            minutes=5,
+                            epoch=datetime(2026, 12, 4, 8, 35, tzinfo=NY).timestamp(),
+                            is_live=True,
+                            mode="subway",
+                        ),
+                        observations.Departure(
+                            route="33RD",
+                            headsign="33rd Street",
+                            stop_id="A31N",
+                            eta_text="11 MIN",
+                            minutes=11,
+                            epoch=datetime(2026, 12, 4, 8, 41, tzinfo=NY).timestamp(),
+                            is_live=False,
+                            mode="subway",
+                        ),
+                    ),
+                ),
+                observations.TransitStopSchedule(
+                    stop=observations.TransitStop(
+                        id="A31S",
+                        name="14th St • Downtown",
+                        subtitle="8th Ave (A/C/E)",
+                        walk_min=0,
+                        mode="subway",
+                    ),
+                    departures=(),
+                ),
+            ),
+        )
+        ctx_sub = self._make_ctx(
+            obs={
+                "mta_subway": observations.Observation(
+                    data=subway_snap,
+                    status=observations.STATUS_STALE,
+                    as_of=1700000000.0,
+                )
+            }
+        )
+        dashboard_dsl.TransitDeparturesWidget(feed="mta_subway", style="hero").render(
+            draw_w, dashboard_dsl.Rect(20, 80, 780, 480), ctx_sub
+        )
+        dashboard_dsl.TransitDeparturesWidget(feed="mta_subway", style="hero").render(
+            draw_w, dashboard_dsl.Rect(20, 80, 780, 320), ctx_sub
+        )
 
         # Non-Hoboken European metric site (Zürich) with 100% precipitation containment check
         zu = site_config.parse_site_config(

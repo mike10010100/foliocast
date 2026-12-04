@@ -30,6 +30,7 @@ PRESENTATIONS = ("interactive", "idle", "dormant")
 BUILTIN_VIEWS: tuple[str, ...] = (
     "transit_bus",
     "transit_rail",
+    "transit_path",
     "micromobility",
     "weather",
 )

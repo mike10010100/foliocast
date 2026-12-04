@@ -15,6 +15,12 @@
       "title": "NJ Transit Rail",
       "subtitle": "Hoboken Terminal • DepartureVision"
     },
+    "path_rail": {
+      "type": "path_rail",
+      "station": "HOB",
+      "title": "Hoboken PATH",
+      "subtitle": "Live Rapid Transit • RidePATH"
+    },
     "citibike": {
       "type": "citibike_nyc",
       "max_stations": 6,

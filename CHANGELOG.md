@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.2.0] - 2026-12-04
+
+### Added
+
+- **Generic GTFS-RT Realtime-Only, Multi-Feed & `parent_station` Support** (`server/providers/gtfs_generic.py`, `server/feeds.py`, `server/logsafe.py`):
+  - Added realtime-only mode (no mandatory `static_url`) and unscheduled/dynamic GTFS-RT trip merging so agencies like **NYC MTA Subway** and synthetic-trip feeds work without static `trip_id` matching.
+  - Added multi-feed `trip_updates_urls` and `vehicle_positions_urls` lists, multi-platform stop aggregation (`ids`), `headsigns` terminal maps, `parent_station` child-platform expansion in `build_index()`, and `${ENV_VAR}` URL interpolation (with `?key=` / `?api_key=` redaction in `logsafe.redact()`).
+- **Native PATH Rapid-Transit Provider (`path_rail`) & Built-In `transit_path` Dashboard** (`server/providers/path_rail.py`, `server/dashboards.py`, `server/state_machine.py`, `config/feeds.example.json`):
+  - Added `PATHRailProvider` (`type: "path_rail"`) backed by Port Authority's keyless `ridepath.json` live feed covering all 13 PATH stations with nearest-station auto-selection, direction grouping (`To New York` / `To New Jersey`), ISO-8601 countdown calculation, TTL caching, and stale fallback.
+  - Registered built-in `transit_path` view (`PATH` tab) pairing directional PATH cards with a compact nearby bikeshare strip.
+- **Rapid-Transit / Subway Hero Layout (`mode: "subway"`)** (`server/dashboard_dsl.py`):
+  - Added directional rapid-transit cards in `TransitDeparturesWidget` featuring crisp circular e-ink bullets for 1–2 character subway lines (`A`, `C`, `E`, `1`, `2`, `3`) and rounded pills for multi-character rapid-transit codes (`33RD`, `WTC`, `JSQ`, `NWK`), hero countdowns, departure clocks, and multi-line upcoming rows.
+- **NYC MTA Subway & Hoboken 5-Tab PATH Example Packs** (`config/examples/nyc_mta_subway/`, `config/examples/path_hoboken/`, `config/examples/README.md`):
+  - Added turnkey `nyc_mta_subway` pack (keyless multi-division `A/C/E` + `1/2/3` GTFS-RT + 14th St PATH + Citi Bike, plus LIRR/Metro-North/MTA Bus recipes) and `path_hoboken` 5-tab commuter pack (`BUS | RAIL | PATH | BIKES | WEATHER`), validated continuously in `tests/test_feeds.py`.
+
+---
+
 ## [2.1.0] - 2026-12-04
 
 ### Changed

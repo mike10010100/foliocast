@@ -32,6 +32,7 @@ from providers.http_json import (
 )
 from providers.njt_bus import NJTransitBusProvider
 from providers.njt_rail import NJTransitRailProvider
+from providers.path_rail import PATHRailProvider
 from providers.weather_openmeteo import OpenMeteoWeatherProvider
 from site_config import SITE_STORE, SiteConfig
 
@@ -45,6 +46,7 @@ SUPPORTED_FEED_TYPES = (
     "open_meteo",
     "njt_bus",
     "njt_rail",
+    "path_rail",
     "citibike_nyc",
     "http_json",
     "static",
@@ -85,6 +87,12 @@ def default_feeds_config() -> dict[str, Any]:
                 "stations": [{"code": "HB", "name": "Hoboken Terminal"}],
                 "title": "NJ Transit Rail",
                 "subtitle": "Hoboken Terminal • DepartureVision",
+            },
+            "path_rail": {
+                "type": "path_rail",
+                "station": "HOB",
+                "title": "Hoboken PATH",
+                "subtitle": "Live Rapid Transit • RidePATH",
             },
             "citibike": {
                 "type": "citibike_nyc",
@@ -138,6 +146,22 @@ def validate_feeds_config(data: Any) -> dict[str, Any]:
                     raise FeedConfigError(
                         f"feeds.{fid}.{url_key}: must be a valid http(s) URL"
                     )
+            for list_key in ("trip_updates_urls", "vehicle_positions_urls"):
+                if list_key in entry and entry[list_key] is not None:
+                    if not isinstance(entry[list_key], list):
+                        raise FeedConfigError(
+                            f"feeds.{fid}.{list_key}: expected a list of http(s) URLs"
+                        )
+                    for idx, item in enumerate(entry[list_key]):
+                        uval = str(item or "").strip()
+                        if not is_valid_http_url(uval):
+                            raise FeedConfigError(
+                                f"feeds.{fid}.{list_key}[{idx}]: must be a valid http(s) URL"
+                            )
+        elif ftype == "path_rail":
+            uval = str(entry.get("url") or "").strip()
+            if uval and not is_valid_http_url(uval):
+                raise FeedConfigError(f"feeds.{fid}.url: must be a valid http(s) URL")
         elif ftype == "gbfs":
             gbfs_u = str(entry.get("gbfs_url") or "").strip()
             stat_u = str(entry.get("station_status_url") or "").strip()
@@ -192,10 +216,13 @@ def instantiate_provider(feed_id: str, spec: dict[str, Any]) -> FeedProvider:
             mode=str(spec.get("mode") or "bus"),
             static_url=str(spec.get("static_url") or ""),
             trip_updates_url=str(spec.get("trip_updates_url") or ""),
+            trip_updates_urls=spec.get("trip_updates_urls"),
             vehicle_positions_url=str(spec.get("vehicle_positions_url") or ""),
+            vehicle_positions_urls=spec.get("vehicle_positions_urls"),
             headers=spec.get("headers"),
             routes=spec.get("routes"),
             stops=spec.get("stops"),
+            headsigns=spec.get("headsigns"),
             title=str(spec.get("title") or ""),
             subtitle=str(spec.get("subtitle") or ""),
             limit=int(spec.get("limit", 4)),
@@ -244,6 +271,18 @@ def instantiate_provider(feed_id: str, spec: dict[str, Any]) -> FeedProvider:
             title=str(spec.get("title") or "NJ Transit Rail"),
             subtitle=str(spec.get("subtitle") or "DepartureVision • Trains"),
             cache_ttl=int(spec.get("cache_ttl", 30)),
+        )
+    if ftype == "path_rail":
+        return PATHRailProvider(
+            feed_id=feed_id,
+            station=str(spec.get("station") or ""),
+            directions=spec.get("directions"),
+            limit=int(spec.get("limit", 5)),
+            title=str(spec.get("title") or "PATH Rail"),
+            subtitle=str(spec.get("subtitle") or "Live Rapid Transit"),
+            url=str(spec.get("url") or "")
+            or "https://www.panynj.gov/bin/portauthority/ridepath.json",
+            cache_ttl=int(spec.get("cache_ttl", 20)),
         )
     if ftype == "citibike_nyc":
         return CitiBikeNYCProvider(

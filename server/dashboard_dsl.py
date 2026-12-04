@@ -1329,6 +1329,8 @@ class TransitDeparturesWidget(Widget):
 
         if snap.mode == "rail":
             self._render_rail_board(draw, rect, obs, snap, ctx)
+        elif snap.mode in ("subway", "metro", "rapid_transit"):
+            self._render_subway_cards(draw, rect, obs, snap, ctx)
         else:
             self._render_stop_cards(draw, rect, obs, snap, ctx)
 
@@ -1533,6 +1535,301 @@ class TransitDeparturesWidget(Widget):
                     fill="black",
                     font=font_eta,
                 )
+
+    def _draw_subway_route_badge(
+        self,
+        draw: Any,
+        x0: float,
+        y0: float,
+        route: str,
+        *,
+        large: bool = False,
+        filled: bool = True,
+    ) -> float:
+        """Draws a crisp e-ink subway circle bullet (1-2 chars) or rapid-transit pill."""
+        label = (route or "?").strip().upper()[:5]
+        is_bullet = len(label) <= 2
+        if is_bullet:
+            diam = 36 if large else 22
+            draw.ellipse(
+                [x0, y0, x0 + diam, y0 + diam],
+                fill="black" if filled else "#eeeeee",
+                outline="black",
+                width=1,
+            )
+            font = get_font(19 if large else 12, bold=True)
+            draw_centered_text(
+                draw,
+                x0,
+                y0,
+                x0 + diam,
+                y0 + diam,
+                label,
+                font,
+                fill="white" if filled else "black",
+            )
+            return x0 + diam
+        pill_w = 56 if large else 46
+        pill_h = 32 if large else 22
+        draw.rounded_rectangle(
+            [x0, y0, x0 + pill_w, y0 + pill_h],
+            radius=6 if large else 4,
+            fill="black" if filled else "#eeeeee",
+            outline="black",
+            width=1,
+        )
+        font = get_font(14 if large else 11, bold=True)
+        fit = ellipsize_to_width(draw, label, font, pill_w - 8)
+        draw_centered_text(
+            draw,
+            x0,
+            y0,
+            x0 + pill_w,
+            y0 + pill_h,
+            fit,
+            font,
+            fill="white" if filled else "black",
+        )
+        return x0 + pill_w
+
+    def _render_subway_cards(
+        self,
+        draw: Any,
+        rect: Rect,
+        obs: Observation[Any],
+        snap: TransitSnapshot,
+        ctx: RenderContext,
+    ) -> None:
+        stops = list(snap.stops[: self.max_stops])
+        gap = 14
+        card_w = (rect.w - (len(stops) - 1) * gap) // len(stops)
+        for i, sched in enumerate(stops):
+            cx0 = rect.x0 + i * (card_w + gap)
+            cx1 = rect.x1 if i == len(stops) - 1 else cx0 + card_w
+            self._render_single_subway_card(
+                draw,
+                Rect(cx0, rect.y0, cx1, rect.y1),
+                sched,
+                snap.agency,
+                obs.status == STATUS_STALE,
+                obs.as_of,
+                ctx,
+            )
+
+    def _render_single_subway_card(
+        self,
+        draw: Any,
+        rect: Rect,
+        sched: TransitStopSchedule,
+        agency: str,
+        is_stale: bool,
+        as_of: float | None,
+        ctx: RenderContext,
+    ) -> None:
+        badge = (
+            _format_as_of(as_of)
+            if is_stale
+            else (
+                f"{sched.stop.walk_min} MIN WALK"
+                if sched.stop.walk_min
+                else agency.upper()
+            )
+        )
+        body_y0 = _draw_card_frame(
+            draw, rect, sched.stop.name.upper(), badge=badge, header_h=38
+        )
+        is_tall = rect.h >= 340
+        footer_h = 26 if (sched.stop.subtitle and rect.h >= 240) else 0
+        body_y1 = rect.y1 - footer_h
+
+        if footer_h > 0:
+            draw.line(
+                [(rect.x0 + 14, body_y1), (rect.x1 - 14, body_y1)],
+                fill="#eeeeee",
+                width=1,
+            )
+            font_foot = get_font(11)
+            foot_txt = ellipsize_to_width(
+                draw, sched.stop.subtitle, font_foot, rect.w - 28
+            )
+            fb = draw.textbbox((0, 0), foot_txt, font=font_foot)
+            draw.text(
+                (rect.x0 + 14, body_y1 + (footer_h - (fb[3] - fb[1])) / 2.0 - fb[1]),
+                foot_txt,
+                fill="#666666",
+                font=font_foot,
+            )
+
+        if not sched.departures:
+            font_empty = get_font(15, bold=True)
+            draw_centered_text(
+                draw,
+                rect.x0 + 14,
+                body_y0 + 10,
+                rect.x1 - 14,
+                body_y1 - 10,
+                "NO UPCOMING TRAINS",
+                font_empty,
+                fill="#555555",
+            )
+            return
+
+        primary = sched.departures[0]
+        pad = 14
+        hero_top = body_y0 + (12 if is_tall else 8)
+        badge_h = 36 if len((primary.route or "?").strip()) <= 2 else 32
+        badge_right = self._draw_subway_route_badge(
+            draw, rect.x0 + pad, hero_top + 4, primary.route, large=True, filled=True
+        )
+
+        # Primary countdown beside bullet/pill
+        cd_text, unit_text = format_hero_eta(primary)
+        font_cd = get_font(
+            48 if (is_tall and len(cd_text) <= 2) else (38 if is_tall else 32),
+            bold=True,
+        )
+        font_unit = get_font(16 if is_tall else 14, bold=True)
+        cd_x = badge_right + 12
+        cd_b = draw.textbbox((0, 0), cd_text, font=font_cd)
+        cd_h = cd_b[3] - cd_b[1]
+        cd_y = hero_top + (44 - cd_h) / 2.0 - cd_b[1]
+        draw.text((cd_x, cd_y), cd_text, fill="black", font=font_cd)
+        if unit_text:
+            cd_w = cd_b[2] - cd_b[0]
+            ub = draw.textbbox((0, 0), unit_text, font=font_unit)
+            unit_y = (cd_y + cd_b[3]) - ub[3]
+            draw.text(
+                (cd_x + cd_w + 5, unit_y), unit_text, fill="#222222", font=font_unit
+            )
+
+        # Right-side status pill + departure clock
+        st_label = (primary.status_text or ("LIVE" if primary.is_live else "SCHED"))[
+            :10
+        ]
+        is_urgent = any(k in st_label.upper() for k in ("BOARD", "ARRIV", "DELAY"))
+        font_pill = get_font(11, bold=True)
+        pb = draw.textbbox((0, 0), st_label, font=font_pill)
+        pill_w = max(56, int(round((pb[2] - pb[0]) + 18)))
+        pill_h = 22
+        px0 = rect.x1 - pad - pill_w
+        py0 = hero_top + 4
+        draw.rounded_rectangle(
+            [px0, py0, px0 + pill_w, py0 + pill_h],
+            radius=5,
+            fill="black" if is_urgent else "#f2f2f2",
+            outline="black",
+            width=1,
+        )
+        draw_centered_text(
+            draw,
+            px0,
+            py0,
+            px0 + pill_w,
+            py0 + pill_h,
+            st_label,
+            font_pill,
+            fill="white" if is_urgent else "black",
+        )
+        clock_str = _format_dep_clock(primary, ctx.site)
+        if clock_str:
+            font_clk = get_font(12, bold=True)
+            clk_txt = f"Departs {clock_str}"
+            cb = draw.textbbox((0, 0), clk_txt, font=font_clk)
+            draw.text(
+                (rect.x1 - pad - (cb[2] - cb[0]), py0 + pill_h + 6),
+                clk_txt,
+                fill="#444444",
+                font=font_clk,
+            )
+
+        # Primary destination line
+        dest_y = hero_top + max(48, badge_h + 14)
+        font_sub = get_font(13 if is_tall else 12, bold=True)
+        dot = "●" if primary.is_live else "○"
+        sub_txt = ellipsize_to_width(
+            draw, f"{dot} {primary.headsign}", font_sub, rect.w - pad * 2
+        )
+        draw.text((rect.x0 + pad, dest_y), sub_txt, fill="#222222", font=font_sub)
+
+        list_y = dest_y + (24 if is_tall else 20)
+        draw.line(
+            [(rect.x0 + pad, list_y), (rect.x1 - pad, list_y)],
+            fill="#d8d8d8",
+            width=1,
+        )
+
+        upcoming = list(sched.departures[1 : self.max_departures])
+        if not upcoming:
+            return
+        avail_h = max(28, body_y1 - list_y - 8)
+        row_h = min(46, max(28, avail_h // len(upcoming))) if is_tall else 28
+        font_dest = get_font(13 if is_tall else 12, bold=True)
+        font_eta = get_font(14 if is_tall else 12, bold=True)
+        font_eta_clk = get_font(11)
+
+        for idx, dep in enumerate(upcoming):
+            ry0 = list_y + 4 + idx * row_h
+            if ry0 + 24 > body_y1 - 2:
+                break
+            if idx > 0:
+                draw.line(
+                    [(rect.x0 + pad, ry0), (rect.x1 - pad, ry0)],
+                    fill="#eeeeee",
+                    width=1,
+                )
+            b_y = ry0 + max(2, (row_h - 22) // 2)
+            b_right = self._draw_subway_route_badge(
+                draw,
+                rect.x0 + pad,
+                b_y,
+                dep.route,
+                large=False,
+                filled=(len((dep.route or "").strip()) <= 2),
+            )
+
+            # Right-aligned countdown + optional clock
+            rcd, runit = format_hero_eta(dep)
+            eta_s = f"{rcd} {runit}".strip()
+            etb = draw.textbbox((0, 0), eta_s, font=font_eta)
+            eta_w = etb[2] - etb[0]
+            dep_clk = _format_dep_clock(dep, ctx.site)
+            show_clk = bool(dep_clk and dep_clk != eta_s and row_h >= 34)
+            if show_clk:
+                top_y = ry0 + max(2, (row_h - 28) // 2)
+                draw.text(
+                    (rect.x1 - pad - eta_w, top_y), eta_s, fill="black", font=font_eta
+                )
+                ckb = draw.textbbox((0, 0), dep_clk, font=font_eta_clk)
+                draw.text(
+                    (rect.x1 - pad - (ckb[2] - ckb[0]), top_y + 16),
+                    dep_clk,
+                    fill="#666666",
+                    font=font_eta_clk,
+                )
+                right_limit = rect.x1 - pad - max(eta_w, ckb[2] - ckb[0]) - 10
+            else:
+                draw.text(
+                    (
+                        rect.x1 - pad - eta_w,
+                        ry0 + (row_h - (etb[3] - etb[1])) / 2.0 - etb[1],
+                    ),
+                    eta_s,
+                    fill="black",
+                    font=font_eta,
+                )
+                right_limit = rect.x1 - pad - eta_w - 10
+
+            # Destination label between badge and countdown
+            dest_x = b_right + 10
+            dest_max_w = max(30, right_limit - dest_x)
+            dest_fit = ellipsize_to_width(draw, dep.headsign, font_dest, dest_max_w)
+            db = draw.textbbox((0, 0), dest_fit, font=font_dest)
+            draw.text(
+                (dest_x, ry0 + (row_h - (db[3] - db[1])) / 2.0 - db[1]),
+                dest_fit,
+                fill="#111111",
+                font=font_dest,
+            )
 
     def _render_stop_cards(
         self,

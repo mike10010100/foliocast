@@ -362,6 +362,47 @@ def _builtin_transit_rail_spec() -> DashboardSpec:
     )
 
 
+def _builtin_transit_path_spec() -> DashboardSpec:
+    return DashboardSpec(
+        id="transit_path",
+        title="PATH Rapid Transit",
+        button_label="PATH",
+        description="Live PATH rapid-transit arrivals grouped by direction with nearby bikeshare strip",
+        is_builtin=True,
+        layout_data={
+            "type": "vstack",
+            "padding_x": 20,
+            "padding_y": 8,
+            "gap": 10,
+            "children": [
+                {
+                    "type": "header",
+                    "badge": "PATH",
+                    "title": "{site.name}",
+                    "subtitle": "{site.region} • Live PATH Trains",
+                    "height": 60,
+                },
+                {
+                    "type": "transit_departures",
+                    "feed": "path_rail",
+                    "style": "hero",
+                    "max_stops": 2,
+                    "max_departures": 5,
+                    "flex": 3.0,
+                },
+                {
+                    "type": "micromobility",
+                    "feed": "citibike",
+                    "style": "bar",
+                    "max_stations": 3,
+                    "height": 68,
+                },
+                {"type": "button_bar", "height": 38},
+            ],
+        },
+    )
+
+
 def _builtin_micromobility_spec() -> DashboardSpec:
     return DashboardSpec(
         id="micromobility",
@@ -465,6 +506,7 @@ class DashboardRegistry:
         for spec in (
             _builtin_transit_bus_spec(),
             _builtin_transit_rail_spec(),
+            _builtin_transit_path_spec(),
             _builtin_micromobility_spec(),
             _builtin_weather_spec(),
         ):
