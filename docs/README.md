@@ -1,85 +1,85 @@
-# Transit Tracker Documentation Hub
+# FolioCast Documentation Hub
 
-Welcome to the **Hoboken Transit Tracker** technical documentation. This documentation covers everything from quick local exploration and Kindle deployment to in-depth architecture, cryptographic security, and developer guidelines.
+Welcome to the **FolioCast** technical documentation. This hub covers quick local exploration, Kindle Paperwhite 5 deployment, system architecture, HTTP APIs, cryptographic security, and developer quality gates.
 
 ---
 
-## 🗺️ Documentation Directory
+## Documentation Directory
 
 | Document | Target Audience | Primary Focus |
 |---|---|---|
-| **[Architecture & System Design](architecture.md)** | System Engineers & Maintainers | System topology, dual-redundant arrival engine, native canvas rendering, schedule governor, and fleet management. |
-| **[Hardware & Kindle Paperwhite Guide](hardware_kindle.md)** | Kindle Deployers & Hardware Users | PW5 hardware specs, jailbreak prerequisites, bootstrap launcher, touch gestures, power management, and troubleshooting. |
-| **[HTTP API & Protocol Reference](api.md)** | Developers & Integrators | Public endpoints, telemetry headers, JSON schemas, schedule configuration API, and control plane commands. |
-| **[Security Specification & Cryptographic Model](security.md)** | Security Auditors & Developers | Ed25519 root trust chain, signed OTA manifests, server identity certificates, constant-time verification, and CSP. |
-| **[Developer Guide & Quality Verification](development.md)** | Contributors & CI/CD Engineers | Tooling prerequisites, Makefile targets, linters, unit/integration test suites, coverage gates, and release builds. |
+| **[Architecture & System Design](architecture.md)** | System Engineers & Maintainers | System topology, multi-tier arrival engine, native canvas rendering, modular DSL, schedule governor, location discovery, and fleet registry. |
+| **[Hardware & Kindle Paperwhite Guide](hardware_kindle.md)** | Kindle Deployers & Hardware Users | PW5 hardware specs, jailbreak prerequisites, automated USB installer, bootstrap launcher, touch controls, `lipc` power management, and FAQ. |
+| **[HTTP API & Protocol Reference](api.md)** | Developers & Integrators | Rendering endpoints, telemetry headers, JSON schemas, OTA distribution, schedule & location APIs, custom dashboards, and control plane commands. |
+| **[Security Specification & Cryptographic Model](security.md)** | Security Auditors & Developers | Ed25519 root trust chain, signed OTA manifests, server identity certificates, constant-time verification, control-plane auth, CSP, and container hardening. |
+| **[Developer Guide & Quality Verification](development.md)** | Contributors & CI/CD Engineers | `mise` toolchain (Go 1.27, Python 3.14), Makefile targets, linters, fuzzing & mutation testing, coverage gates, and CI/CD release pipelines. |
 
 ---
 
-## 🎯 Navigating by Persona
+## Navigating by Persona
 
-### 🚀 "I just want to run the dashboard and see it working."
-1. Follow the **[Quick Start Guide](../README.md#⚡-quick-start--2-minutes)** to launch the server via Docker or Python.
-2. Open [`http://localhost:8000`](http://localhost:8000) in your web browser to view the interactive dashboard.
-3. Open [`http://localhost:8000/dashboard.png?kindle=pw5`](http://localhost:8000/dashboard.png?kindle=pw5) to inspect the 300 PPI native Kindle e-ink rendering.
+### "I just want to run the dashboard and see it working."
+1. Follow the **[Quick Start Guide](../README.md#quick-start--2-minutes)** to launch FolioCast via Docker Compose or Python.
+2. Open [`http://localhost:8000`](http://localhost:8000) in your web browser to view the interactive dashboard, fleet table, and schedule editor.
+3. Open [`http://localhost:8000/dashboard.png?kindle=pw5&rotate=0`](http://localhost:8000/dashboard.png?kindle=pw5&rotate=0) to inspect the native 300 PPI Kindle PW5 e-ink rendering in landscape orientation.
 
-### 📱 "I have a Kindle Paperwhite and want to set it up."
-1. Ensure your device is jailbroken (FW 5.14.x–5.16.x).
-2. Follow the 3-step setup in **[Kindle Installation Guide](hardware_kindle.md#3-installation-via-launcher-script)**.
-3. Review the **[Touch Controls Cheatsheet](hardware_kindle.md#4-touch-gestures--button-zones)** to learn about the bottom button bar and shortcuts.
-4. If your Kindle cannot locate the server automatically, consult **[Kindle Troubleshooting](hardware_kindle.md#7-troubleshooting--faq)**.
+### "I have a Kindle Paperwhite and want to set it up."
+1. Ensure your device is jailbroken (e.g. **WinterBreak** or **LanguageBreak** on FW 5.14.x–5.18.x).
+2. Follow the automated USB installer or manual setup in **[Kindle Installation](hardware_kindle.md#3-installation)**.
+3. Review the **[Touch Gestures & Button Zones](hardware_kindle.md#4-touch-gestures--button-zones)** to learn about the bottom button bar, brightness toggle, and hardware power button behavior.
+4. If your Kindle cannot locate the server automatically or you need to exit dedicated sleep mode, consult **[Troubleshooting & FAQ](hardware_kindle.md#7-troubleshooting--faq)**.
 
-### ⚙️ "I want to adjust commute hours, screen dimming, or poll rates."
-1. Open the Web Dashboard at `http://localhost:8000` and scroll to **Schedule Management**.
-2. Use the in-browser JSON editor to customize phases and time windows, then click **Save & Apply**.
-3. For file-based configuration, copy `config/schedule.example.json` to `config/schedule.json` and edit it directly (changes hot-reload automatically).
-4. Detailed state machine behavior is documented in **[Schedule State Machine](architecture.md#23-schedule-state-machine-serverstate_machinepy-serverschedulepy)**.
+### "I want to adjust commute hours, screen dimming, or poll rates."
+1. Open the Web UI at `http://localhost:8000` and scroll to **State Machine Schedule**.
+2. Use the in-browser JSON editor to customize phases and time windows, then click **Save & Apply Schedule** (non-destructive auto-refresh pauses page reloads while editing).
+3. For file-based configuration, copy `config/schedule.example.json` to `config/schedule.json` and edit it directly (hot-reloads automatically).
+4. Detailed state machine behavior is documented in **[Schedule State Machine](architecture.md#24-schedule-state-machine-serverstate_machinepy-serverschedulepy)**.
 
-### 📍 "I want to customize my home location, bus stops, or Citi Bike stations."
-1. Copy `config/location.example.json` to `config/location.json` and set your coordinates, address, and transit preferences.
-2. The server automatically discovers the nearest Citi Bike stations and pairs the closest inbound Washington St and Clinton St Route 126 stops.
-3. For runtime updates, call `GET /api/location` or `POST /api/location` (documented in **[HTTP API Reference](api.md#5-location-configuration--auto-discovery-api)**).
-4. See **[Architecture Documentation](architecture.md#26-location-configuration--multi-modal-transit-auto-discovery-serverlocationpy-servercitibike_discoverypy-servertransit_providerpy)** for the provider design and pedestrian geometry model.
+### "I want to customize my home location, bus stops, or Citi Bike stations."
+1. Copy `config/location.example.json` to `config/location.json` and set your coordinates, address, and transit preferences (or set `TRACKER_*` env vars in `.env`).
+2. FolioCast automatically discovers the nearest Citi Bike stations and pairs the closest inbound Washington St and Clinton St Route 126 stops.
+3. For runtime inspection and updates, call `GET /api/location` or `POST /api/location` (documented in **[Location Configuration & Auto-Discovery API](api.md#5-location-configuration--auto-discovery-api)**).
+4. See **[Location Configuration & Multi-Modal Transit Auto-Discovery](architecture.md#26-location-configuration--multi-modal-transit-auto-discovery-serverlocationpy-servercitibike_discoverypy-servertransit_providerpy-servertransit_catalogpy)** for the provider design and pedestrian geometry model.
 
-### 🔐 "I want to inspect or audit the security model."
+### "I want to inspect or audit the security model."
 1. Read the **[Cryptographic Trust Chain](security.md#1-cryptographic-trust-chain)** to understand how Ed25519 keys authenticate OTA updates and server responses.
-2. Review the **[Constant-Time Cryptography Defenses](security.md#4-constant-time-timing-attack-defenses)** to verify timing side-channel mitigations.
-3. Inspect the **[Zero-Bypass Policy](security.md#5-control-plane-authentication--web-ui-hardening)** governing administrative tokens and Content Security Policy (CSP).
+2. Review **[Constant-Time Timing Attack Defenses](security.md#4-constant-time-timing-attack-defenses)** to verify timing side-channel mitigations.
+3. Inspect **[Control Plane Authentication & Web UI Hardening](security.md#5-control-plane-authentication--web-ui-hardening)** governing administrative tokens and Content Security Policy (CSP).
 
-### 🛠️ "I want to contribute code or run verification tests."
-1. Read the **[Prerequisites & Workflows](development.md#1-prerequisites)**.
-2. Run `make check` to execute format checks, linters, tests, and coverage checks across all stacks.
-3. Review the strict non-negotiables in [`AGENTS.md`](../AGENTS.md).
+### "I want to contribute code or run verification tests."
+1. Read **[Prerequisites](development.md#1-prerequisites)** to set up `mise` (Go 1.27, Python 3.14, linters).
+2. Run `make check` to execute format checks, linters, Mermaid validation, tests, audits, and coverage gates across all stacks.
+3. Review the non-negotiable engineering invariants in [`AGENTS.md`](../AGENTS.md).
 
 ---
 
-## 💡 Key Concepts & Terminology
+## Key Concepts & Terminology
 
-- **Dual-Redundancy Arrival Engine**: The server queries NJ Transit's DepartureVision (BUSDV2) XML feed first; if it is slow or down, it automatically queries the public GraphQL API or static GTFS schedules without interrupting the display.
-- **Multi-Corridor Transit Auto-Discovery**: Dynamically evaluates user coordinates to select the closest transit stops across multiple commuter corridors (e.g. Washington St and Clinton St in Hoboken) with calculated pedestrian walking times and 1.25× urban circuity.
-- **Adaptive Layout Engine**: If coordinates fall outside Citi Bike micro-mobility coverage or if micro-mobility is disabled, the layout dynamically balances columns and expands bus departure cards to full height without leaving blank grids or dead space.
+- **Multi-Tier Arrival Engine**: Queries NJ Transit's GTFS-BUS static schedule merged with GTFS-RT protobuf trip updates and vehicle occupancy first; if unavailable, falls back to NJ Transit DepartureVision (BUSDV2 JSON) and NJ Transit's public GraphQL API without interrupting the display.
+- **Multi-Corridor Transit Auto-Discovery**: Evaluates user coordinates against a curated 14-stop Route 126 catalog to pair the closest inbound Washington St stop with the closest inbound Clinton St stop using pedestrian walking distance (1.25× urban circuity, 80 m/min).
+- **Adaptive Layout Engine**: When coordinates fall outside Citi Bike coverage or micro-mobility is disabled, the morning layout dynamically expands bus departure cards to full height with zero dead space.
 - **Hero Presentation Views**:
-  - `morning` (5:00 AM – 12:00 PM): Hero presentation highlighting Citi Bike dock availability and e-bikes for commuters heading into Manhattan.
-  - `evening` (12:00 PM – 5:00 AM): Hero presentation highlighting Route 126 NYC-bound and return bus departures.
-- **Conditional Polling (ETag 304)**: The Kindle client requests images using `If-None-Match`. If transit predictions have not changed, the server returns `304 Not Modified`, saving Wi-Fi bandwidth and battery by preventing unnecessary e-ink flashing.
-- **Cascading Discovery**: The Kindle client locates the host server on the local network automatically using a 3-tier cascade:
-  1. *Tier 1*: mDNS hostname lookup (`transit-tracker.local`).
-  2. *Tier 2*: Default network gateway IP probe from `/proc/net/route`.
-  3. *Tier 3*: Parallel `/24` local subnet sweep.
-- **Interaction Overlay**: The Kindle's client-side state machine (`idle` $\rightarrow$ `session` $\rightarrow$ `hold`) that manages frontlight illumination, button debounce, and temporary fast-polling when a user interacts with the physical device.
+  - `morning` (5:00 AM – 12:00 PM): Citi Bike dock & e-bike hero with compact Route 126 bus bar.
+  - `evening` (12:00 PM – 5:00 AM): Route 126 departure hero (showing live minute countdowns, clock times for 60+ min horizons, and honest `ON TIME` vs `SCHEDULED` badges) with Citi Bike summary bar.
+  - `weather`: Current conditions, 3-column telemetry grid, precipitation probability gauge, and 4-day forecast strip.
+- **Conditional Polling (ETag 304)**: The Kindle client requests images with `If-None-Match`. When rendered pixels have not changed, the server returns `304 Not Modified`, conserving Wi-Fi radio power and preventing unnecessary e-ink screen flashes.
+- **Cascading Discovery**:
+  - **Bootstrap Launcher (`FolioCast.sh`)**: Tier 1 mDNS (`foliocast.local`) → Tier 2 default gateway & ARP neighbors → Tier 3 batched `/24` subnet sweep, verified against `/identity` and `/healthz`.
+  - **Go Client (`client-go/discovery.go`)**: UDP broadcast (`FOLIOCAST_DISCOVER` / `FOLIOCAST_OFFER` on port 8001) → parallel `/24` subnet sweep, authenticated via signed `/identity` responses.
+- **Interaction Overlay**: Client-side state machine (`idle` → `session` → `hold`) coordinating frontlight illumination, manual view holds, and temporary fast-polling on physical device interaction.
 
 ---
 
-## ❓ Frequently Asked Questions
+## Frequently Asked Questions
 
-### Do I need a Kindle to use this project?
-No. You can view the dashboard in any desktop or mobile browser at `http://localhost:8000`, or embed the `/dashboard.png` image into Home Assistant or any other smart display.
+### Do I need a Kindle to use FolioCast?
+No. You can view and manage FolioCast in any desktop or mobile browser at `http://localhost:8000`, or embed `/dashboard.png` (or `/dashboards/<id>.png`) into Home Assistant or any e-ink / smart display.
 
 ### Where is the control token stored?
-If `TRACKER_CONTROL_TOKEN` is not explicitly set in your `.env` file, the server generates a cryptographically secure random token on startup and logs it to stdout. The token is also stored with `0600` permissions in the cache directory (`.cache/tracker_token.txt`).
+If `TRACKER_CONTROL_TOKEN` is not explicitly set in `.env` or container environment variables, the server generates a cryptographically random 128-bit hex token on first start, logs it to stdout, and persists it with `0600` permissions at `<CACHE_DIR>/control_token` (`/app/cache/control_token` in Docker, or `cache/control_token` locally).
 
 ### What Kindle models are supported?
-The client is tested on the **Kindle Paperwhite 5 (11th Gen, 2021)** running Linux ARMv7. The server supports rendering profiles for standard 800×600 displays as well as the native 1648×1236 PW5 panel.
+The client is built and tested for **Kindle Paperwhite 5 (11th Gen, 2021)** running 32-bit Linux ARMv7 (`GOARM=7`). The server dynamically detects panel geometry from client `w` and `h` query parameters and supports both standard 800×480 displays and native 1648×1236 PW5 panels.
 
 ### How does the Kindle update itself?
-The Go binary embedded on the Kindle polls the server and checks the `X-Tracker-Version` header. When a newer signed release is available, it downloads the binary, verifies its Ed25519 signature and SHA-256 hash, and atomically hot-reloads via `syscall.Exec`.
+The Go binary reads `X-Tracker-Version` and `X-Tracker-SHA256` headers on authenticated dashboard polls. When a newer signed release is available, it fetches the signed manifest and binary, verifies the Ed25519 signature, strict SemVer increase, exact byte size, and SHA-256 digest, updates the on-device backup, and hot-reloads via `syscall.Exec`. It also embeds `FolioCast.sh` via `//go:embed` and atomically self-updates the launcher script on disk.

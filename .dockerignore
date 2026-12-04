@@ -1,5 +1,7 @@
 .git
 .github
+.agents
+build
 **/.env
 **/__pycache__
 **/*.pyc
@@ -12,10 +14,14 @@ scratch
 !dashboard.png
 .coverage
 htmlcov
+client-go/*.out
 # Locally built/signed artifacts: the image builds and signs its own.
 **/tracker-arm
 **/tracker-arm.new
 **/tracker-arm.manifest.json*
+**/foliocast-arm
+**/foliocast-arm.new
+**/foliocast-arm.manifest.json*
 # Never send key material into the build context (the signing key is passed
 # as a BuildKit secret instead).
 secrets

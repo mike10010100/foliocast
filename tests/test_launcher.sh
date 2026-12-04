@@ -1,11 +1,11 @@
 #!/bin/bash
-# Integration test for client-go/launcher/TransitTracker.sh
+# Integration test for client-go/launcher/FolioCast.sh
 # Tests Requirement R4: Automated First-Run Launcher Discovery, Persistence, and Bootstrap
 
 set -eu
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LAUNCHER="$REPO_ROOT/client-go/launcher/TransitTracker.sh"
+LAUNCHER="$REPO_ROOT/client-go/launcher/FolioCast.sh"
 
 if [ ! -f "$LAUNCHER" ]; then
     echo "ERROR: Launcher script not found at $LAUNCHER" >&2

@@ -78,8 +78,8 @@ def start_discovery_responder(
     port: Optional[int] = None,
 ) -> threading.Thread:
     """
-    Listens on UDP 8001 for TRANSIT_TRACKER_DISCOVER broadcasts and replies
-    with the server URL and version. The advertised host is the local address
+    Listens on UDP 8001 for FOLIOCAST_DISCOVER broadcasts and replies with
+    FOLIOCAST_OFFER <url> <version>. The advertised host is the local address
     facing the prober; if it cannot be determined, no offer is sent.
     """
     disc_port = DISCOVERY_PORT if port is None else port

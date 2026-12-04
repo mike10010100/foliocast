@@ -2030,7 +2030,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             html_content = f"""<!DOCTYPE html>
 <html>
 <head>
-    <title>NJ Transit 126 &amp; Citi Bike Tracker</title>
+    <title>FolioCast — E-Ink Transit &amp; Weather Dashboard</title>
     <style>
         body {{
             background: #222;
@@ -2847,11 +2847,11 @@ if __name__ == "__main__":
     httpd = ThreadingHTTPServer(server_address, DashboardHandler)
     local_ip = get_local_ip()
     print("==================================================")
-    print(f"  Hoboken Transit Tracker Server v{SERVER_VERSION} on Port {PORT}")
+    print(f"  FolioCast Server v{SERVER_VERSION} on Port {PORT}")
     print(f"  Local View:      http://localhost:{PORT}")
     print(f"  Kindle Endpoint: http://{local_ip}:{PORT}/dashboard.png?kindle=pw5")
     print(
-        f"  Auto-Discovery:  UDP Port {DISCOVERY_PORT} & mDNS (_transittracker._tcp.local)"
+        f"  Auto-Discovery:  UDP Port {DISCOVERY_PORT} & mDNS (_foliocast._tcp.local.)"
     )
     print(f"  Identity status: {_identity_status}")
     print(f"  Control token:   {CONTROL_TOKEN}")

@@ -6,7 +6,7 @@ COVERAGE_MIN_GO ?= 93
 COVERAGE_MIN_PY ?= 92
 PYTHON ?= python3
 
-LAUNCHER := client-go/launcher/TransitTracker.sh
+LAUNCHER := client-go/launcher/FolioCast.sh
 
 all: check build
 
@@ -89,13 +89,15 @@ fmt-py-check:
 check-sh:
 	@echo "==> Checking shell scripts syntax..."
 	@bash -n scripts/check_coverage_go.sh
+	@bash -n scripts/check_version_bump.sh
 	@bash -n scripts/deploy.sh
 	@bash -n scripts/install_kindle_usb.sh
 	@bash -n tests/test_launcher.sh
+	@bash -n tests/test_version_bump.sh
 	@sh -n $(LAUNCHER)
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		echo "==> Running shellcheck..."; \
-		shellcheck -s bash scripts/check_coverage_go.sh scripts/deploy.sh scripts/install_kindle_usb.sh tests/test_launcher.sh; \
+		shellcheck -s bash scripts/check_coverage_go.sh scripts/check_version_bump.sh scripts/deploy.sh scripts/install_kindle_usb.sh tests/test_launcher.sh tests/test_version_bump.sh; \
 		shellcheck -s sh $(LAUNCHER); \
 	fi
 
@@ -136,7 +138,7 @@ coverage-py:
 	@$(PYTHON) -m coverage report -m --fail-under=$(COVERAGE_MIN_PY)
 
 # ------------------------------------------------------------------------------
-# Signed OTA releases (see README "Security model").
+# Signed OTA releases (see docs/security.md).
 #
 # The release key signs every Kindle binary. Its public half is baked into the
 # binary at build time, so a device only ever installs updates signed by you.
@@ -209,7 +211,7 @@ deploy:
 	@bash scripts/deploy.sh
 
 clean:
-	@rm -f tracker-arm tracker-arm.new tracker-arm.manifest.json tracker-arm.manifest.json.new server/tracker-arm client-go/client-go client-go/cover.out server_identity.key server_identity.cert.json
-	@rm -rf htmlcov .coverage mutants .mutmut-cache .hypothesis
+	@rm -f tracker-arm tracker-arm.new tracker-arm.manifest.json tracker-arm.manifest.json.new foliocast-arm foliocast-arm.new foliocast-arm.manifest.json foliocast-arm.manifest.json.new server/tracker-arm client-go/client-go client-go/cover.out client-go/test_cover.out client-go/otasign.out server_identity.key server_identity.cert.json
+	@rm -rf build htmlcov .coverage mutants .mutmut-cache .hypothesis
 	@find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
 	@find . -name "*.pyc" -delete 2>/dev/null || true

@@ -76,9 +76,13 @@ def run_reproduction():
     print("=== Precipitation 100% Collision Check ===")
 
     fonts_to_test = [("System Font", None)]
-    dejavu_path = "/Users/mike10010100/.local/share/mise/installs/python/3.11.14/lib/python3.11/site-packages/matplotlib/mpl-data/fonts/ttf/DejaVuSans-Bold.ttf"
-    if os.path.exists(dejavu_path):
-        fonts_to_test.append(("DejaVu Font (Linux/Docker)", dejavu_path))
+    for candidate in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+    ):
+        if os.path.exists(candidate):
+            fonts_to_test.append(("DejaVu Font (Linux/Docker)", candidate))
+            break
 
     for font_label, font_path in fonts_to_test:
         for h, label in [(480, "Standard 800x480"), (600, "Kindle 4:3 800x600")]:

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Script: deploy.sh
-# Purpose: Auto-extracts version, compiles static Kindle ARM client (if Go present),
-#          builds version-tagged & latest Docker images, and launches the transit-tracker stack.
+# Purpose: Auto-extracts version, builds version-tagged & latest Docker images
+#          (with static Kindle ARM client), and launches the foliocast stack.
 # ==============================================================================
 
 set -euo pipefail
@@ -68,7 +68,7 @@ if [[ ! -s "${OTA_SIGNING_KEY_FILE}" ]]; then
     fi
 fi
 
-# Docker multi-stage compiles and signs tracker-arm automatically
+# Docker multi-stage compiles and signs foliocast-arm (with tracker-arm compat copy) automatically
 export IMAGE_TAG
 DOCKER_BUILDKIT=1 "${COMPOSE_CMD[@]}" build foliocast
 
