@@ -28,3 +28,8 @@ secrets
 **/server_identity.key
 **/server_identity.cert.json
 cache
+config/site.json
+config/feeds.json
+config/schedule.json
+config/location.json
+config/dashboards/*.json
