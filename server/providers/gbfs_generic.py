@@ -19,6 +19,7 @@ from geo import (
     calculate_walk_minutes,
     pedestrian_distance,
 )
+from logsafe import redact
 from observations import (
     STATUS_EMPTY,
     STATUS_ERROR,
@@ -32,7 +33,12 @@ from paths import resolve_cache_dir
 from site_config import SiteConfig
 from version import VERSION
 
-from providers import FeedProvider, is_valid_http_url, resolve_env_headers
+from providers import (
+    FeedProvider,
+    is_valid_http_url,
+    read_bounded_bytes,
+    resolve_env_headers,
+)
 
 logger = logging.getLogger("providers.gbfs")
 
@@ -228,21 +234,24 @@ class GenericGBFSProvider(FeedProvider):
 
     def _http_get_json(self, url: str) -> Any:
         if not is_valid_http_url(url):
-            raise ValueError(f"Invalid GBFS URL: {url!r}")
+            raise ValueError(f"Invalid GBFS URL: {redact(url)!r}")
         hdrs = {
             "User-Agent": f"FolioCast/{VERSION}",
             "Accept": "application/json",
+            "Accept-Encoding": "gzip",
         }
         hdrs.update(resolve_env_headers(self.headers))
         req = urllib.request.Request(url, headers=hdrs)
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            return json.loads(read_bounded_bytes(resp).decode("utf-8"))
 
     def _discover_endpoints(self) -> tuple[str, str]:
-        if self._info_url and self._status_url:
-            return self._info_url, self._status_url
+        with self._lock:
+            info_u, status_u = self._info_url, self._status_url
+        if info_u and status_u:
+            return info_u, status_u
         if not self.gbfs_url:
-            return self._info_url, self._status_url
+            return info_u, status_u
         doc = self._http_get_json(self.gbfs_url)
         data = doc.get("data") or {}
         feeds: list[dict[str, Any]] = []
@@ -256,27 +265,48 @@ class GenericGBFSProvider(FeedProvider):
                 lang_block.get("feeds"), list
             ):
                 feeds = lang_block["feeds"]
+        disc_info = ""
+        disc_status = ""
         for item in feeds:
             name = item.get("name")
             url = str(item.get("url") or "").strip()
-            if name == "station_information" and url and not self._info_url:
-                self._info_url = url
-            elif name == "station_status" and url and not self._status_url:
-                self._status_url = url
-        return self._info_url, self._status_url
+            if name == "station_information" and url and not disc_info:
+                disc_info = url
+            elif name == "station_status" and url and not disc_status:
+                disc_status = url
+        with self._lock:
+            if disc_info and not self._info_url:
+                self._info_url = disc_info
+            if disc_status and not self._status_url:
+                self._status_url = disc_status
+            return self._info_url, self._status_url
 
-    def _read_station_file(self, path: str) -> list[dict[str, Any]] | None:
+    def _source_key(self) -> str:
+        return self.gbfs_url or self._info_url
+
+    def _read_station_file(
+        self, path: str, *, expected_source: str = ""
+    ) -> list[dict[str, Any]] | None:
         if not path or not os.path.exists(path):
             return None
         try:
             with open(path, "rb") as f:
                 doc = json.loads(f.read().decode("utf-8"))
+            if (
+                expected_source
+                and isinstance(doc, dict)
+                and doc.get("source_url")
+                and doc.get("source_url") != expected_source
+            ):
+                return None
             stations = extract_gbfs_stations(doc)
             return stations if stations else None
         except (OSError, ValueError, UnicodeDecodeError):
             return None
 
-    def _get_catalog(self, now_ts: float) -> list[dict[str, Any]]:
+    def _get_catalog(
+        self, now_ts: float, *, allow_network: bool = True
+    ) -> list[dict[str, Any]]:
         with self._lock:
             if (
                 self._catalog is not None
@@ -285,70 +315,80 @@ class GenericGBFSProvider(FeedProvider):
                 return self._catalog
 
         cache_path = self._catalog_cache_path
+        src_key = self._source_key()
         # Fresh disk cache
         try:
             st = os.stat(cache_path)
             if (now_ts - st.st_mtime) < self.catalog_ttl:
-                disk = self._read_station_file(cache_path)
+                disk = self._read_station_file(cache_path, expected_source=src_key)
                 if disk:
                     with self._lock:
                         self._catalog = disk
                         self._catalog_at = st.st_mtime
                         self._catalog_ttl_cur = float(self.catalog_ttl)
+                        self._last_catalog_error = None
                     return disk
         except OSError:
             pass
 
-        # Live fetch
-        try:
-            info_url, _ = self._discover_endpoints()
-            if info_url:
-                raw = self._http_get_json(info_url)
-                compact = [
-                    c
-                    for c in (
-                        compact_gbfs_station(s) for s in extract_gbfs_stations(raw)
-                    )
-                    if c is not None
-                ]
-                if compact:
-                    compact.sort(key=lambda x: x["station_id"])
-                    try:
-                        _atomic_write_json(
-                            cache_path,
-                            {
-                                "version": 2,
-                                "last_updated": int(now_ts),
-                                "stations": compact,
-                            },
+        # Live fetch (never performed in mock/offline preview mode)
+        if allow_network:
+            try:
+                info_url, _ = self._discover_endpoints()
+                if info_url:
+                    raw = self._http_get_json(info_url)
+                    compact = [
+                        c
+                        for c in (
+                            compact_gbfs_station(s) for s in extract_gbfs_stations(raw)
                         )
-                    except OSError:
-                        pass
-                    with self._lock:
-                        self._catalog = compact
-                        self._catalog_at = now_ts
-                        self._catalog_ttl_cur = float(self.catalog_ttl)
-                        self._last_catalog_error = None
-                    return compact
-        except Exception as e:
-            logger.warning(
-                "GenericGBFSProvider[%s] catalog fetch failed: %s", self.feed_id, e
-            )
-            with self._lock:
-                self._last_catalog_error = str(e)
+                        if c is not None
+                    ]
+                    if compact:
+                        compact.sort(key=lambda x: x["station_id"])
+                        try:
+                            _atomic_write_json(
+                                cache_path,
+                                {
+                                    "version": 2,
+                                    "source_url": src_key,
+                                    "last_updated": int(now_ts),
+                                    "stations": compact,
+                                },
+                            )
+                        except OSError:
+                            pass
+                        with self._lock:
+                            self._catalog = compact
+                            self._catalog_at = now_ts
+                            self._catalog_ttl_cur = float(self.catalog_ttl)
+                            self._last_catalog_error = None
+                        return compact
+            except Exception as e:
+                safe_err = redact(e)
+                logger.warning(
+                    "GenericGBFSProvider[%s] catalog fetch failed: %s",
+                    self.feed_id,
+                    safe_err,
+                )
+                with self._lock:
+                    self._last_catalog_error = safe_err
 
         fallback_ttl = float(min(self.catalog_ttl, 300))
-        for path in (cache_path, self.seed_path or ""):
-            stations = self._read_station_file(path)
+        for path, exp_src in ((cache_path, src_key), (self.seed_path or "", "")):
+            stations = self._read_station_file(path, expected_source=exp_src)
             if stations:
                 with self._lock:
                     self._catalog = stations
                     self._catalog_at = now_ts
                     self._catalog_ttl_cur = fallback_ttl
+                    self._last_catalog_error = None
                 return stations
         return []
 
-    def _resolve_targets(self, site: SiteConfig, now_ts: float) -> list[dict[str, Any]]:
+    def _resolve_targets(
+        self, site: SiteConfig, now_ts: float, *, allow_network: bool = True
+    ) -> list[dict[str, Any]]:
         if self.pinned_stations:
             resolved: list[dict[str, Any]] = []
             for s in self.pinned_stations:
@@ -389,7 +429,7 @@ class GenericGBFSProvider(FeedProvider):
             ):
                 return []
 
-        catalog = self._get_catalog(now_ts)
+        catalog = self._get_catalog(now_ts, allow_network=allow_network)
         return select_closest_gbfs_stations(
             catalog,
             site.latitude,
@@ -401,14 +441,20 @@ class GenericGBFSProvider(FeedProvider):
 
     def _parse_station_counts(self, raw: dict[str, Any]) -> tuple[int, int, int, int]:
         """Extracts (ebikes, classic_bikes, total_bikes, docks) across GBFS v2 & v3."""
-        total = int(
-            raw.get("num_bikes_available", raw.get("num_vehicles_available", 0)) or 0
-        )
+        raw_total = raw.get("num_bikes_available")
+        if raw_total is None:
+            raw_total = raw.get("num_vehicles_available")
+        total = int(raw_total or 0)
         ebikes = int(raw.get("num_ebikes_available", 0) or 0)
         if ebikes == 0 and isinstance(raw.get("vehicle_types_available"), list):
             for vt in raw["vehicle_types_available"]:
                 vtid = str(vt.get("vehicle_type_id", "")).lower()
-                if "ebike" in vtid or "electric" in vtid or vtid == "2":
+                if (
+                    "ebike" in vtid
+                    or "e-bike" in vtid
+                    or "electric" in vtid
+                    or vtid == "2"
+                ):
                     ebikes += int(vt.get("count", 0) or 0)
         classic = max(0, total - ebikes)
         docks = int(raw.get("num_docks_available", 0) or 0)
@@ -417,7 +463,7 @@ class GenericGBFSProvider(FeedProvider):
     def _build_mock_snapshot(
         self, site: SiteConfig, now_ts: float
     ) -> MicromobilitySnapshot:
-        targets = self._resolve_targets(site, now_ts)
+        targets = self._resolve_targets(site, now_ts, allow_network=False)
         if not targets:
             compass = (
                 ("North", 3, 240),
@@ -594,7 +640,10 @@ class GenericGBFSProvider(FeedProvider):
                 is_live=True,
             )
         except Exception as e:
-            logger.warning("GenericGBFSProvider[%s] status failed: %s", self.feed_id, e)
+            safe_err = redact(e)
+            logger.warning(
+                "GenericGBFSProvider[%s] status failed: %s", self.feed_id, safe_err
+            )
             with self._lock:
                 if (
                     self._status_cache is not None
@@ -607,7 +656,7 @@ class GenericGBFSProvider(FeedProvider):
                         as_of=self._status_at,
                         source=f"gbfs:{self.feed_id}",
                         is_live=False,
-                        error=str(e),
+                        error=safe_err,
                     )
             return Observation(
                 data=None,
@@ -615,5 +664,5 @@ class GenericGBFSProvider(FeedProvider):
                 as_of=None,
                 source=f"gbfs:{self.feed_id}",
                 is_live=False,
-                error=str(e),
+                error=safe_err,
             )

@@ -181,6 +181,62 @@ class TestDeviceRegistry(unittest.TestCase):
         self.reg.clear()
         self.assertEqual(self.reg.list_devices(), [])
 
+    def test_pr2_resume_after_global_stop_liveness_snapshot_and_disk_diag_reload(self):
+        # Per-device resume works even while global_stopped is True
+        self.reg.get_or_register("k1")
+        self.reg.get_or_register("k2")
+        self.reg.set_stopped("all", True)
+        self.assertTrue(self.reg.is_stopped("k1"))
+        self.assertTrue(self.reg.is_stopped("k2"))
+        self.assertTrue(self.reg.is_stopped("k-new"))
+
+        self.reg.set_stopped("k1", False)
+        self.assertFalse(self.reg.is_stopped("k1"))
+        self.assertTrue(self.reg.is_stopped("k2"))
+        self.assertTrue(self.reg.is_stopped("k-new"))
+
+        # Newly registered device while global_stopped inherits stopped=True
+        rec_new = self.reg.get_or_register("k-new")
+        self.assertTrue(rec_new.stopped)
+        self.assertTrue(self.reg.is_stopped("k-new"))
+
+        # Liveness uses max(poll_interval, last_poll_interval) across offpeak->peak transitions
+        rec = self.reg.update_telemetry("k1", poll_interval=600)
+        with patch("time.time", return_value=rec.last_seen + 500):
+            # Current schedule is peak (60s), but device slept for 600s -> still online!
+            self.assertTrue(rec.is_online(poll_interval=60))
+
+        # Thread-safe snapshot dicts
+        snaps = self.reg.list_devices_dicts(poll_interval=60)
+        self.assertTrue(any(d["client_id"] == "k1" for d in snaps))
+
+        # Persisted diagnostics survive registry restart via cache_dir fallback
+        self.reg.save_diagnostics(
+            "k1",
+            "=== PERSISTED ===",
+            self._td.name,
+            structured={"battery": 91},
+        )
+        fresh = DeviceRegistry(max_devices=2)
+        txt, data, ts = fresh.get_latest_diagnostics("k1", cache_dir=self._td.name)
+        self.assertEqual(txt, "=== PERSISTED ===")
+        self.assertEqual(data["battery"], 91)
+        self.assertGreater(ts, 0)
+        txt_any, _, _ = fresh.get_latest_diagnostics("", cache_dir=self._td.name)
+        self.assertEqual(txt_any, "=== PERSISTED ===")
+
+        # Eviction removes stale on-disk device directory when cache_dir is known
+        fresh.save_diagnostics("d1", "diag1", self._td.name)
+        fresh.save_diagnostics("d2", "diag2", self._td.name)
+        d1 = fresh.get_device("d1")
+        assert d1 is not None
+        d1.last_seen = 1.0
+        d2 = fresh.get_device("d2")
+        assert d2 is not None
+        d2.last_seen = 9999999999.0
+        fresh.get_or_register("d3", poll_interval=60)
+        self.assertFalse(os.path.exists(os.path.join(self._td.name, "devices", "d1")))
+
     def test_singleton_lifecycle(self):
         r1 = get_device_registry()
         r2 = get_device_registry()

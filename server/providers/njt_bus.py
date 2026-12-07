@@ -16,15 +16,16 @@ from observations import (
     STATUS_EMPTY,
     STATUS_ERROR,
     STATUS_OK,
+    STATUS_STALE,
     Departure,
     Observation,
     TransitSnapshot,
     TransitStop,
     TransitStopSchedule,
 )
-from site_config import SiteConfig
+from site_config import SiteConfig, site_now
 
-from providers import FeedProvider, load_dotenv_once
+from providers import FeedProvider, create_retry_session, load_dotenv_once
 from providers.gtfs_generic import (
     GenericGTFSProvider,
     estimate_departure_epoch,
@@ -34,6 +35,7 @@ from providers.gtfs_generic import (
 load_dotenv_once()
 
 _NJT_TZ = ZoneInfo("America/New_York")
+MAX_STALE_SECS = 600
 HOBOKEN_BOUNDS = (40.720, 40.770, -74.055, -74.015)
 
 # Curated Hoboken Route 126 inbound stops (Washington St & Clinton St corridors).
@@ -231,7 +233,13 @@ class _NJTGTFSBackend(GenericGTFSProvider):
             routes=[route] if route else [],
             cache_dir=cache_dir,
             session=session,
+            tz=_NJT_TZ,
         )
+
+    def _invalidate_token(self) -> None:
+        with self._token_lock:
+            self._token = None
+            self._token_expiry = 0.0
 
     def _get_token(self) -> str:
         with self._token_lock:
@@ -256,20 +264,30 @@ class _NJTGTFSBackend(GenericGTFSProvider):
             raise RuntimeError(f"NJ Transit GTFS auth failed: {redact(data)}")
 
     def _download_static_zip(self) -> bytes:
-        token = self._get_token()
-        with self._session_lock:
-            resp = self.session.get(
-                self.static_url, params={"token": token}, timeout=180
-            )
+        for attempt in range(2):
+            token = self._get_token()
+            with self._static_session_lock:
+                resp = self._static_session.get(
+                    self.static_url, params={"token": token}, timeout=180
+                )
+            if getattr(resp, "status_code", None) in (401, 403) and attempt == 0:
+                self._invalidate_token()
+                continue
             resp.raise_for_status()
             return resp.content
+        raise RuntimeError("NJ Transit GTFS static download unauthorized")
 
     def _download_rt_bytes(self, url: str, timeout: int) -> bytes:
-        token = self._get_token()
-        with self._session_lock:
-            resp = self.session.get(url, params={"token": token}, timeout=timeout)
+        for attempt in range(2):
+            token = self._get_token()
+            with self._session_lock:
+                resp = self.session.get(url, params={"token": token}, timeout=timeout)
+            if getattr(resp, "status_code", None) in (401, 403) and attempt == 0:
+                self._invalidate_token()
+                continue
             resp.raise_for_status()
             return resp.content
+        raise RuntimeError("NJ Transit GTFS realtime download unauthorized")
 
 
 class NJTransitBusProvider(FeedProvider):
@@ -315,7 +333,7 @@ class NJTransitBusProvider(FeedProvider):
         self.title = title or f"NJ Transit Bus {self.route}"
         self.subtitle = subtitle
         self.cache_ttl = max(1, int(cache_ttl))
-        self.session = session or requests.Session()
+        self.session = session or create_retry_session()
 
         self._lock = threading.RLock()
         self._dv_token: str | None = None
@@ -323,6 +341,9 @@ class NJTransitBusProvider(FeedProvider):
         self._cache: Observation[TransitSnapshot] | None = None
         self._cache_at: float = 0.0
         self._cache_key: tuple[float, float] | None = None
+        self._last_ok_snap: TransitSnapshot | None = None
+        self._last_ok_at: float = 0.0
+        self._last_ok_key: tuple[float, float] | None = None
 
         self._gtfs = _NJTGTFSBackend(
             feed_id=f"{feed_id}_gtfs",
@@ -331,14 +352,24 @@ class NJTransitBusProvider(FeedProvider):
             password=self.password,
             base_url=os.environ.get("NJT_GTFS_BASE_URL", self.base_url),
             cache_dir=cache_dir,
-            session=self.session,
+            session=session,
         )
+
+    def close(self) -> None:
+        try:
+            self.session.close()
+        except Exception:
+            pass
+        self._gtfs.close()
 
     def invalidate(self) -> None:
         with self._lock:
             self._cache = None
             self._cache_at = 0.0
             self._cache_key = None
+            self._last_ok_snap = None
+            self._last_ok_at = 0.0
+            self._last_ok_key = None
         self._gtfs.invalidate()
 
     def resolve_stops(self, site: SiteConfig) -> list[TransitStop]:
@@ -425,7 +456,7 @@ class NJTransitBusProvider(FeedProvider):
             )
             resp.raise_for_status()
             payload = resp.json()
-        items = payload.get("data", {}).get("getBusArrivalsByStopID") or []
+        items = (payload.get("data") or {}).get("getBusArrivalsByStopID") or []
         out: list[dict[str, Any]] = []
         for item in items:
             pub_route = (item.get("publicRoute") or "").strip()
@@ -443,11 +474,8 @@ class NJTransitBusProvider(FeedProvider):
             )
         return out
 
-    def _fetch_stop_dv_or_graphql(
-        self, stop_id: str, now_ts: float
-    ) -> tuple[str, list[Departure]]:
-        trips: list[dict[str, Any]]
-        try:
+    def _fetch_busdv(self, stop_id: str) -> list[dict[str, Any]]:
+        for attempt in range(2):
             token = self._get_busdv_token()
             with self._lock:
                 resp = self.session.post(
@@ -461,12 +489,34 @@ class NJTransitBusProvider(FeedProvider):
                     },
                     timeout=8,
                 )
-                resp.raise_for_status()
-                data = resp.json()
+            if getattr(resp, "status_code", None) in (401, 403) and attempt == 0:
+                with self._lock:
+                    self._dv_token = None
+                    self._dv_token_expiry = 0.0
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            msg = str(data.get("message") or "")
             raw_trips = data.get("DVTrip")
-            if raw_trips is None or data.get("message"):
-                raise RuntimeError(f"BUSDV2 unusable ({data.get('message')})")
-            trips = raw_trips
+            if raw_trips is None or msg:
+                low_msg = msg.lower()
+                if attempt == 0 and any(
+                    k in low_msg for k in ("token", "unauth", "invalid", "expired")
+                ):
+                    with self._lock:
+                        self._dv_token = None
+                        self._dv_token_expiry = 0.0
+                    continue
+                raise RuntimeError(f"BUSDV2 unusable ({redact(msg)})")
+            return raw_trips
+        raise RuntimeError("BUSDV2 unauthorized")
+
+    def _fetch_stop_dv_or_graphql(
+        self, stop_id: str, now_ts: float
+    ) -> tuple[str, list[Departure]]:
+        trips: list[dict[str, Any]]
+        try:
+            trips = self._fetch_busdv(stop_id)
         except Exception as e:
             try:
                 trips = self._fetch_graphql(stop_id)
@@ -552,7 +602,7 @@ class NJTransitBusProvider(FeedProvider):
             deps = []
             for mins_off, headsign, occ, live in presets[idx % len(presets)]:
                 ep = now_epoch + mins_off * 60
-                mins, eta_text = format_eta(ep, now_epoch, live=live)
+                mins, eta_text = format_eta(ep, now_epoch, live=live, tz=_NJT_TZ)
                 deps.append(
                     Departure(
                         route=self.route,
@@ -592,7 +642,7 @@ class NJTransitBusProvider(FeedProvider):
         allow_realtime: bool = True,
         now: datetime.datetime | None = None,
     ) -> Observation[TransitSnapshot]:
-        now_dt = now or datetime.datetime.now()
+        now_dt = now or site_now(site)
         now_ts = now_dt.timestamp()
         if is_mock:
             return self._build_mock(site, now_dt)
@@ -626,6 +676,7 @@ class NJTransitBusProvider(FeedProvider):
 
         # Tier 1: GTFSG2 static+RT if credentials are configured
         gtfs_by_stop: dict[str, TransitStopSchedule] = {}
+        gtfs_stale = False
         if self.username and self.password:
             self._gtfs.stop_configs = [s.to_dict() for s in stops]
             gtfs_obs = self._gtfs.fetch(
@@ -633,9 +684,11 @@ class NJTransitBusProvider(FeedProvider):
             )
             if gtfs_obs.data is not None and gtfs_obs.status in (
                 STATUS_OK,
+                STATUS_STALE,
                 STATUS_EMPTY,
             ):
                 gtfs_by_stop = {sc.stop.id: sc for sc in gtfs_obs.data.stops}
+                gtfs_stale = gtfs_obs.status == STATUS_STALE
 
         schedules: list[TransitStopSchedule] = []
         any_ok = False
@@ -647,6 +700,15 @@ class NJTransitBusProvider(FeedProvider):
                 schedules.append(gtfs_sched)
                 any_ok = True
                 any_live = any_live or any(d.is_live for d in gtfs_sched.departures)
+                continue
+            if not allow_realtime:
+                schedules.append(
+                    TransitStopSchedule(
+                        stop=st,
+                        departures=(),
+                        status=STATUS_EMPTY,
+                    )
+                )
                 continue
             status, deps = self._fetch_stop_dv_or_graphql(st.id, now_ts)
             if status == STATUS_OK:
@@ -664,26 +726,54 @@ class NJTransitBusProvider(FeedProvider):
             )
 
         if any_ok:
-            overall = STATUS_OK
+            overall = STATUS_STALE if (gtfs_stale and not any_live) else STATUS_OK
         elif any_error and all(s.status == STATUS_ERROR for s in schedules):
             overall = STATUS_ERROR
         else:
             overall = STATUS_EMPTY
 
+        if overall == STATUS_ERROR:
+            with self._lock:
+                if (
+                    self._last_ok_snap is not None
+                    and self._last_ok_key == site_key
+                    and (now_ts - self._last_ok_at) <= MAX_STALE_SECS
+                ):
+                    return Observation(
+                        data=self._last_ok_snap,
+                        status=STATUS_STALE,
+                        as_of=self._last_ok_at,
+                        source=f"njt_bus:{self.feed_id}",
+                        is_live=False,
+                        error="NJ Transit bus feed unavailable",
+                    )
+            return Observation(
+                data=None,
+                status=STATUS_ERROR,
+                as_of=None,
+                source=f"njt_bus:{self.feed_id}",
+                is_live=False,
+                error="NJ Transit bus feed unavailable",
+            )
+
+        snap = TransitSnapshot(
+            agency="NJ Transit Bus",
+            mode="bus",
+            stops=tuple(schedules),
+            title=self.title,
+            subtitle=self.subtitle or f"Route {self.route}",
+        )
         obs = Observation(
-            data=TransitSnapshot(
-                agency="NJ Transit Bus",
-                mode="bus",
-                stops=tuple(schedules),
-                title=self.title,
-                subtitle=self.subtitle or f"Route {self.route}",
-            ),
+            data=snap,
             status=overall,
             as_of=now_ts,
             source=f"njt_bus:{self.feed_id}",
             is_live=any_live,
-            error="NJ Transit bus feed unavailable" if overall == STATUS_ERROR else "",
         )
         with self._lock:
             self._cache, self._cache_at, self._cache_key = obs, now_ts, site_key
+            if overall == STATUS_OK:
+                self._last_ok_snap = snap
+                self._last_ok_at = now_ts
+                self._last_ok_key = site_key
         return obs

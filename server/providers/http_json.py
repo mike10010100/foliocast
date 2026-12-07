@@ -10,10 +10,17 @@ import time
 import urllib.request
 from typing import Any
 
+from logsafe import redact
 from observations import STATUS_ERROR, STATUS_OK, STATUS_STALE, Observation
-from site_config import SiteConfig
+from site_config import SiteConfig, site_now
 
-from providers import FeedProvider, is_valid_http_url, resolve_env_headers
+from providers import (
+    FeedProvider,
+    is_valid_http_url,
+    read_bounded_bytes,
+    resolve_env_headers,
+    resolve_env_string,
+)
 
 logger = logging.getLogger("providers.http_json")
 
@@ -75,7 +82,7 @@ class SystemFeedProvider(FeedProvider):
         allow_realtime: bool = True,
         now: datetime.datetime | None = None,
     ) -> Observation[dict[str, Any]]:
-        dt = now or datetime.datetime.now()
+        dt = now or site_now(site)
         with self._lock:
             batt = self._batt_level
             charging = self._is_charging
@@ -117,7 +124,7 @@ class StaticFeedProvider(FeedProvider):
         allow_realtime: bool = True,
         now: datetime.datetime | None = None,
     ) -> Observation[dict[str, Any]]:
-        ts = (now or datetime.datetime.now()).timestamp()
+        ts = (now or site_now(site)).timestamp()
         return Observation(
             data=dict(self.data),
             status=STATUS_OK,
@@ -183,13 +190,14 @@ class HttpJsonFeedProvider(FeedProvider):
                 is_mock=True,
             )
 
-        if not is_valid_http_url(self.url):
+        resolved_url = resolve_env_string(self.url).strip()
+        if not is_valid_http_url(resolved_url):
             return Observation(
                 data=None,
                 status=STATUS_ERROR,
                 as_of=None,
                 source=f"http_json:{self.feed_id}",
-                error=f"Unsupported or invalid URL: {self.url!r}",
+                error=f"Unsupported or invalid URL: {redact(self.url)!r}",
             )
 
         with self._lock:
@@ -203,12 +211,11 @@ class HttpJsonFeedProvider(FeedProvider):
                 )
 
         try:
-            req = urllib.request.Request(
-                self.url,
-                headers=resolve_env_headers(self.headers),
-            )
+            hdrs = {"Accept-Encoding": "gzip"}
+            hdrs.update(resolve_env_headers(self.headers))
+            req = urllib.request.Request(resolved_url, headers=hdrs)
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw_json = json.loads(resp.read().decode("utf-8"))
+                raw_json = json.loads(read_bounded_bytes(resp).decode("utf-8"))
 
             if self.fields:
                 extracted: dict[str, Any] = {
@@ -231,7 +238,8 @@ class HttpJsonFeedProvider(FeedProvider):
                 is_live=True,
             )
         except Exception as e:
-            logger.warning("HttpJsonFeedProvider[%s] error: %s", self.feed_id, e)
+            safe_err = redact(e)
+            logger.warning("HttpJsonFeedProvider[%s] error: %s", self.feed_id, safe_err)
             with self._lock:
                 if (
                     self._cache is not None
@@ -243,7 +251,7 @@ class HttpJsonFeedProvider(FeedProvider):
                         as_of=self._cache_time,
                         source=f"http_json:{self.feed_id}",
                         is_live=False,
-                        error=str(e),
+                        error=safe_err,
                     )
             return Observation(
                 data=None,
@@ -251,5 +259,5 @@ class HttpJsonFeedProvider(FeedProvider):
                 as_of=None,
                 source=f"http_json:{self.feed_id}",
                 is_live=False,
-                error=str(e),
+                error=safe_err,
             )

@@ -16,20 +16,27 @@ from observations import (
     STATUS_EMPTY,
     STATUS_ERROR,
     STATUS_OK,
+    STATUS_STALE,
     Departure,
     Observation,
     TransitSnapshot,
     TransitStop,
     TransitStopSchedule,
 )
-from site_config import SiteConfig
+from site_config import SiteConfig, site_now
 
-from providers import FeedProvider, load_dotenv_once
-from providers.gtfs_generic import estimate_departure_epoch, format_clock
+from providers import FeedProvider, create_retry_session, load_dotenv_once
+from providers.gtfs_generic import (
+    _DUE_RE,
+    _MINS_RE,
+    estimate_departure_epoch,
+    format_clock,
+)
 
 load_dotenv_once()
 
 _NJT_TZ = ZoneInfo("America/New_York")
+MAX_STALE_SECS = 600
 NJ_RAIL_BOUNDS = (39.30, 41.35, -75.20, -73.85)
 
 # Curated major NJ Transit Rail stations (2-letter DepartureVision station codes).
@@ -173,7 +180,7 @@ def select_nearest_rail_station(lat: float, lon: float) -> list[TransitStop]:
 
 def _normalize_rail_item(
     item: dict[str, Any], station_code: str, now_ts: float
-) -> Departure:
+) -> Departure | None:
     sched = str(item.get("SCHED_DEP_DATE") or item.get("DEP_TIME") or "").strip()
     dest = str(item.get("DESTINATION") or "").strip()
     line = str(item.get("LINEABBREVIATION") or item.get("LINE") or "RAIL").strip()
@@ -185,11 +192,19 @@ def _normalize_rail_item(
         else raw_track
     )
     status = str(item.get("STATUS") or "").strip()
-    sec_late = int(item.get("SEC_LATE") or 0)
+    try:
+        sec_late = int(float(item.get("SEC_LATE") or 0))
+    except (TypeError, ValueError):
+        sec_late = 0
 
+    status_has_relative_eta = bool(
+        status and (_MINS_RE.search(status) or _DUE_RE.search(status))
+    )
     epoch = estimate_departure_epoch(status, sched, now=now_ts, tz=_NJT_TZ)
-    if epoch is not None and sec_late > 60:
+    if epoch is not None and sec_late > 60 and not status_has_relative_eta:
         epoch += sec_late
+    if epoch is not None and epoch < now_ts - 90:
+        return None
     mins = max(0, int(round((epoch - now_ts) / 60.0))) if epoch is not None else None
     clock_str = format_clock(epoch, tz=_NJT_TZ) if epoch is not None else sched
     if mins is not None:
@@ -258,7 +273,7 @@ class NJTransitRailProvider(FeedProvider):
         self.title = title
         self.subtitle = subtitle
         self.cache_ttl = max(1, int(cache_ttl))
-        self.session = session or requests.Session()
+        self.session = session or create_retry_session()
 
         self._lock = threading.RLock()
         self._token: str | None = None
@@ -266,12 +281,24 @@ class NJTransitRailProvider(FeedProvider):
         self._cache: Observation[TransitSnapshot] | None = None
         self._cache_at: float = 0.0
         self._cache_key: tuple[float, float] | None = None
+        self._last_ok_snap: TransitSnapshot | None = None
+        self._last_ok_at: float = 0.0
+        self._last_ok_key: tuple[float, float] | None = None
+
+    def close(self) -> None:
+        try:
+            self.session.close()
+        except Exception:
+            pass
 
     def invalidate(self) -> None:
         with self._lock:
             self._cache = None
             self._cache_at = 0.0
             self._cache_key = None
+            self._last_ok_snap = None
+            self._last_ok_at = 0.0
+            self._last_ok_key = None
 
     def resolve_stations(self, site: SiteConfig) -> list[TransitStop]:
         if self.explicit_stations:
@@ -335,19 +362,36 @@ class NJTransitRailProvider(FeedProvider):
             raise RuntimeError(f"NJ Transit Rail auth failed: {redact(data)}")
 
     def _fetch_raildata(self, station_code: str) -> list[dict[str, Any]]:
-        token = self._get_token()
-        with self._lock:
-            resp = self.session.post(
-                f"{self.base_url}/api/TrainData/getTrainSchedule19Rec",
-                data={"token": token, "station": station_code, "NJT_Only": "Y"},
-                timeout=10,
-            )
+        for attempt in range(2):
+            token = self._get_token()
+            with self._lock:
+                resp = self.session.post(
+                    f"{self.base_url}/api/TrainData/getTrainSchedule19Rec",
+                    data={"token": token, "station": station_code, "NJT_Only": "Y"},
+                    timeout=10,
+                )
+            if getattr(resp, "status_code", None) in (401, 403) and attempt == 0:
+                with self._lock:
+                    self._token = None
+                    self._token_expiry = 0.0
+                continue
             resp.raise_for_status()
             data = resp.json()
-        items = data.get("ITEMS")
-        if items is None:
-            raise RuntimeError("RAILDATA returned null ITEMS")
-        return items
+            items = data.get("ITEMS")
+            if items is None:
+                err_msg = str(
+                    data.get("errorMessage") or data.get("message") or ""
+                ).lower()
+                if attempt == 0 and any(
+                    k in err_msg for k in ("token", "unauth", "invalid", "expired")
+                ):
+                    with self._lock:
+                        self._token = None
+                        self._token_expiry = 0.0
+                    continue
+                raise RuntimeError("RAILDATA returned null ITEMS")
+            return items
+        raise RuntimeError("RAILDATA unauthorized")
 
     def _fetch_graphql(self, station_code: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -363,7 +407,7 @@ class NJTransitRailProvider(FeedProvider):
             )
             resp.raise_for_status()
             payload = resp.json()
-        sched = payload.get("data", {}).get("getTrainStationSchedule") or {}
+        sched = (payload.get("data") or {}).get("getTrainStationSchedule") or {}
         return list(sched.get("ITEMS") or [])
 
     def _fetch_station(
@@ -384,6 +428,8 @@ class NJTransitRailProvider(FeedProvider):
         deps: list[Departure] = []
         for item in items:
             dep = _normalize_rail_item(item, station_code, now_ts)
+            if dep is None:
+                continue
             if self.lines and dep.route.upper() not in self.lines:
                 continue
             deps.append(dep)
@@ -426,7 +472,7 @@ class NJTransitRailProvider(FeedProvider):
                         route=line,
                         headsign=dest,
                         stop_id=st.id,
-                        eta_text=f"in {mins_off} mins ({format_clock(ep)})",
+                        eta_text=f"in {mins_off} mins ({format_clock(ep, tz=_NJT_TZ)})",
                         minutes=mins_off,
                         epoch=ep,
                         track=trk,
@@ -462,7 +508,7 @@ class NJTransitRailProvider(FeedProvider):
         allow_realtime: bool = True,
         now: datetime.datetime | None = None,
     ) -> Observation[TransitSnapshot]:
-        now_dt = now or datetime.datetime.now()
+        now_dt = now or site_now(site)
         now_ts = now_dt.timestamp()
         if is_mock:
             return self._build_mock(site, now_dt)
@@ -521,20 +567,48 @@ class NJTransitRailProvider(FeedProvider):
         else:
             overall = STATUS_EMPTY
 
+        if overall == STATUS_ERROR:
+            with self._lock:
+                if (
+                    self._last_ok_snap is not None
+                    and self._last_ok_key == site_key
+                    and (now_ts - self._last_ok_at) <= MAX_STALE_SECS
+                ):
+                    return Observation(
+                        data=self._last_ok_snap,
+                        status=STATUS_STALE,
+                        as_of=self._last_ok_at,
+                        source=f"njt_rail:{self.feed_id}",
+                        is_live=False,
+                        error="NJ Transit rail feed unavailable",
+                    )
+            return Observation(
+                data=None,
+                status=STATUS_ERROR,
+                as_of=None,
+                source=f"njt_rail:{self.feed_id}",
+                is_live=False,
+                error="NJ Transit rail feed unavailable",
+            )
+
+        snap = TransitSnapshot(
+            agency="NJ Transit Rail",
+            mode="rail",
+            stops=tuple(schedules),
+            title=self.title,
+            subtitle=self.subtitle,
+        )
         obs = Observation(
-            data=TransitSnapshot(
-                agency="NJ Transit Rail",
-                mode="rail",
-                stops=tuple(schedules),
-                title=self.title,
-                subtitle=self.subtitle,
-            ),
+            data=snap,
             status=overall,
             as_of=now_ts,
             source=f"njt_rail:{self.feed_id}",
             is_live=any_live,
-            error="NJ Transit rail feed unavailable" if overall == STATUS_ERROR else "",
         )
         with self._lock:
             self._cache, self._cache_at, self._cache_key = obs, now_ts, site_key
+            if overall == STATUS_OK:
+                self._last_ok_snap = snap
+                self._last_ok_at = now_ts
+                self._last_ok_key = site_key
         return obs

@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.5] - 2026-12-07
+
+### Fixed
+
+- **Web UI Feed Secret Preservation, Strict Validation & Parallel Fetching (`server/feeds.py`, `server/logsafe.py`)**:
+  - Preserved stored secrets (`password`, `token`, `secret`, `api_key`, sensitive HTTP headers, and URL query/userinfo credentials) when saving round-tripped redacted feed specs from the Web UI or API, preventing accidental overwrite with `"***"` or `REDACTED`.
+  - Expanded `logsafe.redact()` and `sanitize_feed_spec()` to redact URL query parameters, Basic Auth userinfo, JSON/dict credential values, `Bearer`/`Basic` auth headers, and `Cookie`/`Secret` headers.
+  - Added strict type/range/shape validation in `validate_feeds_config()` (rejecting booleans, NaN/Inf, out-of-range TTLs/limits/coordinates, and malformed lists/dicts before saving), `os.fsync()` on atomic saves, provider `close()` lifecycle cleanup when feeds are modified/removed, per-provider init fault isolation, and parallel bounded `ThreadPoolExecutor` fetching in `FeedManager.fetch_many()`.
+- **Control-Plane Concurrency, Auth Hardening & `DeviceRegistry` Fixes (`server/device_registry.py`, `server/server.py`, `server/state_machine.py`, `server/dashboards.py`, `server/discovery.py`, `server/observations.py`)**:
+  - Added thread-safe `list_devices_dicts()` snapshots so `/devices` and `/` cannot hit `deque mutated during iteration`, moved diagnostics/log disk I/O off `DeviceRegistry._lock`, persisted and reloaded `diagnostics.txt`/`diagnostics.json` across container restarts, cleaned up evicted device directories, preserved per-device `last_poll_interval` across `offpeak → peak` transitions, and fixed per-device `POST /resume` while globally stopped.
+  - Stopped `do_POST` from registering unauthenticated client IDs before auth checks, stopped `HEAD /dashboard.png` from consuming queued `pending_action`/`pending_diag` commands, handled `HEAD` response signing cleanly, looped `_read_body()` until full `Content-Length` (rejecting truncated bodies and conflicting duplicate `Content-Length` headers), sanitized/redacted `/log` storage, validated `/diag` battery values and ASCII-only `?batt=`, caught `FeedStorageError` (`500`) on `DELETE /api/feeds/<id>`, bracketed IPv6 in `X-FolioCast-Server`, and aligned `/foliocast-arm` `X-FolioCast-Version` with the OTA manifest.
+  - Locked `state_machine.ConfigStore.save_config()` with `os.fsync()`, validated `force_phase` string type, exposed active `overrides` in `GET /schedule`, added immediate hot-reload/deletion detection and strict depth/version/type validation in `DashboardRegistry`, guarded `Observation.to_dict()` for non-dataclass payloads, and added private-network filtering + error backoff + Zeroconf cleanup in `discovery.py`.
+- **Site Timezone Consistency & Data Provider Resilience (`server/site_config.py`, `server/providers/`, `server/render_dashboard.py`)**:
+  - Added `site_now()` / `site_timezone()` and propagated `site.timezone` consistently across scheduling, dashboard clocks, hero ETAs, stale `AS OF` badges, and transit/weather providers.
+  - Added shared retry sessions (`502/503/504`) and bounded gzip-aware HTTP response reading (`read_bounded_bytes`).
+  - **GTFS (`gtfs_generic.py`)**: Fixed `route_id` vs `route_short_name` filtering (e.g. MBTA `Red`), honored GTFS-RT `CANCELED` trips and `SKIPPED` stops instead of falling back to static schedules, added `today + 1` service-day lookahead for late-night renders, separated static ZIP download session/lock from foreground RT fetches, pruned unused trips from the static index, invalidated index on `static_url` change, capped stale RT age with negative backoff, and fixed `estimate_departure_epoch` midnight backward rollback.
+  - **NJ Transit (`njt_bus.py`, `njt_rail.py`)**: Separated `_NJTGTFSBackend` session from `NJTransitBusProvider`, added automatic 401/403/invalid-token refresh retry, added `STATUS_STALE` fallback (600s) and `Observation` error invariant (`data=None`, never caching errors), honored `allow_realtime=False` on NJT Bus, fixed `SEC_LATE` double-counting on relative rail statuses, guarded malformed `SEC_LATE` / null GraphQL `data`, and dropped already-departed trains.
+  - **GBFS / PATH / Open-Meteo / HTTP-JSON**: Matched hyphenated `"e-bike"` vehicle types (e.g. PubliBike Zürich), handled GBFS v3 `"num_bikes_available": null`, kept `is_mock=True` strictly offline, validated GBFS disk catalog `source_url`, added NY/NJ metro bounds for auto-nearest PATH station selection, safely handled Open-Meteo JSON `null` fields and 7-day forecasts, and interpolated `${ENV_VAR}` in `http_json` URLs.
+- **Rendering Performance, Layout Safety & Kindle Scribe Support (`server/canvas.py`, `server/server.py`, `server/dashboard_dsl.py`, `server/kindle_image.py`, `client-go/panel.go`)**:
+  - Cached parsed TrueType fonts (`@lru_cache`) in `canvas.py` and cached final Kindle-formatted PNG bytes + ETag in `server.py` (skipping PNG re-encoding on cache hits and `304 Not Modified`).
+  - Guarded inverted/zero layout rects in `VStack`/`HStack`/`MicromobilityWidget`, prevented hero clock ETA collision with status pills, ellipsized `MetricCardWidget`/`EntityListWidget`/`WeatherForecastWidget` overflow, honored `MicromobilityWidget(style="bar", max_stations=...)`, kept the header brightness button aligned with the Kindle touch hitbox, fixed `ellipsize_to_width(..., 0)` and `ScaledDraw._outline(0)`, and raised panel bounds to `2600x2000` for native Kindle Scribe (`2480x1860`) support.
+
+---
+
 ## [2.3.4] - 2026-12-06
 
 ### Fixed

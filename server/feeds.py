@@ -10,15 +10,18 @@ Single owner of all stateful feed provider instances across the server:
 
 from __future__ import annotations
 
+import concurrent.futures
 import datetime
 import errno
 import json
+import math
 import os
 import re
 import threading
 import uuid
 from typing import Any
 
+from logsafe import redact
 from observations import STATUS_ERROR, Observation
 from paths import resolve_cache_dir, resolve_feeds_config_path
 from providers import FeedProvider, is_valid_http_url
@@ -109,6 +112,129 @@ def default_feeds_config() -> dict[str, Any]:
     }
 
 
+_SECRET_KEYS = frozenset({"password", "token", "secret", "api_key"})
+_SENSITIVE_HDR_SUBSTRS = ("auth", "token", "key", "cookie", "secret")
+_URL_SPEC_KEYS = (
+    "url",
+    "static_url",
+    "trip_updates_url",
+    "vehicle_positions_url",
+    "gbfs_url",
+    "station_status_url",
+    "station_information_url",
+)
+_URL_LIST_SPEC_KEYS = ("trip_updates_urls", "vehicle_positions_urls")
+
+
+def _check_int_field(
+    entry: dict[str, Any], key: str, lo: int, hi: int, fid: str
+) -> None:
+    if key not in entry or entry[key] is None:
+        return
+    val = entry[key]
+    if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
+        raise FeedConfigError(
+            f"feeds.{fid}.{key}: expected an integer between {lo} and {hi}"
+        )
+
+
+def _check_float_field(
+    entry: dict[str, Any], key: str, lo: float, hi: float, fid: str
+) -> None:
+    if key not in entry or entry[key] is None:
+        return
+    val = entry[key]
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or math.isnan(float(val))
+        or math.isinf(float(val))
+        or not (lo <= float(val) <= hi)
+    ):
+        raise FeedConfigError(
+            f"feeds.{fid}.{key}: expected a finite number between {lo} and {hi}"
+        )
+
+
+def _check_dict_field(entry: dict[str, Any], key: str, fid: str) -> None:
+    if key not in entry or entry[key] is None:
+        return
+    if not isinstance(entry[key], dict):
+        raise FeedConfigError(f"feeds.{fid}.{key}: expected a JSON object")
+
+
+def _check_list_field(
+    entry: dict[str, Any], key: str, fid: str, *, require_dicts: bool = False
+) -> None:
+    if key not in entry or entry[key] is None:
+        return
+    val = entry[key]
+    if not isinstance(val, list):
+        raise FeedConfigError(f"feeds.{fid}.{key}: expected a list")
+    if require_dicts:
+        for idx, item in enumerate(val):
+            if not isinstance(item, dict):
+                raise FeedConfigError(
+                    f"feeds.{fid}.{key}[{idx}]: expected a JSON object"
+                )
+
+
+def _merge_redacted_secrets(
+    incoming_data: Any, existing_feeds: dict[str, dict[str, Any]]
+) -> Any:
+    """Preserves stored secret values when a client round-trips redacted placeholders."""
+    if not isinstance(incoming_data, dict) or not isinstance(
+        incoming_data.get("feeds"), dict
+    ):
+        return incoming_data
+    merged_feeds: dict[str, Any] = {}
+    for fid, spec in incoming_data["feeds"].items():
+        prev = existing_feeds.get(fid)
+        if not isinstance(spec, dict) or not isinstance(prev, dict):
+            merged_feeds[fid] = spec
+            continue
+        entry = dict(spec)
+        for k in list(entry):
+            if k.lower() in _SECRET_KEYS and entry[k] == "***" and k in prev:
+                entry[k] = prev[k]
+        if isinstance(entry.get("headers"), dict) and isinstance(
+            prev.get("headers"), dict
+        ):
+            new_hdrs = dict(entry["headers"])
+            prev_hdrs = prev["headers"]
+            for hk, hv in list(new_hdrs.items()):
+                if (
+                    hv == "***"
+                    and any(s in hk.lower() for s in _SENSITIVE_HDR_SUBSTRS)
+                    and hk in prev_hdrs
+                ):
+                    new_hdrs[hk] = prev_hdrs[hk]
+            entry["headers"] = new_hdrs
+        for uk in _URL_SPEC_KEYS:
+            if (
+                isinstance(entry.get(uk), str)
+                and "REDACTED" in entry[uk]
+                and isinstance(prev.get(uk), str)
+                and redact(prev[uk]) == entry[uk]
+            ):
+                entry[uk] = prev[uk]
+        for ulk in _URL_LIST_SPEC_KEYS:
+            if isinstance(entry.get(ulk), list) and isinstance(prev.get(ulk), list):
+                prev_by_redacted = {
+                    redact(u): u for u in prev[ulk] if isinstance(u, str)
+                }
+                entry[ulk] = [
+                    prev_by_redacted.get(u, u)
+                    if isinstance(u, str) and "REDACTED" in u
+                    else u
+                    for u in entry[ulk]
+                ]
+        merged_feeds[fid] = entry
+    out = dict(incoming_data)
+    out["feeds"] = merged_feeds
+    return out
+
+
 def validate_feeds_config(data: Any) -> dict[str, Any]:
     """Validates a v2 feeds configuration document."""
     if not isinstance(data, dict):
@@ -136,6 +262,22 @@ def validate_feeds_config(data: Any) -> dict[str, Any]:
             )
         entry = dict(spec)
         entry["type"] = ftype
+        _check_int_field(entry, "cache_ttl", 1, 86400, fid)
+        _check_int_field(entry, "catalog_ttl", 60, 604800, fid)
+        _check_int_field(entry, "static_ttl", 60, 604800, fid)
+        _check_int_field(entry, "realtime_ttl", 1, 3600, fid)
+        _check_int_field(entry, "limit", 1, 50, fid)
+        _check_int_field(entry, "max_walk_minutes", 1, 120, fid)
+        _check_float_field(entry, "timeout", 0.5, 60.0, fid)
+        _check_float_field(entry, "latitude", -90.0, 90.0, fid)
+        _check_float_field(entry, "longitude", -180.0, 180.0, fid)
+        for dkey in ("headers", "fields", "headsigns", "data", "mock_data"):
+            _check_dict_field(entry, dkey, fid)
+        for lkey in ("routes", "directions", "lines"):
+            _check_list_field(entry, lkey, fid)
+        for obj_lkey in ("stops", "stations"):
+            _check_list_field(entry, obj_lkey, fid, require_dicts=True)
+
         if ftype == "http_json":
             if not is_valid_http_url(str(entry.get("url") or "")):
                 raise FeedConfigError(f"feeds.{fid}.url: must be a valid http(s) URL")
@@ -192,21 +334,25 @@ def validate_feeds_config(data: Any) -> dict[str, Any]:
 
 
 def sanitize_feed_spec(spec: dict[str, Any]) -> dict[str, Any]:
-    """Redacts potentially sensitive header/password fields for public API output."""
+    """Redacts sensitive header/password/URL credential fields for public API output."""
     out: dict[str, Any] = {}
     for k, v in spec.items():
         low = k.lower()
-        if low in ("password", "token", "secret", "api_key"):
+        if low in _SECRET_KEYS:
             out[k] = "***"
         elif low == "headers" and isinstance(v, dict):
             out[k] = {
                 hk: (
                     "***"
-                    if any(s in hk.lower() for s in ("auth", "token", "key"))
+                    if any(s in hk.lower() for s in _SENSITIVE_HDR_SUBSTRS)
                     else hv
                 )
                 for hk, hv in v.items()
             }
+        elif low in _URL_SPEC_KEYS and isinstance(v, str):
+            out[k] = redact(v)
+        elif low in _URL_LIST_SPEC_KEYS and isinstance(v, list):
+            out[k] = [redact(item) if isinstance(item, str) else item for item in v]
         else:
             out[k] = v
     return out
@@ -375,7 +521,9 @@ class FeedConfigStore:
         self, data: dict[str, Any], target_path: str | None = None
     ) -> dict[str, Any]:
         with self._lock:
-            validated = validate_feeds_config(data)
+            existing_feeds = (self._config or {}).get("feeds", {})
+            merged = _merge_redacted_secrets(data, existing_feeds)
+            validated = validate_feeds_config(merged)
             raw = json.dumps(validated, indent=2).encode("utf-8") + b"\n"
             target = target_path or self.path
             written = target
@@ -387,6 +535,10 @@ class FeedConfigStore:
                     with open(tmp, "wb") as f:
                         f.write(raw)
                         f.flush()
+                        try:
+                            os.fsync(f.fileno())
+                        except OSError:
+                            pass
                     os.replace(tmp, dest)
                 finally:
                     if os.path.exists(tmp):
@@ -454,6 +606,7 @@ class FeedManager:
         self.site_store = site_store or SITE_STORE
         self._lock = threading.RLock()
         self._providers: dict[str, FeedProvider] = {}
+        self._provider_errors: dict[str, str] = {}
         self._specs_sig: dict[str, str] = {}
         self._seen_feeds_gen: int = -1
         self._seen_site_gen: int = -1
@@ -467,16 +620,27 @@ class FeedManager:
 
         if fgen != self._seen_feeds_gen:
             feeds_cfg: dict[str, dict[str, Any]] = cfg["feeds"]
-            # Drop removed feeds
+            # Drop removed feeds and close their HTTP sessions
             for fid in list(self._providers):
                 if fid not in feeds_cfg:
-                    self._providers.pop(fid, None)
+                    old = self._providers.pop(fid, None)
                     self._specs_sig.pop(fid, None)
+                    self._provider_errors.pop(fid, None)
+                    if old is not None:
+                        old.close()
             # Create or replace modified feeds
             for fid, spec in feeds_cfg.items():
                 sig = json.dumps(spec, sort_keys=True, separators=(",", ":"))
                 if self._specs_sig.get(fid) != sig:
-                    self._providers[fid] = instantiate_provider(fid, spec)
+                    old = self._providers.pop(fid, None)
+                    if old is not None:
+                        old.close()
+                    try:
+                        self._providers[fid] = instantiate_provider(fid, spec)
+                        self._provider_errors.pop(fid, None)
+                    except Exception as e:
+                        self._provider_errors[fid] = redact(e)
+                        print(f"[Feeds] failed to initialize {fid}: {redact(e)}")
                     self._specs_sig[fid] = sig
             self._seen_feeds_gen = fgen
 
@@ -494,7 +658,11 @@ class FeedManager:
         """Explicit registration hook for tests or custom embedded providers."""
         with self._lock:
             self._sync_locked()
+            old = self._providers.get(feed_id)
+            if old is not None and old is not provider:
+                old.close()
             self._providers[feed_id] = provider
+            self._provider_errors.pop(feed_id, None)
             self._specs_sig[feed_id] = f"custom:{id(provider)}"
 
     def list_feeds(self) -> dict[str, dict[str, Any]]:
@@ -515,12 +683,13 @@ class FeedManager:
         active_site = site or self.site_store.get()
         prov = self.get_provider(feed_id)
         if prov is None:
+            init_err = self._provider_errors.get(feed_id)
             return Observation(
                 data=None,
                 status=STATUS_ERROR,
                 as_of=None,
                 source=f"missing:{feed_id}",
-                error=f"Feed {feed_id!r} is not configured",
+                error=init_err or f"Feed {feed_id!r} is not configured",
             )
         try:
             return prov.fetch(
@@ -532,7 +701,7 @@ class FeedManager:
                 status=STATUS_ERROR,
                 as_of=None,
                 source=f"error:{feed_id}",
-                error=str(e),
+                error=redact(e),
             )
 
     def fetch_many(
@@ -546,15 +715,35 @@ class FeedManager:
     ) -> dict[str, Observation[Any]]:
         """Demand-driven fetch: queries only the exact feeds needed by a dashboard."""
         active_site = site or self.site_store.get()
+        unique_ids = list(dict.fromkeys(feed_ids))
+        if len(unique_ids) <= 1 or is_mock:
+            return {
+                fid: self.fetch(
+                    fid,
+                    active_site,
+                    is_mock=is_mock,
+                    allow_realtime=allow_realtime,
+                    now=now,
+                )
+                for fid in unique_ids
+            }
         results: dict[str, Observation[Any]] = {}
-        for fid in dict.fromkeys(feed_ids):
-            results[fid] = self.fetch(
-                fid,
-                active_site,
-                is_mock=is_mock,
-                allow_realtime=allow_realtime,
-                now=now,
-            )
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(4, len(unique_ids))
+        ) as pool:
+            futs = {
+                fid: pool.submit(
+                    self.fetch,
+                    fid,
+                    active_site,
+                    is_mock=is_mock,
+                    allow_realtime=allow_realtime,
+                    now=now,
+                )
+                for fid in unique_ids
+            }
+            for fid, fut in futs.items():
+                results[fid] = fut.result()
         return results
 
     def warm_up(self, site: SiteConfig | None = None) -> None:

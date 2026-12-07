@@ -12,7 +12,7 @@ from dashboards import REGISTRY, DashboardRegistry
 from feeds import FEED_MANAGER, FeedManager
 from observations import Observation
 from PIL import Image, ImageDraw
-from site_config import SITE_STORE, SiteConfig
+from site_config import SITE_STORE, SiteConfig, site_now
 
 
 def resolve_view(
@@ -25,7 +25,7 @@ def resolve_view(
     v = (view or "auto").strip().lower()
     if v and v != "auto" and reg.get(v) is not None:
         return v
-    h = datetime.datetime.now().hour if hour is None else hour
+    h = site_now().hour if hour is None else hour
     if 5 <= h < 12:
         return "micromobility"
     if 22 <= h or h < 5:
@@ -56,7 +56,7 @@ def render_dashboard_image(
     reg = registry or REGISTRY
     fm = feed_manager or FEED_MANAGER
     active_site = site or SITE_STORE.get()
-    dt = now or datetime.datetime.now()
+    dt = now or site_now(active_site)
     active_view = resolve_view(view, hour=dt.hour, registry=reg)
     spec = reg.get(active_view)
 

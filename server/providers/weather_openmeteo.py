@@ -9,7 +9,9 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from typing import Any
 
+from logsafe import redact
 from observations import (
     STATUS_ERROR,
     STATUS_OK,
@@ -18,10 +20,10 @@ from observations import (
     Observation,
     WeatherData,
 )
-from site_config import SiteConfig
+from site_config import SiteConfig, site_now
 from version import VERSION
 
-from providers import FeedProvider
+from providers import FeedProvider, read_bounded_bytes
 
 logger = logging.getLogger("providers.weather_openmeteo")
 
@@ -65,14 +67,38 @@ def interpret_wmo_code(code: int) -> tuple[str, str]:
     return WMO_CODE_MAP.get(code, ("Unknown", "CLOUD"))
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_round(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(round(float(val)))
+    except (TypeError, ValueError):
+        return default
+
+
 def build_mock_weather(
-    site: SiteConfig, now: datetime.datetime | None = None
+    site: SiteConfig,
+    now: datetime.datetime | None = None,
+    *,
+    units: str | None = None,
+    location_name: str | None = None,
 ) -> WeatherData:
     """Synthetic weather payload matching the site's region and unit system."""
-    dt = now or datetime.datetime.now()
+    dt = now or site_now(site)
     day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     today_w = dt.weekday()
-    metric = site.units == "metric"
+    eff_units = units or site.units
+    eff_name = location_name or site.display_region
+    metric = eff_units == "metric"
 
     if metric:
         temp, app, hi, lo, wind = 17, 16, 20, 11, 13
@@ -110,8 +136,8 @@ def build_mock_weather(
         wind_speed=wind,
         precip_prob=15,
         forecast=forecasts,
-        location_name=site.display_region,
-        units=site.units,
+        location_name=eff_name,
+        units=eff_units,
     )
 
 
@@ -166,7 +192,12 @@ class OpenMeteoWeatherProvider(FeedProvider):
         ts = now.timestamp() if now is not None else time.time()
         if is_mock:
             return Observation(
-                data=build_mock_weather(site, now=now),
+                data=build_mock_weather(
+                    site,
+                    now=now,
+                    units=self._explicit_units,
+                    location_name=self._explicit_name,
+                ),
                 status=STATUS_OK,
                 as_of=ts,
                 source="open-meteo",
@@ -203,7 +234,10 @@ class OpenMeteoWeatherProvider(FeedProvider):
                 is_live=True,
             )
         except Exception as e:
-            logger.warning("OpenMeteoWeatherProvider[%s] failed: %s", self.feed_id, e)
+            safe_err = redact(e)
+            logger.warning(
+                "OpenMeteoWeatherProvider[%s] failed: %s", self.feed_id, safe_err
+            )
             with self._lock:
                 if (
                     self._cache is not None
@@ -216,7 +250,7 @@ class OpenMeteoWeatherProvider(FeedProvider):
                         as_of=self._cache_time,
                         source="open-meteo",
                         is_live=False,
-                        error=str(e),
+                        error=safe_err,
                     )
             # Honest error: never fabricate Hoboken or mock numbers on failure.
             return Observation(
@@ -225,7 +259,7 @@ class OpenMeteoWeatherProvider(FeedProvider):
                 as_of=None,
                 source="open-meteo",
                 is_live=False,
-                error=str(e),
+                error=safe_err,
             )
 
     def _fetch_live(
@@ -248,49 +282,54 @@ class OpenMeteoWeatherProvider(FeedProvider):
             headers={
                 "User-Agent": f"FolioCast/{VERSION}",
                 "Accept": "application/json",
+                "Accept-Encoding": "gzip",
             },
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
+            raw = json.loads(read_bounded_bytes(resp).decode("utf-8"))
 
-        current = raw.get("current", {})
-        daily = raw.get("daily", {})
+        current = raw.get("current") or {}
+        daily = raw.get("daily") or {}
 
-        cond_text, cond_glyph = interpret_wmo_code(int(current.get("weather_code", 0)))
-        cur_temp = int(round(float(current.get("temperature_2m", 0))))
-        app_temp = int(round(float(current.get("apparent_temperature", cur_temp))))
-        humidity = int(round(float(current.get("relative_humidity_2m", 0))))
-        wind_speed = int(round(float(current.get("wind_speed_10m", 0))))
+        cond_text, cond_glyph = interpret_wmo_code(
+            _safe_int(current.get("weather_code"), 0)
+        )
+        cur_temp = _safe_round(current.get("temperature_2m"), 0)
+        app_temp = _safe_round(current.get("apparent_temperature"), cur_temp)
+        humidity = _safe_round(current.get("relative_humidity_2m"), 0)
+        wind_speed = _safe_round(current.get("wind_speed_10m"), 0)
 
-        times = daily.get("time", [])
-        max_temps = daily.get("temperature_2m_max", [])
-        min_temps = daily.get("temperature_2m_min", [])
-        codes = daily.get("weather_code", [])
-        precips = daily.get("precipitation_probability_max", [])
+        times = daily.get("time") or []
+        max_temps = daily.get("temperature_2m_max") or []
+        min_temps = daily.get("temperature_2m_min") or []
+        codes = daily.get("weather_code") or []
+        precips = daily.get("precipitation_probability_max") or []
 
-        today_max = int(round(max_temps[0])) if max_temps else cur_temp
-        today_min = int(round(min_temps[0])) if min_temps else cur_temp
-        today_precip = int(round(precips[0])) if precips else 0
+        today_max = _safe_round(max_temps[0], cur_temp) if max_temps else cur_temp
+        today_min = _safe_round(min_temps[0], cur_temp) if min_temps else cur_temp
+        today_precip = _safe_round(precips[0], 0) if precips else 0
 
         day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
         forecast_list: list[DailyForecast] = []
-        for i in range(min(5, len(times))):
-            d_str = times[i]
+        for i in range(min(7, len(times))):
+            d_str = str(times[i] or "")
             try:
                 dt = datetime.datetime.strptime(d_str, "%Y-%m-%d")
                 d_name = "Today" if i == 0 else day_names[dt.weekday()]
             except ValueError:
                 d_name = d_str
-            d_cond, d_glyph = interpret_wmo_code(int(codes[i]) if i < len(codes) else 0)
+            d_cond, d_glyph = interpret_wmo_code(
+                _safe_int(codes[i], 0) if i < len(codes) else 0
+            )
             forecast_list.append(
                 DailyForecast(
                     date=d_str,
                     day=d_name,
-                    temp_max=int(round(max_temps[i])) if i < len(max_temps) else 0,
-                    temp_min=int(round(min_temps[i])) if i < len(min_temps) else 0,
+                    temp_max=_safe_round(max_temps[i], 0) if i < len(max_temps) else 0,
+                    temp_min=_safe_round(min_temps[i], 0) if i < len(min_temps) else 0,
                     condition=d_cond,
                     condition_glyph=d_glyph,
-                    precip_prob=int(round(precips[i])) if i < len(precips) else 0,
+                    precip_prob=_safe_round(precips[i], 0) if i < len(precips) else 0,
                 )
             )
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import functools
 import math
 import os
 import re
@@ -41,6 +42,8 @@ class ScaledDraw:
     def _outline(self, w: float | None) -> Any:
         if w is None:
             return None
+        if w <= 0:
+            return 0
         return max(1, int(round(w * self._s)))
 
     def _font(self, font: Any) -> Any:
@@ -54,14 +57,9 @@ class ScaledDraw:
         cached = self._font_cache.get(key)
         if cached is not None:
             return cached
-        try:
-            scaled: Any = ImageFont.truetype(path, max(1, int(round(size * self._s))))
-            try:
-                scaled._foliocast_path = path
-                scaled._foliocast_size = max(1, int(round(size * self._s)))
-            except Exception:
-                pass
-        except Exception:
+        scaled_size = max(1, int(round(size * self._s)))
+        scaled = _load_truetype_font(path, scaled_size)
+        if scaled is None:
             scaled = font
         self._font_cache[key] = scaled
         return scaled
@@ -210,8 +208,20 @@ class ScaledDraw:
         )
 
 
+@functools.lru_cache(maxsize=128)
+def _load_truetype_font(path: str, size: int) -> Any:
+    try:
+        font: Any = ImageFont.truetype(path, size)
+        font._foliocast_path = path
+        font._foliocast_size = size
+        return font
+    except Exception:
+        return None
+
+
+@functools.lru_cache(maxsize=64)
 def get_font(size: int, bold: bool = False) -> Any:
-    """Loads a crisp sans-serif system font, tagging it for ScaledDraw."""
+    """Loads and caches a crisp sans-serif system font, tagging it for ScaledDraw."""
     font_paths = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
         if bold
@@ -229,13 +239,9 @@ def get_font(size: int, bold: bool = False) -> Any:
     ]
     for p in font_paths:
         if os.path.exists(p):
-            try:
-                font: Any = ImageFont.truetype(p, size)
-                font._foliocast_path = p
-                font._foliocast_size = size
+            font = _load_truetype_font(p, size)
+            if font is not None:
                 return font
-            except Exception:
-                continue
     default_font: Any = ImageFont.load_default()
     try:
         default_font._foliocast_path = getattr(default_font, "path", None)
@@ -259,7 +265,9 @@ def parse_minutes(eta_text: str | None) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def format_hero_eta(dep: Departure) -> tuple[str, str]:
+def format_hero_eta(
+    dep: Departure, tz: datetime.tzinfo | None = None
+) -> tuple[str, str]:
     """Formats hero countdown digits and unit ('5', 'MIN'), ('DUE', ''), or ('4:09', 'PM')."""
     mins = dep.minutes if dep.minutes is not None else parse_minutes(dep.eta_text)
     if mins is not None:
@@ -268,7 +276,11 @@ def format_hero_eta(dep: Departure) -> tuple[str, str]:
         if mins < 60:
             return str(mins), "MIN"
         if dep.epoch is not None:
-            dt = datetime.datetime.fromtimestamp(float(dep.epoch))
+            dt = (
+                datetime.datetime.fromtimestamp(float(dep.epoch), tz=tz)
+                if tz is not None
+                else datetime.datetime.fromtimestamp(float(dep.epoch))
+            )
             return dt.strftime("%I:%M").lstrip("0"), dt.strftime("%p")
         h, m = divmod(mins, 60)
         return (f"{h}h {m:02d}m" if m else f"{h}h"), ""
@@ -377,8 +389,10 @@ def draw_header_badge(
 
 def ellipsize_to_width(draw: Any, text: str, font: Any, max_width: int) -> str:
     """Truncates text with a trailing ellipsis so its width fits max_width."""
-    if max_width <= 0 or not text:
+    if not text:
         return text
+    if max_width <= 0:
+        return ""
     if draw.textbbox((0, 0), text, font=font)[2] <= max_width:
         return text
     ellipsis = "…"

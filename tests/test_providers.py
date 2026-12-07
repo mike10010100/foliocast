@@ -4,6 +4,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 import urllib.error
 import zipfile
@@ -394,7 +395,10 @@ class TestGenericGTFSProvider(unittest.TestCase):
                 r.content = vp_bytes
             return r
 
-        with patch.object(prov.session, "get", side_effect=fake_get):
+        with (
+            patch.object(prov.session, "get", side_effect=fake_get),
+            patch.object(prov._static_session, "get", side_effect=fake_get),
+        ):
             prov.rebuild_index(["S1"])
             obs = prov.fetch(
                 self.site, is_mock=False, allow_realtime=True, now=now_late
@@ -450,7 +454,7 @@ class TestGenericGTFSProvider(unittest.TestCase):
             "_download_rt_bytes",
             side_effect=[feed_arr.SerializeToString(), b"not-protobuf"],
         ):
-            prov._realtime_at = 0.0
+            prov.invalidate()
             rt_map, occ_map = prov._fetch_realtime(["S1"], {"T2"})
             self.assertIn("T2", rt_map)
             self.assertIn("S1", rt_map["T2"])
@@ -652,10 +656,18 @@ class TestGenericGTFSProvider(unittest.TestCase):
         )
 
         # Transient RT failure serves previous RT snapshot as STATUS_STALE
-        prov_mta._realtime_at = 0.0
+        prov_mta._realtime_at = time.time() - 60
+        prov_mta._rt_last_fail = 0.0
         with patch.object(prov_mta.session, "get", side_effect=RuntimeError("rt down")):
             obs_stale = prov_mta.fetch(self.site, is_mock=False, now=now)
         self.assertEqual(obs_stale.status, observations.STATUS_STALE)
+
+        # Expired RT cache (> RT_STALE_MAX_AGE) drops stale ghost predictions -> STATUS_ERROR
+        prov_mta._realtime_at = time.time() - 900
+        prov_mta._rt_last_fail = 0.0
+        with patch.object(prov_mta.session, "get", side_effect=RuntimeError("rt down")):
+            obs_expired = prov_mta.fetch(self.site, is_mock=False, now=now)
+        self.assertEqual(obs_expired.status, observations.STATUS_ERROR)
 
         # Cold RT failure returns STATUS_ERROR; unconfigured feed returns STATUS_ERROR
         prov_cold = GenericGTFSProvider(
@@ -1159,8 +1171,11 @@ class TestNJTBusAndRailExamples(unittest.TestCase):
         gtfs_rt_r = MagicMock()
         gtfs_rt_r.raise_for_status.return_value = None
         gtfs_rt_r.content = b""
-        with patch.object(
-            prov_explicit._gtfs.session, "post", side_effect=[gtfs_tok, gtfs_zip_r]
+        with (
+            patch.object(prov_explicit._gtfs.session, "post", return_value=gtfs_tok),
+            patch.object(
+                prov_explicit._gtfs._static_session, "get", return_value=gtfs_zip_r
+            ),
         ):
             self.assertEqual(prov_explicit._gtfs._get_token(), "gtfs-tok")
             self.assertTrue(len(prov_explicit._gtfs._download_static_zip()) > 0)
@@ -1211,12 +1226,13 @@ class TestNJTBusAndRailExamples(unittest.TestCase):
         with patch.object(prov_explicit._gtfs, "warm_up"):
             prov_explicit.warm_up(self.site)
 
-        # Cache hit then honest STATUS_ERROR after TTL expiry when all upstreams fail
+        # Cache hit then STATUS_STALE within MAX_STALE_SECS, then honest STATUS_ERROR once expired
         self.assertEqual(
             prov_dv.fetch(self.site, is_mock=False, now=now).status,
             observations.STATUS_OK,
         )
         prov_dv._cache_at -= 120
+        prov_dv._last_ok_at -= 120
         with patch.object(
             prov_dv._gtfs,
             "fetch",
@@ -1227,8 +1243,12 @@ class TestNJTBusAndRailExamples(unittest.TestCase):
             with patch.object(
                 prov_dv.session, "post", side_effect=RuntimeError("all down")
             ):
+                obs_stale_dv = prov_dv.fetch(self.site, is_mock=False, now=now)
+                self.assertEqual(obs_stale_dv.status, observations.STATUS_STALE)
+                prov_dv._last_ok_at -= 700
                 obs_err_dv = prov_dv.fetch(self.site, is_mock=False, now=now)
         self.assertEqual(obs_err_dv.status, observations.STATUS_ERROR)
+        self.assertIsNone(obs_err_dv.data)
 
         prov.invalidate()
         with patch.object(prov.session, "post", side_effect=RuntimeError("gql down")):
@@ -1337,13 +1357,18 @@ class TestNJTBusAndRailExamples(unittest.TestCase):
             observations.STATUS_OK,
         )
         prov_live._cache_at -= 120
+        prov_live._last_ok_at -= 120
         with patch.object(
             prov_live.session, "post", side_effect=RuntimeError("rail down")
         ):
             self.assertEqual(
                 prov_live.fetch(self.site, is_mock=False, now=now).status,
-                observations.STATUS_ERROR,
+                observations.STATUS_STALE,
             )
+            prov_live._last_ok_at -= 700
+            obs_rail_err = prov_live.fetch(self.site, is_mock=False, now=now)
+            self.assertEqual(obs_rail_err.status, observations.STATUS_ERROR)
+            self.assertIsNone(obs_rail_err.data)
         # RAILDATA null ITEMS raises and falls back to GraphQL
         null_items = MagicMock()
         null_items.raise_for_status.return_value = None
@@ -1560,6 +1585,310 @@ class TestPATHRailProvider(unittest.TestCase):
             prov_bad.fetch(self.site, is_mock=False, now=now).status,
             observations.STATUS_ERROR,
         )
+
+    def test_pr2_provider_resilience_regressions(self):
+        import gzip as _gzip
+
+        now = datetime(2026, 10, 12, 23, 45, tzinfo=NY_TZ)
+
+        # 1. estimate_departure_epoch backward midnight rollback (00:05 with 23:55 -> -10m)
+        just_after_midnight = datetime(2026, 10, 13, 0, 5, tzinfo=NY_TZ)
+        ep_back = estimate_departure_epoch(
+            "", "11:55 PM", now=just_after_midnight.timestamp(), tz=NY_TZ
+        )
+        self.assertIsNotNone(ep_back)
+        assert ep_back is not None
+        self.assertAlmostEqual(
+            ep_back - just_after_midnight.timestamp(), -600.0, delta=5.0
+        )
+
+        # 2. GTFS route_id vs route_short_name, CANCELED/SKIPPED RT, and midnight tomorrow lookahead
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr(
+                "calendar.txt",
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                "WK,1,1,1,1,1,1,1,20260101,20271231\n",
+            )
+            z.writestr(
+                "stops.txt",
+                "stop_id,stop_name,stop_lat,stop_lon\n70067,Harvard,42.3733,-71.1189\n",
+            )
+            z.writestr(
+                "routes.txt",
+                "route_id,route_short_name,route_long_name\nRed,,Red Line\n",
+            )
+            z.writestr(
+                "trips.txt",
+                "route_id,service_id,trip_id,trip_headsign,direction_id\n"
+                "Red,WK,T_CANC,Alewife,1\n"
+                "Red,WK,T_SKIP,Alewife,1\n"
+                "Red,WK,T_NEXTDAY,Alewife,1\n"
+                "Red,WK,T_UNUSED,Braintree,0\n",
+            )
+            z.writestr(
+                "stop_times.txt",
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+                "T_CANC,23:50:00,23:50:00,70067,1\n"
+                "T_SKIP,23:55:00,23:55:00,70067,1\n"
+                "T_NEXTDAY,00:10:00,00:10:00,70067,1\n",
+            )
+        with tempfile.TemporaryDirectory() as td:
+            prov_mbta = GenericGTFSProvider(
+                feed_id="mbta_test",
+                agency="MBTA",
+                mode="subway",
+                static_url="https://mbta.example/gtfs.zip",
+                trip_updates_url="https://mbta.example/tu.pb",
+                routes=["Red"],
+                stops=[{"id": "70067", "name": "Harvard"}],
+                cache_dir=td,
+                tz=NY_TZ,
+            )
+            idx = prov_mbta.build_index(buf.getvalue(), ["70067"])
+            self.assertNotIn("T_UNUSED", idx["trips"])
+            self.assertEqual(idx["trips"]["T_NEXTDAY"]["route_id"], "Red")
+            self.assertEqual(idx["trips"]["T_NEXTDAY"]["route"], "Red Line")
+
+            # Build GTFS-RT canceling T_CANC and skipping 70067 on T_SKIP
+            from google.transit import gtfs_realtime_pb2
+
+            feed = gtfs_realtime_pb2.FeedMessage()
+            feed.header.gtfs_realtime_version = "2.0"
+            e1 = feed.entity.add()
+            e1.id = "1"
+            e1.trip_update.trip.trip_id = "T_CANC"
+            e1.trip_update.trip.schedule_relationship = 3  # CANCELED
+            e2 = feed.entity.add()
+            e2.id = "2"
+            e2.trip_update.trip.trip_id = "T_SKIP"
+            stu = e2.trip_update.stop_time_update.add()
+            stu.stop_id = "70067"
+            stu.schedule_relationship = 1  # SKIPPED
+
+            rt_resp = MagicMock()
+            rt_resp.raise_for_status.return_value = None
+            rt_resp.content = feed.SerializeToString()
+            prov_mbta._index = idx
+            with patch.object(prov_mbta.session, "get", return_value=rt_resp):
+                obs_mbta = prov_mbta.fetch(self.site, now=now)
+            self.assertEqual(obs_mbta.status, observations.STATUS_OK)
+            deps = obs_mbta.data.stops[0].departures
+            # Both T_CANC and T_SKIP omitted; tomorrow's 00:10 T_NEXTDAY included!
+            self.assertEqual(len(deps), 1)
+            self.assertEqual(deps[0].minutes, 25)
+            prov_mbta.close()
+
+        # 3. NJT Rail: no sec_late double-count on relative status, bad SEC_LATE, departed filter
+        now_rail = datetime(2026, 10, 12, 8, 0, tzinfo=NY_TZ).timestamp()
+        dep_rel = _normalize_rail_item(
+            {
+                "LINEABBREVIATION": "M&E",
+                "DESTINATION": "Dover",
+                "SCHED_DEP_DATE": "08:00 AM",
+                "STATUS": "DELAYED 10 MIN",
+                "SEC_LATE": "600",
+            },
+            "HB",
+            now_rail,
+        )
+        assert dep_rel is not None
+        self.assertEqual(dep_rel.minutes, 10)  # NOT 20!
+
+        dep_bad_sec = _normalize_rail_item(
+            {
+                "LINEABBREVIATION": "M&E",
+                "DESTINATION": "Dover",
+                "SCHED_DEP_DATE": "08:15 AM",
+                "STATUS": "On Time",
+                "SEC_LATE": "N/A",
+            },
+            "HB",
+            now_rail,
+        )
+        assert dep_bad_sec is not None
+        self.assertEqual(dep_bad_sec.minutes, 15)
+
+        dep_past = _normalize_rail_item(
+            {
+                "LINEABBREVIATION": "M&E",
+                "DESTINATION": "Dover",
+                "SCHED_DEP_DATE": "07:50 AM",
+                "STATUS": "Departed",
+            },
+            "HB",
+            now_rail,
+        )
+        self.assertIsNone(dep_past)
+
+        # 4. NJT Bus: allow_realtime=False skips live DV/GraphQL fallback; 401 token refresh retries
+        prov_bus = NJTransitBusProvider(username="u", password="p")
+        with patch.object(prov_bus.session, "post") as mock_post:
+            with patch.object(
+                prov_bus._gtfs,
+                "fetch",
+                return_value=observations.Observation(
+                    data=None, status=observations.STATUS_ERROR
+                ),
+            ):
+                obs_noreal = prov_bus.fetch(self.site, allow_realtime=False, now=now)
+            self.assertEqual(obs_noreal.status, observations.STATUS_EMPTY)
+            mock_post.assert_not_called()
+
+        tok1 = MagicMock(status_code=200)
+        tok1.json.return_value = {"Authenticated": "True", "UserToken": "tok-old"}
+        unauth = MagicMock(status_code=401)
+        tok2 = MagicMock(status_code=200)
+        tok2.json.return_value = {"Authenticated": "True", "UserToken": "tok-new"}
+        ok_dv = MagicMock(status_code=200)
+        ok_dv.json.return_value = {"DVTrip": []}
+        with patch.object(
+            prov_bus.session, "post", side_effect=[tok1, unauth, tok2, ok_dv]
+        ):
+            self.assertEqual(prov_bus._fetch_busdv("20512"), [])
+        prov_bus.close()
+
+        # 5. GBFS: hyphenated e-bike, null num_bikes_available, mock skips HTTP, source_url check
+        with tempfile.TemporaryDirectory() as td:
+            gbfs_p = GenericGBFSProvider(
+                feed_id="publibike",
+                network="PubliBike",
+                gbfs_url="https://publibike.example/gbfs.json",
+                cache_dir=td,
+            )
+            eb, cl, tot, dk = gbfs_p._parse_station_counts(
+                {
+                    "num_bikes_available": None,
+                    "num_vehicles_available": 7,
+                    "vehicle_types_available": [
+                        {"vehicle_type_id": "E-Bike", "count": 4},
+                        {"vehicle_type_id": "Bike", "count": 3},
+                    ],
+                    "num_docks_available": 5,
+                }
+            )
+            self.assertEqual((eb, cl, tot, dk), (4, 3, 7, 5))
+
+            with patch("urllib.request.urlopen") as mock_open:
+                obs_m = gbfs_p.fetch(self.site, is_mock=True)
+            self.assertEqual(obs_m.status, observations.STATUS_OK)
+            mock_open.assert_not_called()
+
+            # Write cache with a different source_url -> must not be reused
+            with open(gbfs_p._catalog_cache_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "source_url": "https://other-network.example/gbfs.json",
+                        "stations": [
+                            {
+                                "station_id": "1",
+                                "name": "Old",
+                                "lat": 40.737,
+                                "lon": -74.03,
+                            }
+                        ],
+                    },
+                    f,
+                )
+            self.assertIsNone(
+                gbfs_p._read_station_file(
+                    gbfs_p._catalog_cache_path, expected_source=gbfs_p._source_key()
+                )
+            )
+
+        # 6. PATH: out-of-bounds site with auto station returns STATUS_EMPTY; mock has is_live=False
+        zurich_site = site_config.SiteConfig(
+            name="Zurich HB",
+            city="Zurich",
+            country="CH",
+            latitude=47.3779,
+            longitude=8.5402,
+            units="metric",
+            timezone="Europe/Zurich",
+        )
+        path_auto = PATHRailProvider(station="")
+        obs_oob = path_auto.fetch(zurich_site, is_mock=False)
+        self.assertEqual(obs_oob.status, observations.STATUS_EMPTY)
+        self.assertEqual(obs_oob.data.stops, ())
+        obs_path_mock = path_auto.fetch(self.site, is_mock=True)
+        self.assertFalse(obs_path_mock.is_live)
+
+        # 7. Open-Meteo: JSON null values handled cleanly + mock honors explicit units/name
+        wx_p = OpenMeteoWeatherProvider(units="metric", location_name="Alpine Base")
+        wx_mock = wx_p.fetch(self.site, is_mock=True)
+        self.assertEqual(wx_mock.data.units, "metric")
+        self.assertEqual(wx_mock.data.location_name, "Alpine Base")
+
+        null_payload = {
+            "current": {
+                "temperature_2m": 15.2,
+                "apparent_temperature": None,
+                "relative_humidity_2m": None,
+                "weather_code": None,
+                "wind_speed_10m": 8.4,
+            },
+            "daily": {
+                "time": ["2026-10-12", "2026-10-13"],
+                "weather_code": [None, 2],
+                "temperature_2m_max": [18.0, None],
+                "temperature_2m_min": [None, 10.0],
+                "precipitation_probability_max": [None, 40],
+            },
+        }
+        with patch("urllib.request.urlopen", return_value=_FakeURLResp(null_payload)):
+            obs_null = wx_p.fetch(self.site, is_mock=False)
+        self.assertEqual(obs_null.status, observations.STATUS_OK)
+        self.assertEqual(obs_null.data.precip_prob, 0)
+        self.assertEqual(obs_null.data.apparent_temp, 15)
+
+        # 8. HttpJson: ${ENV_VAR} interpolation in URL + gzip decompression + bounded read
+        class _GzipResp:
+            headers = {"Content-Encoding": "gzip"}
+
+            def __init__(self, payload: bytes) -> None:
+                self._raw = _gzip.compress(payload)
+
+            def read(self, n: int = -1) -> bytes:
+                return self._raw if n < 0 else self._raw[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return None
+
+        hp = HttpJsonFeedProvider(
+            feed_id="ha",
+            url="https://api.example/status?api_key=${TEST_HA_KEY}",
+            fields={"temp": "state.temp"},
+        )
+        seen_req = []
+
+        def fake_urlopen(req, timeout=5):
+            seen_req.append(req.full_url)
+            return _GzipResp(b'{"state":{"temp":21}}')
+
+        with (
+            patch.dict("os.environ", {"TEST_HA_KEY": "mysecret99"}, clear=False),
+            patch("urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            obs_hp = hp.fetch(self.site)
+        self.assertEqual(obs_hp.status, observations.STATUS_OK)
+        self.assertEqual(obs_hp.data["temp"], 21)
+        self.assertIn("mysecret99", seen_req[0])
+
+        # Error messages redact query secrets
+        hp.invalidate()
+        with (
+            patch.dict("os.environ", {"TEST_HA_KEY": "mysecret99"}, clear=False),
+            patch(
+                "urllib.request.urlopen",
+                side_effect=RuntimeError("boom api_key=mysecret99"),
+            ),
+        ):
+            obs_hp_err = hp.fetch(self.site)
+        self.assertEqual(obs_hp_err.status, observations.STATUS_ERROR)
+        self.assertNotIn("mysecret99", obs_hp_err.error)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from paths import resolve_cache_dir, resolve_schedule_config_path
+from site_config import site_now
 
 CONFIG_VERSION = 2
 POLICY_VERSION = 2
@@ -633,7 +634,7 @@ def resolve(
     dt: datetime | None = None,
     interactive: bool = False,
 ) -> ResolvedState:
-    dt = dt or datetime.now()
+    dt = dt or site_now()
     name, matched_window = _match(cfg, dt)
     phase = cfg.phases[name]
     until = next_transition(cfg, dt)
@@ -830,6 +831,8 @@ class ConfigStore:
         with self._lock:
             cfg = self.get()
             if force_phase is not None:
+                if not isinstance(force_phase, str):
+                    raise ConfigError("force_phase: expected a string")
                 clean = force_phase.strip().lower()
                 if clean in ("auto", "none", "clear", ""):
                     clean = ""
@@ -850,43 +853,47 @@ class ConfigStore:
     def save_config(
         self, data: dict[str, Any], target_path: str | None = None
     ) -> tuple[ScheduleConfig, list[str]]:
-        new_cfg = parse_config(data)
-        raw = json.dumps(new_cfg.to_dict(), indent=2).encode("utf-8") + b"\n"
-        target = target_path or self.path
-        written = target
-
-        def _atomic(dest: str) -> None:
-            os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
-            tmp = f"{dest}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-            try:
-                with open(tmp, "wb") as f:
-                    f.write(raw)
-                    f.flush()
-                os.replace(tmp, dest)
-            finally:
-                if os.path.exists(tmp):
-                    try:
-                        os.remove(tmp)
-                    except OSError:
-                        pass
-
-        try:
-            _atomic(target)
-        except OSError as err:
-            fallback = os.path.join(resolve_cache_dir(), "schedule.json")
-            if os.path.abspath(fallback) == os.path.abspath(target):
-                raise ConfigError(
-                    f"failed to write schedule to {target}: {err}"
-                ) from err
-            try:
-                _atomic(fallback)
-                written = fallback
-            except OSError as ferr:
-                raise ConfigError(
-                    f"failed to write schedule to {target} ({err}) and {fallback} ({ferr})"
-                ) from ferr
-
         with self._lock:
+            new_cfg = parse_config(data)
+            raw = json.dumps(new_cfg.to_dict(), indent=2).encode("utf-8") + b"\n"
+            target = target_path or self.path
+            written = target
+
+            def _atomic(dest: str) -> None:
+                os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+                tmp = f"{dest}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+                try:
+                    with open(tmp, "wb") as f:
+                        f.write(raw)
+                        f.flush()
+                        try:
+                            os.fsync(f.fileno())
+                        except OSError:
+                            pass
+                    os.replace(tmp, dest)
+                finally:
+                    if os.path.exists(tmp):
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
+
+            try:
+                _atomic(target)
+            except OSError as err:
+                fallback = os.path.join(resolve_cache_dir(), "schedule.json")
+                if os.path.abspath(fallback) == os.path.abspath(target):
+                    raise ConfigError(
+                        f"failed to write schedule to {target}: {err}"
+                    ) from err
+                try:
+                    _atomic(fallback)
+                    written = fallback
+                except OSError as ferr:
+                    raise ConfigError(
+                        f"failed to write schedule to {target} ({err}) and {fallback} ({ferr})"
+                    ) from ferr
+
             self.path = written
             self.source = written
             self.error = ""
@@ -923,7 +930,7 @@ def get_policy_header(
 
 
 def get_schedule_report(dt: datetime | None = None) -> dict[str, Any]:
-    now = dt or datetime.now()
+    now = dt or site_now()
     cfg = STORE.get()
     st = resolve(cfg, now)
     upcoming = upcoming_transitions(cfg, now, timedelta(hours=24))
@@ -931,6 +938,10 @@ def get_schedule_report(dt: datetime | None = None) -> dict[str, Any]:
         "source": STORE.source,
         "error": STORE.error,
         "now": now.isoformat(timespec="seconds"),
+        "overrides": {
+            "force_phase": cfg.force_phase,
+            "force_fast_poll": cfg.force_fast_poll,
+        },
         "current": {
             "phase": st.phase,
             "poll_interval": st.poll_interval,

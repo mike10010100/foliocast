@@ -585,6 +585,109 @@ class TestServerHTTPV2(IsolatedConfigMixin, unittest.TestCase):
         registered[_sig.SIGTERM](_sig.SIGTERM, None)
         self.assertTrue(called.wait(timeout=2.0))
 
+    def test_pr2_http_hardening_head_auth_redaction_and_validation(self):
+        # 1. Unauthenticated POST MUST NOT register spoofed client_ids
+        st_unauth, _, _ = http_request(
+            "POST",
+            self.port,
+            "/stop",
+            headers={"X-FolioCast-Client-ID": "spoofed-attacker"},
+            body=b"{}",
+        )
+        self.assertEqual(st_unauth, 403)
+        self.assertIsNone(get_device_registry().get_device("spoofed-attacker"))
+
+        # 2. HEAD /dashboard.png MUST NOT pop queued action/diag
+        http_request(
+            "POST",
+            self.port,
+            "/action",
+            headers=self._auth_hdrs(),
+            body=b'{"action":"restart","client_id":"head-kindle"}',
+        )
+        http_request(
+            "POST",
+            self.port,
+            "/diag/request",
+            headers=self._auth_hdrs(),
+            body=b'{"level":"quick","client_id":"head-kindle"}',
+        )
+        st_head, hdrs_head, _ = http_request(
+            "HEAD",
+            self.port,
+            "/dashboard.png?mock=1",
+            headers={"X-FolioCast-Client-ID": "head-kindle"},
+        )
+        self.assertEqual(st_head, 200)
+        self.assertNotIn("X-FolioCast-Action", hdrs_head)
+        self.assertEqual(
+            get_device_registry().get_pending_action("head-kindle"), "restart"
+        )
+
+        # 3. POST /log redacts secrets and strips ANSI escapes before storing
+        st_log, _, _ = http_request(
+            "POST",
+            self.port,
+            "/log",
+            headers={"X-FolioCast-Client-ID": "head-kindle"},
+            body=b"\x1b[31merr token=secret123 Bearer abcdef123\x1b[0m\n",
+        )
+        self.assertEqual(st_log, 200)
+        rec = get_device_registry().get_device("head-kindle")
+        assert rec is not None
+        joined = "\n".join(rec.recent_logs)
+        self.assertNotIn("secret123", joined)
+        self.assertNotIn("abcdef123", joined)
+        self.assertNotIn("\x1b", joined)
+
+        # 4. POST /diag rejects boolean/out-of-range battery; GET /dashboard.png rejects Unicode digit batt
+        st_diag, _, _ = http_request(
+            "POST",
+            self.port,
+            "/diag",
+            headers={
+                "Content-Type": "application/json",
+                "X-FolioCast-Client-ID": "diag-bool",
+            },
+            body=b'{"battery":true,"charging":false}',
+        )
+        self.assertEqual(st_diag, 200)
+        self.assertIsNone(get_device_registry().get_device("diag-bool").battery)
+
+        st_uni, _, _ = http_get(
+            self.port, "/dashboard.png?mock=1&batt=%C2%B2"
+        )  # U+00B2 superscript 2
+        self.assertEqual(st_uni, 200)
+
+        # 5. POST /schedule non-string force_phase -> 400; GET /schedule exposes overrides
+        st_bad_sched, _, _ = http_request(
+            "POST",
+            self.port,
+            "/schedule",
+            headers=self._auth_hdrs(),
+            body=b'{"force_phase":123}',
+        )
+        self.assertEqual(st_bad_sched, 400)
+        st_sched, _, body_sched = http_get(
+            self.port, "/schedule", headers=self._auth_hdrs()
+        )
+        self.assertEqual(st_sched, 200)
+        self.assertIn("overrides", json.loads(body_sched))
+
+        # 6. DELETE /api/feeds/<id> returns 500 on FeedStorageError
+        with patch.object(
+            server.FEED_STORE,
+            "delete_feed",
+            side_effect=server.FeedStorageError("disk full"),
+        ):
+            st_del500, _, _ = http_request(
+                "DELETE",
+                self.port,
+                "/api/feeds/weather",
+                headers=self._auth_hdrs(),
+            )
+            self.assertEqual(st_del500, 500)
+
 
 if __name__ == "__main__":
     unittest.main()

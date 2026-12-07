@@ -12,6 +12,7 @@ import threading
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -428,6 +429,21 @@ SITE_STORE = SiteConfigStore()
 
 def get_site_config() -> SiteConfig:
     return SITE_STORE.get()
+
+
+def site_timezone(site: Optional[SiteConfig] = None) -> ZoneInfo | None:
+    """Returns ZoneInfo for the active site's configured IANA timezone."""
+    cfg = site or SITE_STORE.get()
+    try:
+        return ZoneInfo(cfg.timezone)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return None
+
+
+def site_now(site: Optional[SiteConfig] = None) -> datetime:
+    """Returns the current timezone-aware datetime in the site's configured timezone."""
+    tz = site_timezone(site)
+    return datetime.now(tz) if tz is not None else datetime.now()
 
 
 def save_site_config(
