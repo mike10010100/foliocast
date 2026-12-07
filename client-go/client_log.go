@@ -12,6 +12,16 @@ import (
 
 var logFlushTimeout = 1500 * time.Millisecond
 
+const maxBufferedLogs = 32
+
+func appendLogRetry(buf []string, msg string) []string {
+	if len(buf) >= maxBufferedLogs {
+		copy(buf, buf[len(buf)-maxBufferedLogs+1:])
+		buf = buf[:maxBufferedLogs-1]
+	}
+	return append(buf, msg)
+}
+
 func (tc *TrackerClient) logRemote(msg string) {
 	select {
 	case tc.logCh <- msg:
@@ -19,15 +29,28 @@ func (tc *TrackerClient) logRemote(msg string) {
 	}
 }
 
-func (tc *TrackerClient) drainPendingLogs(ctx context.Context) {
+func (tc *TrackerClient) collectQueuedLogs(buf []string) []string {
 	for {
 		select {
 		case msg := <-tc.logCh:
-			tc.postLog(ctx, msg)
+			buf = appendLogRetry(buf, msg)
 		default:
-			return
+			return buf
 		}
 	}
+}
+
+// flushLogBuf delivers buffered log messages in FIFO order. On the first
+// failed send (e.g. Wi-Fi still associating or server momentarily unreachable)
+// it stops immediately and returns the remaining unsent slice so ordering is
+// preserved without burning timeouts across every queued entry.
+func (tc *TrackerClient) flushLogBuf(ctx context.Context, buf []string) []string {
+	for i, msg := range buf {
+		if !tc.postLog(ctx, msg) {
+			return buf[i:]
+		}
+	}
+	return nil
 }
 
 func (tc *TrackerClient) startLogSender(ctx context.Context) {
@@ -37,18 +60,22 @@ func (tc *TrackerClient) startLogSender(ctx context.Context) {
 		go func() {
 			defer tc.wg.Done()
 			defer tc.logRunning.Store(false)
+			var retryBuf []string
 			for {
 				select {
 				case <-ctx.Done():
 					flushCtx, cancel := context.WithTimeout(context.Background(), logFlushTimeout)
-					tc.drainPendingLogs(flushCtx)
+					retryBuf = tc.collectQueuedLogs(retryBuf)
+					tc.flushLogBuf(flushCtx, retryBuf)
 					cancel()
 					return
 				case done := <-tc.logFlushCh:
-					tc.drainPendingLogs(ctx)
+					retryBuf = tc.collectQueuedLogs(retryBuf)
+					retryBuf = tc.flushLogBuf(ctx, retryBuf)
 					close(done)
 				case msg := <-tc.logCh:
-					tc.postLog(ctx, msg)
+					retryBuf = appendLogRetry(retryBuf, msg)
+					retryBuf = tc.flushLogBuf(ctx, retryBuf)
 				}
 			}
 		}()
@@ -95,8 +122,8 @@ func (tc *TrackerClient) waitPendingDiagnostics(ctx context.Context) bool {
 	}
 }
 
-func (tc *TrackerClient) postLog(ctx context.Context, msg string) {
-	tc.postText(ctx, "/log", msg)
+func (tc *TrackerClient) postLog(ctx context.Context, msg string) bool {
+	return tc.postText(ctx, "/log", msg)
 }
 
 const (
@@ -170,15 +197,15 @@ func (tc *TrackerClient) postDiagnostics(ctx context.Context, active bool) {
 	}()
 }
 
-func (tc *TrackerClient) postText(ctx context.Context, path, msg string) {
-	tc.postPayload(ctx, path, "text/plain", []byte(msg))
+func (tc *TrackerClient) postText(ctx context.Context, path, msg string) bool {
+	return tc.postPayload(ctx, path, "text/plain", []byte(msg))
 }
 
-func (tc *TrackerClient) postPayload(ctx context.Context, path, contentType string, body []byte) {
+func (tc *TrackerClient) postPayload(ctx context.Context, path, contentType string, body []byte) bool {
 	server := tc.getServerURL()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server+path, bytes.NewReader(body))
 	if err != nil {
-		return
+		return false
 	}
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("X-FolioCast-Client-ID", tc.getClientID())
@@ -188,10 +215,12 @@ func (tc *TrackerClient) postPayload(ctx context.Context, path, contentType stri
 	}
 	req.Header.Set("X-FolioCast-Mode", strings.TrimSpace(currentModeName()))
 	resp, err := tc.client.Do(req)
-	if err == nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
+	if err != nil {
+		return false
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	return resp.StatusCode < http.StatusInternalServerError
 }
 
 func (tc *TrackerClient) handleNetworkError(ctx context.Context) {

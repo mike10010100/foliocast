@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1445,5 +1446,105 @@ func TestPR1DefensiveBranches_Coverage(t *testing.T) {
 	case <-exitCh:
 	case <-time.After(time.Second):
 		t.Error("timed out waiting for restart fallback exit")
+	}
+}
+
+func TestSleepLoop_DefersWakeLogUntilAfterWaitForNetwork(t *testing.T) {
+	patchRuntime(t)
+
+	var mu sync.Mutex
+	var netChecks int
+	var netReady bool
+	var wokeLogsWhileDown int
+	var wokeLogsWhileUp int
+
+	png := []byte{0x89, 0x50, 0x4E, 0x47}
+	var dashHits int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/log" {
+			b, _ := io.ReadAll(r.Body)
+			msg := string(b)
+			if strings.Contains(msg, "Sleep mode: woke after") {
+				mu.Lock()
+				if netReady {
+					wokeLogsWhileUp++
+				} else {
+					wokeLogsWhileDown++
+				}
+				mu.Unlock()
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if atomic.AddInt32(&dashHits, 1) >= 2 {
+			cancel()
+		}
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Policy", "v=2;phase=offpeak;suspend=1;session=90;fast=600;hold=2700;sl=8,12")
+		w.Header().Set("X-FolioCast-Presentation", "idle")
+		w.WriteHeader(http.StatusOK)
+		w.Write(png)
+	}))
+	defer srv.Close()
+
+	GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 89} }
+	osCreate = tempFileCreate(t)
+	osReadFile = func(string) ([]byte, error) { return nil, os.ErrNotExist }
+	osWriteFile = func(path string, data []byte, perm os.FileMode) error {
+		if path == powerStatePath && string(data) == "mem" {
+			mu.Lock()
+			netReady = false
+			mu.Unlock()
+		}
+		return nil
+	}
+	origSettle := suspendSettleDelay
+	suspendSettleDelay = 0
+	defer func() { suspendSettleDelay = origSettle }()
+	origAttempts := networkWaitAttempts
+	origInterval := networkWaitInterval
+	networkWaitAttempts = 3
+	networkWaitInterval = time.Millisecond
+	defer func() {
+		networkWaitAttempts = origAttempts
+		networkWaitInterval = origInterval
+	}()
+	checkNetworkFn = func(context.Context) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		netChecks++
+		netReady = true
+		return true
+	}
+	origExec := execCommand
+	execCommand = func(name string, arg ...string) *exec.Cmd { return origExec("true") }
+	defer func() { execCommand = origExec }()
+	origCtx := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		return origCtx(ctx, "true")
+	}
+	defer func() { execCommandContext = origCtx }()
+
+	tc := NewTrackerClient(srv.URL, "auto")
+	tc.startLogSender(ctx)
+	tc.runSleepLoop(ctx, cancel, true)
+	tc.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if wokeLogsWhileDown != 0 {
+		t.Errorf("expected 0 wake logs sent before waitForNetwork, got %d", wokeLogsWhileDown)
+	}
+	if wokeLogsWhileUp == 0 {
+		t.Errorf("expected wake log delivered after waitForNetwork, got 0 (netChecks=%d)", netChecks)
+	}
+
+	// Verify waitForNetwork exhausts networkWaitAttempts cleanly when offline.
+	checkNetworkFn = func(context.Context) bool { return false }
+	if !tc.waitForNetwork(context.Background()) {
+		t.Error("expected waitForNetwork to return true (bounded timeout, non-cancelled ctx)")
 	}
 }

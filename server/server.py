@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import signal
+import sys
 import threading
 import time
 import urllib.parse
@@ -1314,6 +1315,20 @@ class FolioCastHTTPServer(ThreadingHTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(
+            exc,
+            (
+                ConnectionResetError,
+                BrokenPipeError,
+                ConnectionAbortedError,
+                TimeoutError,
+            ),
+        ):
+            return
+        super().handle_error(request, client_address)
 
 
 def _install_shutdown_signals(httpd: ThreadingHTTPServer) -> None:
