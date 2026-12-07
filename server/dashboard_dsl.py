@@ -42,7 +42,7 @@ from observations import (
     WeatherData,
 )
 from providers.http_json import resolve_field_path
-from site_config import SiteConfig, default_site_config
+from site_config import SiteConfig, default_site_config, site_timezone
 from weather_icons import draw_weather_icon
 
 
@@ -261,11 +261,15 @@ class VStack(LayoutNode):
         if not self.children:
             return
         r = self.get_inner_rect(rect)
+        if r.w <= 0 or r.h <= 0:
+            return
         sizes = _allocate_axis(self.children, r.h, self.gap, "y")
         curr_y = r.y0
         for child, child_h in zip(self.children, sizes):
-            child_rect = Rect(r.x0, curr_y, r.x1, min(r.y1, curr_y + child_h))
-            child.layout_and_render(draw, child_rect, ctx)
+            y1 = min(r.y1, curr_y + child_h)
+            if y1 > curr_y:
+                child_rect = Rect(r.x0, curr_y, r.x1, y1)
+                child.layout_and_render(draw, child_rect, ctx)
             curr_y += child_h + self.gap
 
 
@@ -307,11 +311,15 @@ class HStack(LayoutNode):
         if not self.children:
             return
         r = self.get_inner_rect(rect)
+        if r.w <= 0 or r.h <= 0:
+            return
         sizes = _allocate_axis(self.children, r.w, self.gap, "x")
         curr_x = r.x0
         for child, child_w in zip(self.children, sizes):
-            child_rect = Rect(curr_x, r.y0, min(r.x1, curr_x + child_w), r.y1)
-            child.layout_and_render(draw, child_rect, ctx)
+            x1 = min(r.x1, curr_x + child_w)
+            if x1 > curr_x:
+                child_rect = Rect(curr_x, r.y0, x1, r.y1)
+                child.layout_and_render(draw, child_rect, ctx)
             curr_x += child_w + self.gap
 
 
@@ -459,10 +467,14 @@ def _clean_headsign(route: str, headsign: str) -> str:
     return hs
 
 
-def _format_as_of(as_of: float | None) -> str:
+def _format_as_of(as_of: float | None, tz: datetime.tzinfo | None = None) -> str:
     if not as_of:
         return "STALE"
-    dt = datetime.datetime.fromtimestamp(as_of)
+    dt = (
+        datetime.datetime.fromtimestamp(as_of, tz=tz)
+        if tz is not None
+        else datetime.datetime.fromtimestamp(as_of)
+    )
     return f"AS OF {dt.strftime('%I:%M %p').lstrip('0')}"
 
 
@@ -525,9 +537,7 @@ class HeaderWidget(Widget):
                 draw_refresh_button(draw, refresh_x0, y_btn, size=btn_size)
                 right_boundary = refresh_x0
             if self.show_brightness:
-                bright_x0 = (
-                    rect.x1 - 216 if self.show_refresh else rect.x1 - 170
-                )  # 564..598 when both shown
+                bright_x0 = rect.x1 - 216  # 564..598 when rect.x1=780 (fixed Go hitbox)
                 draw_brightness_button(draw, bright_x0, y_btn, size=btn_size)
                 right_boundary = bright_x0
 
@@ -673,6 +683,7 @@ class MetricCardWidget(Widget):
         return str(self.value) if self.value is not None else "--"
 
     def render(self, draw: Any, rect: Rect, ctx: RenderContext) -> None:
+        pad = 12
         if self.border:
             body_y0 = _draw_card_frame(
                 draw,
@@ -682,17 +693,30 @@ class MetricCardWidget(Widget):
                 header_h=34 if rect.h >= 120 else 28,
             )
         else:
-            body_y0 = rect.y0 + 6
+            font_title = get_font(12, bold=True)
+            fit_t = ellipsize_to_width(
+                draw, ctx.resolve_text(self.title).upper(), font_title, rect.w - pad * 2
+            )
+            draw.text(
+                (rect.x0 + pad, rect.y0 + 4), fit_t, fill="#555555", font=font_title
+            )
+            body_y0 = rect.y0 + 22
 
         val_str = self._resolve_value(ctx)
-        pad = 12
         font_val = get_font(44 if rect.h >= 130 else 32, bold=True)
         font_unit = get_font(18, bold=True)
         font_sub = get_font(12, bold=False)
 
-        draw.text((rect.x0 + pad, body_y0 + 10), val_str, fill="black", font=font_val)
+        unit_w = 0
         if self.unit:
-            vb = draw.textbbox((0, 0), val_str, font=font_val)
+            ub = draw.textbbox((0, 0), self.unit, font=font_unit)
+            unit_w = int(round((ub[2] - ub[0]) + 8))
+        val_fit = ellipsize_to_width(
+            draw, val_str, font_val, max(24, rect.w - pad * 2 - unit_w)
+        )
+        draw.text((rect.x0 + pad, body_y0 + 10), val_fit, fill="black", font=font_val)
+        if self.unit:
+            vb = draw.textbbox((0, 0), val_fit, font=font_val)
             draw.text(
                 (rect.x0 + pad + (vb[2] - vb[0]) + 4, body_y0 + 24),
                 self.unit,
@@ -784,10 +808,13 @@ class EntityListWidget(Widget):
                         )
                         raw_state = resolve_field_path(data, path) if path else data
             state_str = str(raw_state if raw_state is not None else "--").upper()
-
-            sb = draw.textbbox((0, 0), state_str, font=font_state)
+            max_state_text_w = max(24, int(rect.w * 0.45) - 16)
+            state_fit = ellipsize_to_width(
+                draw, state_str, font_state, max_state_text_w
+            )
+            sb = draw.textbbox((0, 0), state_fit, font=font_state)
             sw = int(round((sb[2] - sb[0]) + 16))
-            sx0 = rect.x1 - pad - sw
+            sx0 = max(rect.x0 + pad + 44, rect.x1 - pad - sw)
             is_active = state_str in ("ON", "OPEN", "ACTIVE", "RUNNING", "HOME", "OK")
             draw.rounded_rectangle(
                 [sx0, y0 + 4, rect.x1 - pad, y0 + 24],
@@ -798,7 +825,7 @@ class EntityListWidget(Widget):
             )
             draw.text(
                 (sx0 + 8, y0 + 7),
-                state_str,
+                state_fit,
                 fill="white" if is_active else "black",
                 font=font_state,
             )
@@ -897,7 +924,7 @@ class WeatherHeroWidget(Widget):
             else None
         )
         badge_text = (
-            _format_as_of(obs.as_of)
+            _format_as_of(obs.as_of, tz=site_timezone(ctx.site))
             if (obs is not None and obs.status == STATUS_STALE)
             else ""
         )
@@ -1224,7 +1251,7 @@ class WeatherForecastWidget(Widget):
             tw = max(30, (cx1 - cx0) - icon_s - 28)
             draw.text(
                 (tx, top_y + 22),
-                f"{f.temp_max}° / {f.temp_min}°",
+                ellipsize_to_width(draw, f"{f.temp_max}° / {f.temp_min}°", font_hl, tw),
                 fill="black",
                 font=font_hl,
             )
@@ -1236,7 +1263,7 @@ class WeatherForecastWidget(Widget):
             )
             draw.text(
                 (tx, top_y + (61 if is_tall else 56)),
-                f"{f.precip_prob}% rain",
+                ellipsize_to_width(draw, f"{f.precip_prob}% rain", font_rain, tw),
                 fill="#111111",
                 font=font_rain,
             )
@@ -1292,7 +1319,7 @@ class TransitDeparturesWidget(Widget):
             else None
         )
         if self.style == "bar":
-            self._render_bar(draw, rect, obs, snap)
+            self._render_bar(draw, rect, obs, snap, ctx)
             return
 
         if obs is None or obs.status == STATUS_ERROR or snap is None:
@@ -1342,9 +1369,10 @@ class TransitDeparturesWidget(Widget):
         snap: TransitSnapshot,
         ctx: RenderContext,
     ) -> None:
+        site_tz = site_timezone(ctx.site)
         primary = snap.stops[0]
         badge = (
-            _format_as_of(obs.as_of)
+            _format_as_of(obs.as_of, tz=site_tz)
             if obs.status == STATUS_STALE
             else (
                 f"{primary.stop.walk_min} MIN WALK"
@@ -1502,7 +1530,7 @@ class TransitDeparturesWidget(Widget):
             )
 
             # Countdown / clock (with subtle clock sub-label when showing minutes)
-            cd, unit = format_hero_eta(dep)
+            cd, unit = format_hero_eta(dep, tz=site_tz)
             eta_disp = f"{cd} {unit}".strip()
             etb = draw.textbbox((0, 0), eta_disp, font=font_eta)
             clock_sub = (
@@ -1626,8 +1654,9 @@ class TransitDeparturesWidget(Widget):
         as_of: float | None,
         ctx: RenderContext,
     ) -> None:
+        site_tz = site_timezone(ctx.site)
         badge = (
-            _format_as_of(as_of)
+            _format_as_of(as_of, tz=site_tz)
             if is_stale
             else (
                 f"{sched.stop.walk_min} MIN WALK"
@@ -1683,7 +1712,7 @@ class TransitDeparturesWidget(Widget):
         )
 
         # Primary countdown beside bullet/pill
-        cd_text, unit_text = format_hero_eta(primary)
+        cd_text, unit_text = format_hero_eta(primary, tz=site_tz)
         font_cd = get_font(
             48 if (is_tall and len(cd_text) <= 2) else (38 if is_tall else 32),
             bold=True,
@@ -1788,7 +1817,7 @@ class TransitDeparturesWidget(Widget):
             )
 
             # Right-aligned countdown + optional clock
-            rcd, runit = format_hero_eta(dep)
+            rcd, runit = format_hero_eta(dep, tz=site_tz)
             eta_s = f"{rcd} {runit}".strip()
             etb = draw.textbbox((0, 0), eta_s, font=font_eta)
             eta_w = etb[2] - etb[0]
@@ -1863,8 +1892,9 @@ class TransitDeparturesWidget(Widget):
         as_of: float | None,
         ctx: RenderContext,
     ) -> None:
+        site_tz = site_timezone(ctx.site)
         badge = (
-            _format_as_of(as_of)
+            _format_as_of(as_of, tz=site_tz)
             if is_stale
             else (
                 f"{sched.stop.walk_min} MIN WALK"
@@ -1933,13 +1963,55 @@ class TransitDeparturesWidget(Widget):
             return
 
         first = sched.departures[0]
-        digits, unit = format_hero_eta(first)
-        font_big = get_font(74 if is_tall else 50, bold=True)
-        font_unit = get_font(22 if is_tall else 18, bold=True)
-
+        digits, unit = format_hero_eta(first, tz=site_tz)
         y_hero = body_y0 + (12 if is_tall else 8)
-        db = draw.textbbox((0, 0), digits, font=font_big)
-        dw = int(round(db[2] - db[0]))
+
+        pill = resolve_departure_badge(
+            first, sched.stop.walk_min, compact=(rect.w < 360)
+        )
+        pill_y1 = y_hero + 24
+        pill_x0 = rect.x1 - 14
+        if pill:
+            p_lbl, p_bg, p_fg = pill
+            font_p = get_font(11, bold=True)
+            pb = draw.textbbox((0, 0), p_lbl, font=font_p)
+            pw = int(round((pb[2] - pb[0]) + 16))
+            pill_x0 = rect.x1 - 14 - pw
+            py0, py1 = y_hero + 2, y_hero + 24
+            draw.rounded_rectangle(
+                [pill_x0, py0, rect.x1 - 14, py1],
+                radius=4,
+                fill=p_bg,
+                outline="black",
+                width=1,
+            )
+            draw_centered_text(
+                draw, pill_x0, py0, rect.x1 - 14, py1, p_lbl, font_p, p_fg
+            )
+            pill_y1 = py1
+
+        hero_max_w = max(80, (pill_x0 - 8) - (rect.x0 + 16))
+        big_size = 74 if is_tall else 50
+        unit_size = 22 if is_tall else 18
+        while big_size > 28:
+            font_big = get_font(big_size, bold=True)
+            font_unit = get_font(unit_size, bold=True)
+            db = draw.textbbox((0, 0), digits, font=font_big)
+            dw = int(round(db[2] - db[0]))
+            uw = 0
+            if unit:
+                ub = draw.textbbox((0, 0), unit, font=font_unit)
+                uw = int(round(ub[2] - ub[0])) + 6
+            if dw + uw <= hero_max_w:
+                break
+            big_size -= 6
+            unit_size = max(12, unit_size - 2)
+        else:
+            font_big = get_font(big_size, bold=True)
+            font_unit = get_font(unit_size, bold=True)
+            db = draw.textbbox((0, 0), digits, font=font_big)
+            dw = int(round(db[2] - db[0]))
+
         dh = int(round(db[3] - db[1]))
         draw.text(
             (rect.x0 + 16 - db[0], y_hero - db[1]), digits, fill="black", font=font_big
@@ -1954,27 +2026,6 @@ class TransitDeparturesWidget(Widget):
                 fill="#222222",
                 font=font_unit,
             )
-
-        pill = resolve_departure_badge(
-            first, sched.stop.walk_min, compact=(rect.w < 360)
-        )
-        pill_y1 = y_hero + 24
-        if pill:
-            p_lbl, p_bg, p_fg = pill
-            font_p = get_font(11, bold=True)
-            pb = draw.textbbox((0, 0), p_lbl, font=font_p)
-            pw = int(round((pb[2] - pb[0]) + 16))
-            px0 = rect.x1 - 14 - pw
-            py0, py1 = y_hero + 2, y_hero + 24
-            draw.rounded_rectangle(
-                [px0, py0, rect.x1 - 14, py1],
-                radius=4,
-                fill=p_bg,
-                outline="black",
-                width=1,
-            )
-            draw_centered_text(draw, px0, py0, rect.x1 - 14, py1, p_lbl, font_p, p_fg)
-            pill_y1 = py1
 
         hero_clock = _format_dep_clock(first, ctx.site)
         if hero_clock and unit in ("MIN", ""):
@@ -2027,7 +2078,7 @@ class TransitDeparturesWidget(Widget):
                     fill="#eeeeee",
                     width=1,
                 )
-            cd, un = format_hero_eta(dep)
+            cd, un = format_hero_eta(dep, tz=site_tz)
             lhs = f"{'●' if dep.is_live else '○'} {cd} {un}".strip()
             lb = draw.textbbox((0, 0), lhs, font=font_row)
             draw.text(
@@ -2079,7 +2130,9 @@ class TransitDeparturesWidget(Widget):
         rect: Rect,
         obs: Observation[Any] | None,
         snap: TransitSnapshot | None,
+        ctx: RenderContext,
     ) -> None:
+        site_tz = site_timezone(ctx.site)
         draw.rounded_rectangle(
             [rect.x0, rect.y0, rect.x1, rect.y1],
             radius=8,
@@ -2141,7 +2194,7 @@ class TransitDeparturesWidget(Widget):
                 eta = "No departures"
             else:
                 eta = "  •  ".join(
-                    f"{'●' if d.is_live else '○'} {format_hero_eta(d)[0]} {format_hero_eta(d)[1]}".strip()
+                    f"{'●' if d.is_live else '○'} {format_hero_eta(d, tz=site_tz)[0]} {format_hero_eta(d, tz=site_tz)[1]}".strip()
                     for d in sched.departures[:2]
                 )
             draw.text(
@@ -2244,7 +2297,7 @@ class MicromobilityWidget(Widget):
             else None
         )
         if self.style == "bar":
-            self._render_bar(draw, rect, obs, snap)
+            self._render_bar(draw, rect, obs, snap, ctx)
             return
 
         if obs is None or obs.status == STATUS_ERROR or snap is None:
@@ -2287,26 +2340,29 @@ class MicromobilityWidget(Widget):
             )
             draw.text(
                 (rect.x0 + 10, rect.y0 + 3),
-                f"STALE DATA ({_format_as_of(obs.as_of)}) — RETRYING LIVE FEED",
+                f"STALE DATA ({_format_as_of(obs.as_of, tz=site_timezone(ctx.site))}) — RETRYING LIVE FEED",
                 fill="black",
                 font=get_font(11, bold=True),
             )
 
         grid_y0 = rect.y0 + stale_h
-        avail_h = max(48, rect.y1 - grid_y0)
-        row_h = max(52, (avail_h - (rows - 1) * gap_y) // rows)
+        avail_h = max(24, rect.y1 - grid_y0)
+        row_h = max(20, (avail_h - (rows - 1) * gap_y) // rows)
 
         idx = 0
         for r_idx, cols in enumerate(row_counts):
             y0 = grid_y0 + r_idx * (row_h + gap_y)
             y1 = rect.y1 if r_idx == rows - 1 else min(rect.y1, y0 + row_h)
+            if y0 + 16 > y1:
+                break
             card_w = (rect.w - (cols - 1) * gap_x) // cols
             for c_idx in range(cols):
                 st = stations[idx]
                 idx += 1
                 x0 = rect.x0 + c_idx * (card_w + gap_x)
                 x1 = rect.x1 if c_idx == cols - 1 else x0 + card_w
-                self._render_dock_card(draw, Rect(x0, y0, x1, y1), st)
+                if x1 > x0 + 10:
+                    self._render_dock_card(draw, Rect(x0, y0, x1, y1), st)
 
     def _draw_card_header_band(
         self,
@@ -3015,6 +3071,7 @@ class MicromobilityWidget(Widget):
         rect: Rect,
         obs: Observation[Any] | None,
         snap: MicromobilitySnapshot | None,
+        ctx: RenderContext,
     ) -> None:
         draw.rounded_rectangle(
             [rect.x0, rect.y0, rect.x1, rect.y1],
@@ -3026,7 +3083,7 @@ class MicromobilityWidget(Widget):
         pad = 10
         net = snap.network if snap else self.feed
         stale_suffix = (
-            f" • {_format_as_of(obs.as_of)}"
+            f" • {_format_as_of(obs.as_of, tz=site_timezone(ctx.site))}"
             if (obs and obs.status == STATUS_STALE)
             else ""
         )
@@ -3056,7 +3113,8 @@ class MicromobilityWidget(Widget):
             )
             return
 
-        stations = list(snap.stations[:3])
+        bar_limit = self.max_stations if self.max_stations is not None else 3
+        stations = list(snap.stations[:bar_limit])
         col_w = max(80, (rect.w - pad * 2) // len(stations))
         font_name = get_font(12, bold=True)
         font_stat = get_font(12)

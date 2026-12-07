@@ -5,7 +5,6 @@ from __future__ import annotations
 import datetime
 import json
 import threading
-import time
 import urllib.request
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -23,14 +22,16 @@ from observations import (
     TransitStop,
     TransitStopSchedule,
 )
-from site_config import SiteConfig
+from site_config import SiteConfig, site_now
+from version import VERSION
 
-from providers import FeedProvider, is_valid_http_url
+from providers import FeedProvider, is_valid_http_url, read_bounded_bytes
 from providers.gtfs_generic import format_eta
 
 RIDEPATH_URL = "https://www.panynj.gov/bin/portauthority/ridepath.json"
 DEFAULT_CACHE_TTL = 20
 STALE_MAX_AGE = 600
+PATH_METRO_BOUNDS = (40.55, 40.95, -74.35, -73.85)
 
 # All 13 PATH stations: code -> (display_name, lat, lon)
 PATH_STATIONS: dict[str, tuple[str, float, float]] = {
@@ -74,13 +75,10 @@ _DIRECTION_ORDER: dict[str, int] = {
 
 def select_nearest_path_station(lat: float, lon: float) -> tuple[str, str, int, int]:
     """Returns (code, name, walk_min, distance_m) for the nearest PATH station."""
-    best: tuple[int, str, str] | None = None
-    for code, (name, slat, slon) in PATH_STATIONS.items():
-        dist = pedestrian_distance(lat, lon, slat, slon)
-        if best is None or dist < best[0]:
-            best = (dist, code, name)
-    assert best is not None
-    dist_m, code, name = best
+    dist_m, code, name = min(
+        (pedestrian_distance(lat, lon, slat, slon), code, name)
+        for code, (name, slat, slon) in PATH_STATIONS.items()
+    )
     return code, name, calculate_walk_minutes(dist_m), dist_m
 
 
@@ -176,30 +174,43 @@ class PATHRailProvider(FeedProvider):
         self._lock = threading.Lock()
         self._cache: TransitSnapshot | None = None
         self._cache_at: float = 0.0
+        self._cache_key: tuple[str, float, float] | None = None
 
     def invalidate(self) -> None:
         with self._lock:
             self._cache = None
             self._cache_at = 0.0
+            self._cache_key = None
 
-    def _resolve_station(self, site: SiteConfig) -> tuple[str, str, int, int]:
+    def _resolve_station(
+        self, site: SiteConfig, *, allow_out_of_bounds: bool = False
+    ) -> tuple[str, str, int, int] | None:
         if self.station and self.station in PATH_STATIONS:
             name, slat, slon = PATH_STATIONS[self.station]
             dist = pedestrian_distance(site.latitude, site.longitude, slat, slon)
             return self.station, name, calculate_walk_minutes(dist), dist
         if self.station:
             return self.station, f"PATH {self.station}", 0, 0
+        lat_min, lat_max, lon_min, lon_max = PATH_METRO_BOUNDS
+        if not allow_out_of_bounds and not (
+            lat_min <= site.latitude <= lat_max and lon_min <= site.longitude <= lon_max
+        ):
+            return None
         return select_nearest_path_station(site.latitude, site.longitude)
 
     def _http_get_json(self) -> dict[str, Any]:
         if not is_valid_http_url(self.url):
-            raise ValueError(f"Invalid RidePATH URL: {self.url!r}")
+            raise ValueError(f"Invalid RidePATH URL: {redact(self.url)!r}")
         req = urllib.request.Request(
             self.url,
-            headers={"User-Agent": "FolioCast/2.2", "Accept": "application/json"},
+            headers={
+                "User-Agent": f"FolioCast/{VERSION}",
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip",
+            },
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(read_bounded_bytes(resp).decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("RidePATH response must be a JSON object")
         return data
@@ -207,7 +218,8 @@ class PATHRailProvider(FeedProvider):
     def _build_mock(
         self, site: SiteConfig, now_dt: datetime.datetime
     ) -> Observation[TransitSnapshot]:
-        code, name, walk_min, dist_m = self._resolve_station(site)
+        resolved = self._resolve_station(site, allow_out_of_bounds=True)
+        code, name, walk_min, dist_m = resolved or ("HOB", "Hoboken", 8, 640)
         now_epoch = now_dt.timestamp()
         tz = now_dt.tzinfo or ZoneInfo(site.timezone)
         ny_stop = TransitStop(
@@ -279,7 +291,7 @@ class PATHRailProvider(FeedProvider):
             status=STATUS_OK,
             as_of=now_epoch,
             source=f"path_rail:{self.feed_id}",
-            is_live=True,
+            is_live=False,
             is_mock=True,
         )
 
@@ -291,16 +303,35 @@ class PATHRailProvider(FeedProvider):
         allow_realtime: bool = True,
         now: datetime.datetime | None = None,
     ) -> Observation[TransitSnapshot]:
-        now_dt = now or datetime.datetime.now()
+        now_dt = now or site_now(site)
         if is_mock:
             return self._build_mock(site, now_dt)
 
         now_epoch = now_dt.timestamp()
         tz = now_dt.tzinfo or ZoneInfo(site.timezone)
+        resolved = self._resolve_station(site)
+        if resolved is None:
+            return Observation(
+                data=TransitSnapshot(
+                    agency="PATH",
+                    mode="subway",
+                    stops=(),
+                    title=self.title,
+                    subtitle=self.subtitle,
+                ),
+                status=STATUS_EMPTY,
+                as_of=now_epoch,
+                source=f"path_rail:{self.feed_id}",
+                is_live=False,
+            )
+
+        code, name, walk_min, dist_m = resolved
+        cache_key = (code, round(site.latitude, 4), round(site.longitude, 4))
         with self._lock:
             if (
                 self._cache is not None
-                and (time.time() - self._cache_at) < self.cache_ttl
+                and self._cache_key == cache_key
+                and (now_epoch - self._cache_at) < self.cache_ttl
             ):
                 has_deps = any(bool(s.departures) for s in self._cache.stops)
                 return Observation(
@@ -311,15 +342,16 @@ class PATHRailProvider(FeedProvider):
                     is_live=has_deps,
                 )
 
-        code, name, walk_min, dist_m = self._resolve_station(site)
         try:
             payload = self._http_get_json()
         except Exception as e:
-            print(f"[PATH:{self.feed_id}] fetch failed ({redact(e)})")
+            safe_err = redact(e)
+            print(f"[PATH:{self.feed_id}] fetch failed ({safe_err})")
             with self._lock:
                 if (
                     self._cache is not None
-                    and (time.time() - self._cache_at) < STALE_MAX_AGE
+                    and self._cache_key == cache_key
+                    and (now_epoch - self._cache_at) < STALE_MAX_AGE
                 ):
                     return Observation(
                         data=self._cache,
@@ -327,14 +359,14 @@ class PATHRailProvider(FeedProvider):
                         as_of=self._cache_at,
                         source=f"path_rail:{self.feed_id}",
                         is_live=False,
-                        error=str(e),
+                        error=safe_err,
                     )
             return Observation(
                 data=None,
                 status=STATUS_ERROR,
                 as_of=None,
                 source=f"path_rail:{self.feed_id}",
-                error=f"RidePATH unavailable: {redact(e)}",
+                error=f"RidePATH unavailable: {safe_err}",
             )
 
         results = payload.get("results") or []
@@ -406,15 +438,15 @@ class PATHRailProvider(FeedProvider):
             title=f"{name} • PATH",
             subtitle=self.subtitle,
         )
-        ts = time.time()
         with self._lock:
             self._cache = snap
-            self._cache_at = ts
+            self._cache_at = now_epoch
+            self._cache_key = cache_key
 
         return Observation(
             data=snap,
             status=STATUS_OK if any_deps else STATUS_EMPTY,
-            as_of=ts,
+            as_of=now_epoch,
             source=f"path_rail:{self.feed_id}",
             is_live=any_deps,
         )

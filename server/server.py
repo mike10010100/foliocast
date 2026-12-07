@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -23,6 +24,7 @@ from dashboards import REGISTRY, DashboardError
 from device_registry import get_device_registry, sanitize_client_id
 from discovery import (
     DISCOVERY_PORT,
+    format_http_url,
     get_local_ip,
     is_private_address,
     start_discovery_responder,
@@ -39,9 +41,8 @@ from kindle_image import (
 from logsafe import redact, safe_log_lines
 from ota import get_valid_manifest, load_binary, sha256_file
 from paths import resolve_cache_dir
-from PIL import Image
 from render_dashboard import render_dashboard_image, resolve_view
-from site_config import SITE_STORE, SiteConfigError, SiteStorageError
+from site_config import SITE_STORE, SiteConfigError, SiteStorageError, site_now
 from version import VERSION
 from web_ui import FAVICON_SVG, render_web_ui
 
@@ -114,7 +115,7 @@ _default_mode = os.environ.get("FOLIOCAST_DEFAULT_MODE", "").strip().lower()
 if _default_mode in VALID_RUN_MODES:
     get_device_registry().default_target_mode = _default_mode
 
-_render_cache: dict[Any, bytes] = {}
+_render_cache: dict[Any, tuple[bytes, str]] = {}
 _render_lock = threading.Lock()
 
 
@@ -179,10 +180,14 @@ def render_cached_dashboard(
     presentation: str,
     status_note: str,
     available_views: list[str],
-) -> tuple[Image.Image, str]:
-    now = datetime.now()
+    is_kindle: bool = False,
+    panel_size: tuple[int, int] = (0, 0),
+    rotation: int = 0,
+    now: datetime | None = None,
+) -> tuple[bytes, str, str]:
     site = SITE_STORE.get()
-    resolved_view = resolve_view(view, hour=now.hour, registry=REGISTRY)
+    dt = now or site_now(site)
+    resolved_view = resolve_view(view, hour=dt.hour, registry=REGISTRY)
     spec = REGISTRY.get(resolved_view)
     obs_map = (
         FEED_MANAGER.fetch_many(
@@ -190,13 +195,14 @@ def render_cached_dashboard(
             site,
             is_mock=use_mock,
             allow_realtime=allow_realtime,
-            now=now,
+            now=dt,
         )
         if spec is not None
         else {}
     )
     obs_fp = tuple(
-        (fid, o.status, int(o.as_of or 0)) for fid, o in sorted(obs_map.items())
+        (fid, o.status, o.is_live, int(o.as_of or 0))
+        for fid, o in sorted(obs_map.items())
     )
     cache_key = (
         use_mock,
@@ -204,12 +210,15 @@ def render_cached_dashboard(
         width,
         height,
         round(scale, 4),
+        is_kindle,
+        panel_size,
+        rotation,
         batt_level,
         is_charging,
         presentation,
         status_note,
         tuple(available_views),
-        now.strftime("%Y-%m-%d %H:%M"),
+        dt.strftime("%Y-%m-%d %H:%M"),
         SITE_STORE.generation,
         FEED_STORE.generation,
         spec.file_mtime if spec else 0.0,
@@ -218,7 +227,8 @@ def render_cached_dashboard(
     with _render_lock:
         cached = _render_cache.get(cache_key)
         if cached is not None:
-            return Image.open(io.BytesIO(cached)), resolved_view
+            img_bytes, etag = cached
+            return img_bytes, etag, resolved_view
 
     img, active_view, _ = render_dashboard_image(
         view=resolved_view,
@@ -234,15 +244,24 @@ def render_cached_dashboard(
         presentation=presentation,
         status_note=status_note,
         available_views=available_views,
-        now=now,
+        now=dt,
     )
+    if is_kindle:
+        img = format_for_kindle(
+            img,
+            orientation="landscape",
+            rotation=rotation,
+            target=panel_size or PW5_LANDSCAPE,
+        )
     buf = io.BytesIO()
     img.save(buf, format="PNG")
+    img_bytes = buf.getvalue()
+    etag = f'"{hashlib.sha256(img_bytes).hexdigest()[:16]}"'
     with _render_lock:
         if len(_render_cache) >= 24:
             _render_cache.clear()
-        _render_cache[cache_key] = buf.getvalue()
-    return img, active_view
+        _render_cache[cache_key] = (img_bytes, etag)
+    return img_bytes, etag, active_view
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -307,12 +326,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _read_body(self, max_bytes: int = 65536) -> bytes | None:
         try:
-            length_hdr = self.headers.get("Content-Length")
-            if length_hdr is None:
+            length_hdrs = self.headers.get_all("Content-Length") or []
+            if not length_hdrs:
                 self.close_connection = True
                 self._send_empty(411)
                 return None
-            length = int(length_hdr)
+            if len({h.strip() for h in length_hdrs}) > 1:
+                self.close_connection = True
+                self._send_empty(400)
+                return None
+            length = int(length_hdrs[0].strip())
             if length < 0:
                 self.close_connection = True
                 self._send_empty(400)
@@ -321,7 +344,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 self._send_empty(413)
                 return None
-            return self.rfile.read(length)
+            chunks: list[bytes] = []
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(remaining)
+                if not chunk:
+                    self.close_connection = True
+                    self._send_empty(400)
+                    return None
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks)
         except (ValueError, OSError):
             self.close_connection = True
             self._send_empty(400)
@@ -399,6 +432,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         "feeds": FEED_MANAGER.list_feeds(),
                     },
                 )
+            except FeedStorageError as e:
+                self._send_json(500, {"error": str(e)})
             except FeedConfigError as e:
                 self._send_json(400, {"error": str(e)})
             return
@@ -411,8 +446,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
         remote_ip = self._remote_ip()
         registry = get_device_registry()
         poll_interval = state_machine.get_schedule_state().poll_interval
-        if client_id != "default" or parsed.path in ("/log", "/diag"):
-            registry.get_or_register(client_id, remote_ip, poll_interval=poll_interval)
 
         if parsed.path in ("/api/site", "/api/site/"):
             if not check_control_auth(self):
@@ -594,8 +627,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if body is None:
                 return
             text = body.decode("utf-8", errors="replace")
-            registry.append_log(client_id, text, resolve_cache_dir())
-            for line in safe_log_lines(text):
+            clean_lines = safe_log_lines(redact(text))
+            registry.get_or_register(client_id, remote_ip, poll_interval=poll_interval)
+            registry.append_log(client_id, "\n".join(clean_lines), resolve_cache_dir())
+            for line in clean_lines:
                 print(f"[Client Log] {line}")
             self._send_empty(200)
             return
@@ -614,8 +649,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     parsed_doc = json.loads(raw_text)
                     if isinstance(parsed_doc, dict):
                         structured = parsed_doc
-                        if isinstance(parsed_doc.get("battery"), (int, float)):
-                            batt_lvl = int(parsed_doc["battery"])
+                        raw_batt = parsed_doc.get("battery")
+                        if not isinstance(raw_batt, bool) and isinstance(
+                            raw_batt, (int, float)
+                        ):
+                            bf = float(raw_batt)
+                            if math.isfinite(bf) and 0 <= bf <= 100:
+                                batt_lvl = int(round(bf))
                         if isinstance(parsed_doc.get("charging"), bool):
                             charging = parsed_doc["charging"]
                         diag_client_ver = str(parsed_doc.get("client_version") or "")
@@ -752,7 +792,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         nonce=nonce,
                         path="/identity",
                         status=200,
-                        body=payload,
+                        body=b"" if self.command == "HEAD" else payload,
                         headers={
                             "content-type": "application/json",
                             "content-length": str(len(payload)),
@@ -787,9 +827,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not check_control_auth(self):
                 self._send_forbidden()
                 return
-            devs = [
-                d.to_dict(poll_interval=poll_interval) for d in registry.list_devices()
-            ]
+            devs = registry.list_devices_dicts(poll_interval=poll_interval)
             self._send_json(200, {"devices": devs})
             return
 
@@ -837,7 +875,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send_forbidden()
                 return
             target = params.get("client_id", params.get("id", [""]))[0].strip()
-            text, structured, ts = registry.get_latest_diagnostics(target)
+            text, structured, ts = registry.get_latest_diagnostics(
+                target, cache_dir=resolve_cache_dir()
+            )
             if not text:
                 self._send_empty(404)
                 return
@@ -921,14 +961,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if self.headers.get("If-Modified-Since") == last_mod:
                 self._send_empty(304)
                 return
+            valid_m = get_valid_manifest()
+            ota_ver = valid_m.version if valid_m is not None else SERVER_VERSION
             self._send_headers(
                 200,
                 [
                     ("Content-Type", "application/octet-stream"),
                     ("Content-Length", str(blob.size)),
                     ("Last-Modified", last_mod),
-                    ("X-FolioCast-Version", SERVER_VERSION),
-                    ("X-FolioCast-Server", f"http://{self._local_ip()}:{PORT}"),
+                    ("X-FolioCast-Version", ota_ver),
+                    ("X-FolioCast-Server", format_http_url(self._local_ip(), PORT)),
                     ("X-FolioCast-SHA256", blob.sha256),
                     ("Cache-Control", "no-cache"),
                 ],
@@ -971,10 +1013,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 feeds_dict=FEED_MANAGER.list_feeds(),
                 schedule_report=state_machine.get_schedule_report(),
                 dashboards=[d.to_dict() for d in REGISTRY.list_all()],
-                devices=[
-                    d.to_dict(poll_interval=poll_interval)
-                    for d in registry.list_devices()
-                ],
+                devices=registry.list_devices_dicts(poll_interval=poll_interval),
                 current_view=current_view,
                 presentation=present,
                 use_mock=("mock" in params),
@@ -1056,10 +1095,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             or self.headers.get("X-FolioCast-Battery")
         )
         batt_level: int | None = None
-        if batt_raw and str(batt_raw).strip().isdigit():
-            v = int(batt_raw)
-            if 0 <= v <= 100:
-                batt_level = v
+        if batt_raw is not None:
+            batt_s = str(batt_raw).strip()
+            if batt_s.isascii() and batt_s.isdigit():
+                v = int(batt_s)
+                if 0 <= v <= 100:
+                    batt_level = v
         charging_raw = params.get("charging", [None])[0] or self.headers.get(
             "X-FolioCast-Charging"
         )
@@ -1067,7 +1108,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         present_param = params.get("present", [""])[0].strip().lower()
         interactive_req = present_param == "interactive"
-        sched = state_machine.get_schedule_state(interactive=interactive_req)
+        now = site_now()
+        sched_cfg = state_machine.STORE.get()
+        sched = state_machine.resolve(sched_cfg, now, interactive=interactive_req)
         is_kindle = "kindle" in params
 
         if present_param in ("interactive", "idle", "dormant"):
@@ -1082,9 +1125,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif presentation == sched.presentation and sched.status_note:
             status_note = sched.status_note
         else:
-            status_note = state_machine.phase_note(
-                state_machine.STORE.get(), presentation, datetime.now()
-            )
+            status_note = state_machine.phase_note(sched_cfg, presentation, now)
 
         render_view = (
             sched.view if (view_param == "auto" and sched.view) else view_param
@@ -1101,7 +1142,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             logical_w = WIDTH
             logical_h = max(1, int(round(logical_w * land_h / land_w)))
             scale = native_render_scale(land_w, land_h, logical_w)
-            img, resolved_view = render_cached_dashboard(
+            img_bytes, etag, resolved_view = render_cached_dashboard(
                 view=render_view,
                 use_mock=use_mock,
                 allow_realtime=sched.realtime,
@@ -1113,12 +1154,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 presentation=presentation,
                 status_note=status_note,
                 available_views=avail_views,
-            )
-            img = format_for_kindle(
-                img, orientation="landscape", rotation=rot_val, target=(land_w, land_h)
+                is_kindle=True,
+                panel_size=(land_w, land_h),
+                rotation=rot_val,
+                now=now,
             )
         else:
-            img, resolved_view = render_cached_dashboard(
+            img_bytes, etag, resolved_view = render_cached_dashboard(
                 view=render_view,
                 use_mock=use_mock,
                 allow_realtime=sched.realtime,
@@ -1130,15 +1172,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 presentation=presentation,
                 status_note=status_note,
                 available_views=avail_views,
+                now=now,
             )
 
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        img_bytes = buf.getvalue()
-        etag = f'"{hashlib.sha256(img_bytes).hexdigest()[:16]}"'
-
         client_mode = self.headers.get("X-FolioCast-Mode", "").strip()
-        if client_id != "default" or is_device:
+        if (client_id != "default" or is_device) and self.command != "HEAD":
             registry.update_telemetry(
                 client_id=client_id,
                 remote_ip=remote_ip,
@@ -1157,7 +1195,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         diag_header = ""
         mode_header = ""
         action_header = ""
-        if is_device:
+        if is_device and self.command != "HEAD":
             action_header = registry.pop_action(client_id)
             diag_header = registry.pop_diag(client_id)
             rec = registry.get_device(client_id)
@@ -1175,10 +1213,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             ("X-FolioCast-Brightness", str(sched.lighting.brightness)),
             ("X-FolioCast-Warmth", str(sched.lighting.warmth)),
             ("X-FolioCast-Presentation", presentation),
-            ("X-FolioCast-Server", f"http://{self._local_ip()}:{PORT}"),
+            ("X-FolioCast-Server", format_http_url(self._local_ip(), PORT)),
             ("X-FolioCast-Resolved-View", resolved_view),
             ("X-FolioCast-View", view_param),
-            ("X-FolioCast-Policy", state_machine.get_policy_header(sched)),
+            (
+                "X-FolioCast-Policy",
+                state_machine.format_policy_header(sched, sched_cfg),
+            ),
         ]
         valid_m = get_valid_manifest()
         if valid_m is not None:
@@ -1217,7 +1258,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     nonce=nonce,
                     path=parsed.path,
                     status=200,
-                    body=img_bytes,
+                    body=b"" if self.command == "HEAD" else img_bytes,
                     headers={k.lower(): v for k, v in full_headers},
                 )
             )

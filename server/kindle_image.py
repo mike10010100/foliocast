@@ -31,7 +31,7 @@ def sanitize_kindle_panel(w: Any, h: Any) -> tuple[int, int]:
         h = int(h)
     except (TypeError, ValueError):
         return PW5_LANDSCAPE
-    if not (600 <= w <= 2200 and 400 <= h <= 1800):
+    if not (600 <= w <= 2600 and 400 <= h <= 2000):
         return PW5_LANDSCAPE
     ratio = w / h
     if not (1.2 <= ratio <= 1.6):

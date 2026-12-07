@@ -1,6 +1,6 @@
 """Canonical domain models and epistemic Observation envelope for FolioCast v2."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Generic, Optional, TypeVar
 
 T = TypeVar("T")
@@ -38,8 +38,10 @@ class Observation(Generic[T]):
             payload = self.data.to_dict()  # type: ignore[union-attr]
         elif isinstance(self.data, (dict, list, str, int, float, bool)):
             payload = self.data
+        elif is_dataclass(self.data) and not isinstance(self.data, type):
+            payload = asdict(self.data)
         else:
-            payload = asdict(self.data)  # type: ignore[call-overload]
+            payload = str(self.data)
         return {
             "status": self.status,
             "as_of": self.as_of,

@@ -1,6 +1,7 @@
 import ipaddress
 import socket
 import threading
+import time
 from typing import Any, Optional
 
 try:
@@ -104,6 +105,8 @@ def start_discovery_responder(
                     data, addr = sock.recvfrom(1024)
                     msg = data.decode("utf-8", errors="ignore").strip()
                     if "FOLIOCAST_DISCOVER" in msg:
+                        if not is_private_address(addr[0]):
+                            continue
                         resp_ip = local_ip_for_peer(addr[0], addr[1])
                         if not resp_ip:
                             print(
@@ -116,8 +119,10 @@ def start_discovery_responder(
                         print(
                             f"[Discovery] Answered probe from {addr[0]}:{addr[1]} -> {url}"
                         )
+                except OSError:
+                    time.sleep(0.2)
                 except Exception:
-                    pass
+                    time.sleep(0.2)
 
     t = threading.Thread(target=responder_loop, daemon=True, name="DiscoveryResponder")
     t.start()
@@ -134,6 +139,7 @@ def start_mdns_advertiser(
         print("[mDNS] Zeroconf library not installed; skipping mDNS advertisement.")
         return None, None
 
+    zc = None
     try:
         local_ip = get_local_ip()
         if not local_ip or ":" in local_ip:
@@ -155,5 +161,10 @@ def start_mdns_advertiser(
         print(f"[mDNS] Registered FolioCast service at {local_ip}:{http_port}")
         return zc, info_foliocast
     except Exception as e:
+        if zc is not None:
+            try:
+                zc.close()
+            except Exception:
+                pass
         print(f"[mDNS] Failed to register Zeroconf service: {e}")
         return None, None

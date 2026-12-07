@@ -87,12 +87,12 @@ func DetectPanelSize() PanelSize {
 }
 
 // plausiblePanel rejects buffer-sized or misparsed dimensions. E-ink panels in
-// scope are roughly 4:3 and a few hundred to ~2000px per side.
+// scope are roughly 4:3 up to Kindle Scribe (2480x1860).
 func plausiblePanel(p PanelSize) bool {
-	if p.LandscapeW < 600 || p.LandscapeW > 2200 {
+	if p.LandscapeW < 600 || p.LandscapeW > 2600 {
 		return false
 	}
-	if p.LandscapeH < 400 || p.LandscapeH > 1800 {
+	if p.LandscapeH < 400 || p.LandscapeH > 2000 {
 		return false
 	}
 	ratio := float64(p.LandscapeW) / float64(p.LandscapeH)

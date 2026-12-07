@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 from collections import deque
@@ -49,6 +50,7 @@ class DeviceRecord:
         last_diagnostics_text: str = "",
         last_diagnostics_data: dict[str, Any] | None = None,
         last_diagnostics_time: float = 0.0,
+        last_poll_interval: float = 0.0,
     ) -> None:
         self.client_id = sanitize_client_id(client_id)
         self.remote_ip = remote_ip
@@ -70,11 +72,13 @@ class DeviceRecord:
         self.last_diagnostics_text = last_diagnostics_text
         self.last_diagnostics_data: dict[str, Any] = dict(last_diagnostics_data or {})
         self.last_diagnostics_time = float(last_diagnostics_time)
+        self.last_poll_interval = float(last_poll_interval)
 
     def is_online(self, poll_interval: float = 60.0) -> bool:
         if self.last_seen <= 0.0:
             return False
-        cutoff = max(120.0, 2.5 * float(poll_interval))
+        effective = max(float(poll_interval), self.last_poll_interval)
+        cutoff = max(120.0, 2.5 * effective)
         return (time.time() - self.last_seen) < cutoff
 
     def to_dict(self, poll_interval: float = 60.0) -> dict[str, Any]:
@@ -96,7 +100,7 @@ class DeviceRecord:
             "stopped": self.stopped,
             "recent_logs": list(self.recent_logs),
             "last_diagnostics_text": self.last_diagnostics_text,
-            "last_diagnostics_data": self.last_diagnostics_data,
+            "last_diagnostics_data": dict(self.last_diagnostics_data),
             "last_diagnostics_time": self.last_diagnostics_time,
             "online": online,
             "status": "online" if online else "offline",
@@ -112,12 +116,14 @@ class DeviceRegistry:
         default_mode: str = "",
     ) -> None:
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
         self._devices: dict[str, DeviceRecord] = {}
         self.max_devices = max(1, max_devices)
         self.default_target_mode = default_mode
         self.global_stopped = False
+        self._cache_dir = ""
 
-    def _evict_one_locked(self, poll_interval: float = 60.0) -> None:
+    def _evict_one_locked(self, poll_interval: float = 60.0) -> str:
         offline = [
             d
             for d in self._devices.values()
@@ -132,6 +138,8 @@ class DeviceRegistry:
             logger.info(
                 "Evicted device %s (limit %d)", evict.client_id, self.max_devices
             )
+            return evict.client_id
+        return ""
 
     def get_or_register(
         self,
@@ -140,18 +148,28 @@ class DeviceRegistry:
         poll_interval: float = 60.0,
     ) -> DeviceRecord:
         safe_id = sanitize_client_id(client_id)
+        evicted_id = ""
+        cache_dir = ""
         with self._lock:
             if safe_id not in self._devices:
                 if len(self._devices) >= self.max_devices:
-                    self._evict_one_locked(poll_interval=poll_interval)
+                    evicted_id = self._evict_one_locked(poll_interval=poll_interval)
+                    cache_dir = self._cache_dir
                 self._devices[safe_id] = DeviceRecord(
                     client_id=safe_id,
                     remote_ip=remote_ip,
                     target_mode=self.default_target_mode,
+                    stopped=self.global_stopped,
                 )
             elif remote_ip:
                 self._devices[safe_id].remote_ip = remote_ip
-            return self._devices[safe_id]
+            rec = self._devices[safe_id]
+        if evicted_id and cache_dir:
+            with self._io_lock:
+                shutil.rmtree(
+                    os.path.join(cache_dir, "devices", evicted_id), ignore_errors=True
+                )
+        return rec
 
     def get_device(self, client_id: str) -> DeviceRecord | None:
         safe_id = sanitize_client_id(client_id)
@@ -160,10 +178,10 @@ class DeviceRegistry:
 
     def is_stopped(self, client_id: str) -> bool:
         with self._lock:
-            if self.global_stopped:
-                return True
             rec = self._devices.get(sanitize_client_id(client_id))
-            return bool(rec and rec.stopped)
+            if rec is not None:
+                return rec.stopped
+            return self.global_stopped
 
     def set_stopped(self, client_id_or_all: str, stopped: bool) -> None:
         with self._lock:
@@ -195,6 +213,8 @@ class DeviceRegistry:
                 safe_id, remote_ip=remote_ip, poll_interval=poll_interval
             )
             rec.last_seen = time.time()
+            if poll_interval > 0:
+                rec.last_poll_interval = float(poll_interval)
             if remote_ip:
                 rec.remote_ip = remote_ip
             if battery is not None:
@@ -293,12 +313,15 @@ class DeviceRegistry:
     ) -> None:
         safe_id = sanitize_client_id(client_id)
         bounded = text[:MAX_DIAG_FILE_SIZE]
+        struct_copy = dict(structured or {})
         now = time.time()
         with self._lock:
+            self._cache_dir = cache_dir
             rec = self.get_or_register(safe_id)
             rec.last_diagnostics_text = bounded
-            rec.last_diagnostics_data = dict(structured or {})
+            rec.last_diagnostics_data = struct_copy
             rec.last_diagnostics_time = now
+        with self._io_lock:
             try:
                 dev_dir = os.path.join(cache_dir, "devices", safe_id)
                 os.makedirs(dev_dir, exist_ok=True)
@@ -306,19 +329,43 @@ class DeviceRegistry:
                     os.path.join(dev_dir, "diagnostics.txt"), "w", encoding="utf-8"
                 ) as f:
                     f.write(bounded)
-                if structured:
+                if struct_copy:
                     with open(
                         os.path.join(dev_dir, "diagnostics.json"), "w", encoding="utf-8"
                     ) as f:
-                        json.dump(structured, f, indent=2)
+                        json.dump(struct_copy, f, indent=2)
             except OSError as e:
                 logger.warning("Failed to save diagnostics for %s: %s", safe_id, e)
 
+    @staticmethod
+    def _read_persisted_diag(dev_dir: str) -> tuple[str, dict[str, Any], float]:
+        txt_path = os.path.join(dev_dir, "diagnostics.txt")
+        if not os.path.isfile(txt_path):
+            return "", {}, 0.0
+        try:
+            mtime = os.path.getmtime(txt_path)
+            with open(txt_path, encoding="utf-8", errors="replace") as f:
+                text = f.read(MAX_DIAG_FILE_SIZE)
+        except OSError:
+            return "", {}, 0.0
+        structured: dict[str, Any] = {}
+        json_path = os.path.join(dev_dir, "diagnostics.json")
+        if os.path.isfile(json_path):
+            try:
+                with open(json_path, encoding="utf-8") as f:
+                    parsed = json.load(f)
+                if isinstance(parsed, dict):
+                    structured = parsed
+            except (OSError, ValueError):
+                pass
+        return text, structured, mtime
+
     def get_latest_diagnostics(
-        self, client_id: str = ""
+        self, client_id: str = "", cache_dir: str = ""
     ) -> tuple[str, dict[str, Any], float]:
+        target = client_id.strip()
         with self._lock:
-            target = client_id.strip()
+            effective_cache = cache_dir or self._cache_dir
             if target and target.lower() != "all":
                 rec = self._devices.get(sanitize_client_id(target))
                 if rec and rec.last_diagnostics_text:
@@ -327,26 +374,50 @@ class DeviceRegistry:
                         dict(rec.last_diagnostics_data),
                         rec.last_diagnostics_time,
                     )
+            else:
+                with_diag = [
+                    d for d in self._devices.values() if d.last_diagnostics_text
+                ]
+                if with_diag:
+                    latest = max(with_diag, key=lambda d: d.last_diagnostics_time)
+                    return (
+                        latest.last_diagnostics_text,
+                        dict(latest.last_diagnostics_data),
+                        latest.last_diagnostics_time,
+                    )
+
+        if not effective_cache:
+            return "", {}, 0.0
+        devices_root = os.path.join(effective_cache, "devices")
+        if not os.path.isdir(devices_root):
+            return "", {}, 0.0
+        with self._io_lock:
+            if target and target.lower() != "all":
+                return self._read_persisted_diag(
+                    os.path.join(devices_root, sanitize_client_id(target))
+                )
+            best: tuple[str, dict[str, Any], float] = ("", {}, 0.0)
+            try:
+                entries = sorted(os.listdir(devices_root))
+            except OSError:
                 return "", {}, 0.0
-            with_diag = [d for d in self._devices.values() if d.last_diagnostics_text]
-            if not with_diag:
-                return "", {}, 0.0
-            latest = max(with_diag, key=lambda d: d.last_diagnostics_time)
-            return (
-                latest.last_diagnostics_text,
-                dict(latest.last_diagnostics_data),
-                latest.last_diagnostics_time,
-            )
+            for entry in entries:
+                cand = self._read_persisted_diag(os.path.join(devices_root, entry))
+                if cand[0] and cand[2] > best[2]:
+                    best = cand
+            return best
 
     def append_log(self, client_id: str, text: str, cache_dir: str) -> None:
         safe_id = sanitize_client_id(client_id)
         bounded = text[:65536]
         with self._lock:
+            self._cache_dir = cache_dir
             rec = self.get_or_register(safe_id)
             rec.last_seen = time.time()
             lines = bounded.splitlines() or ([bounded] if bounded else [])
             for line in lines:
                 rec.recent_logs.append(line)
+        with self._io_lock:
             try:
                 dev_dir = os.path.join(cache_dir, "devices", safe_id)
                 os.makedirs(dev_dir, exist_ok=True)
@@ -374,6 +445,14 @@ class DeviceRegistry:
             return sorted(
                 self._devices.values(), key=lambda d: d.last_seen, reverse=True
             )
+
+    def list_devices_dicts(self, poll_interval: float = 60.0) -> list[dict[str, Any]]:
+        """Thread-safe snapshot of all registered devices as JSON-ready dicts."""
+        with self._lock:
+            ordered = sorted(
+                self._devices.values(), key=lambda d: d.last_seen, reverse=True
+            )
+            return [d.to_dict(poll_interval=poll_interval) for d in ordered]
 
     def clear(self) -> None:
         with self._lock:

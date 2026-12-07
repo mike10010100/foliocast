@@ -124,12 +124,13 @@ func TestPlausiblePanel(t *testing.T) {
 		want bool
 	}{
 		{"PW5", PanelSize{1648, 1236}, true},
+		{"Scribe", PanelSize{2480, 1860}, true},
 		{"Kobo-ish", PanelSize{1448, 1072}, true},
 		{"buffer doubled", PanelSize{3296, 1248}, false},
 		{"too small", PanelSize{100, 100}, false},
 		{"too large", PanelSize{3000, 2000}, false},
 		{"height too small", PanelSize{1000, 300}, false},
-		{"height too large", PanelSize{1000, 1900}, false},
+		{"height too large", PanelSize{1000, 2100}, false},
 		{"bad ratio", PanelSize{2000, 600}, false},
 	}
 	for _, tt := range tests {

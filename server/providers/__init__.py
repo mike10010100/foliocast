@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime
+import gzip
+import io
 import os
 import re
 import urllib.parse
@@ -14,6 +16,7 @@ from observations import Observation
 from site_config import SiteConfig
 
 _ENV_INTERP_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
 def load_env_file(env_file: str) -> None:
@@ -67,6 +70,43 @@ def is_valid_http_url(url: str) -> bool:
     return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
 
 
+def read_bounded_bytes(resp: Any, max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES) -> bytes:
+    """Reads up to max_bytes from an HTTP response, handling optional gzip encoding."""
+    raw = resp.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"HTTP response exceeded {max_bytes} bytes")
+    headers = getattr(resp, "headers", None)
+    encoding = str(headers.get("Content-Encoding", "")).lower() if headers else ""
+    if "gzip" in encoding and raw[:2] == b"\x1f\x8b":
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+            decompressed = gz.read(max_bytes + 1)
+        if len(decompressed) > max_bytes:
+            raise ValueError(f"Decompressed HTTP response exceeded {max_bytes} bytes")
+        return decompressed
+    return bytes(raw)
+
+
+def create_retry_session() -> Any:
+    """Returns a requests.Session configured with bounded retries on 502/503/504."""
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+
+    session = requests.Session()
+    retry = Retry(
+        total=2,
+        connect=2,
+        read=1,
+        backoff_factor=0.3,
+        status_forcelist=(502, 503, 504),
+        allowed_methods=frozenset(["GET", "POST"]),
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
 class FeedProvider(ABC):
     """Abstract base class for every FolioCast v2 feed provider."""
 
@@ -91,3 +131,6 @@ class FeedProvider(ABC):
 
     def warm_up(self, site: SiteConfig) -> None:  # noqa: B027
         """Optional background warm-up hook called on server startup."""
+
+    def close(self) -> None:  # noqa: B027
+        """Releases any underlying HTTP sessions or resources when provider is replaced."""

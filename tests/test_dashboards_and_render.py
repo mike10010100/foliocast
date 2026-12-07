@@ -1357,6 +1357,155 @@ class TestDashboardDSLAndWidgets(IsolatedConfigMixin, unittest.TestCase):
                 self.assertIsNotNone(reg2.get("host_custom"))
                 self.assertIsNotNone(reg2.get("ui_saved"))
 
+    def test_pr2_rendering_cache_scribe_logsafe_and_dashboard_validation(self):
+        from zoneinfo import ZoneInfo
+
+        import logsafe
+
+        # 1. logsafe.redact covers query params, dict/JSON keys, Bearer, Basic auth, and URL userinfo
+        s = logsafe.redact(
+            "https://alice:pw123@api.example/x?api_key=k1&password=p2 "
+            "{'UserToken': 'tok3', \"secret\": \"s4\"} Bearer btok5 Authorization: Basic dXNlcjpwYXNz"
+        )
+        for leaked in ("pw123", "k1", "p2", "tok3", "s4", "btok5", "dXNlcjpwYXNz"):
+            self.assertNotIn(leaked, s)
+
+        # 2. Observation.to_dict handles non-dataclass objects cleanly
+        class _CustomObj:
+            def __str__(self):
+                return "custom-val"
+
+        self.assertEqual(
+            observations.Observation(data=_CustomObj()).to_dict()["data"], "custom-val"
+        )
+
+        # 3. Canvas: Kindle Scribe panel, ellipsize max_width<=0, ScaledDraw._outline(0), format_hero_eta tz
+        self.assertEqual(kindle_image.sanitize_kindle_panel(2480, 1860), (2480, 1860))
+        img = Image.new("RGB", (800, 480), "white")
+        sd = canvas.ScaledDraw(ImageDraw.Draw(img), 2.0)
+        self.assertEqual(sd._outline(0), 0)
+        self.assertEqual(
+            canvas.ellipsize_to_width(sd, "hello", canvas.get_font(12), 0), ""
+        )
+        dep_far = observations.Departure(
+            route="S1",
+            headsign="Zurich",
+            stop_id="1",
+            eta_text="",
+            minutes=120,
+            epoch=datetime(2026, 6, 15, 10, 0, tzinfo=ZoneInfo("UTC")).timestamp(),
+        )
+        clock_d, clock_u = canvas.format_hero_eta(dep_far, tz=ZoneInfo("Europe/Zurich"))
+        self.assertEqual((clock_d, clock_u), ("12:00", "PM"))
+
+        # 4. Layout & widget edge cases: inverted rects, 12-dock stale tiny rect, bar max_stations, border=False metric
+        ctx = self._make_ctx(
+            obs={
+                "many_docks": observations.Observation(
+                    data=observations.MicromobilitySnapshot(
+                        network="TestBike",
+                        stations=tuple(
+                            observations.MicromobilityStation(
+                                id=f"s{i}",
+                                name=f"Station {i}",
+                                walk_min=i + 1,
+                                ebikes=2,
+                                classic_bikes=3,
+                                docks=5,
+                            )
+                            for i in range(12)
+                        ),
+                    ),
+                    status=observations.STATUS_STALE,
+                    as_of=1700000000.0,
+                ),
+                "wide_bus": observations.Observation(
+                    data=observations.TransitSnapshot(
+                        agency="Bus",
+                        mode="bus",
+                        stops=(
+                            observations.TransitStopSchedule(
+                                stop=observations.TransitStop(
+                                    id="1", name="Stop 1", walk_min=3
+                                ),
+                                departures=(dep_far,),
+                            ),
+                        ),
+                    ),
+                    status=observations.STATUS_OK,
+                ),
+            }
+        )
+        # Tiny rect with 12 docks + stale banner must not raise ValueError
+        dashboard_dsl.MicromobilityWidget(feed="many_docks", style="hero").render(
+            sd, dashboard_dsl.Rect(0, 0, 300, 120), ctx
+        )
+        dashboard_dsl.MicromobilityWidget(
+            feed="many_docks", style="bar", max_stations=2
+        ).render(sd, dashboard_dsl.Rect(0, 0, 600, 68), ctx)
+        # Wide clock hero on narrow card shrinks font cleanly
+        dashboard_dsl.TransitDeparturesWidget(feed="wide_bus", style="hero").render(
+            sd, dashboard_dsl.Rect(0, 0, 260, 220), ctx
+        )
+        # Borderless MetricCardWidget + VStack/HStack with 0-height child
+        dashboard_dsl.VStack(
+            children=[
+                dashboard_dsl.WidgetNode(
+                    dashboard_dsl.MetricCardWidget(
+                        title="CPU", value="999999999999", unit="%", border=False
+                    ),
+                    fixed_height=90,
+                ),
+                dashboard_dsl.HStack(
+                    children=[
+                        dashboard_dsl.WidgetNode(
+                            dashboard_dsl.TextNoticeWidget(title="A", body="B"),
+                            fixed_width=0,
+                        )
+                    ],
+                    fixed_height=0,
+                ),
+            ]
+        ).layout_and_render(sd, dashboard_dsl.Rect(0, 0, 140, 100), ctx)
+
+        # 5. DashboardRegistry.get picks up new files and removes deleted ones; strict validation
+        with tempfile.TemporaryDirectory() as td:
+            reg = dashboards.DashboardRegistry(dashboards_dir=td)
+            new_path = os.path.join(td, "dropped.json")
+            with open(new_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": 2,
+                        "id": "dropped",
+                        "title": "Dropped Live",
+                        "layout": {"type": "text_notice", "title": "T", "body": "B"},
+                    },
+                    f,
+                )
+            self.assertIsNotNone(reg.get("dropped"))
+            os.remove(new_path)
+            self.assertIsNone(reg.get("dropped"))
+
+            # Reject bad version, bad widget types, and deep nesting
+            with self.assertRaises(dashboards.DashboardError):
+                dashboards.validate_dashboard_spec(
+                    {
+                        "version": 99,
+                        "id": "badv",
+                        "title": "Bad",
+                        "layout": {"type": "text_notice", "title": "T", "body": "B"},
+                    }
+                )
+            with self.assertRaises(dashboards.DashboardError):
+                dashboards.parse_layout_node(
+                    {"type": "metric_card", "width": "not-an-int"}
+                )
+            nested: dict = {"type": "text_notice", "title": "T", "body": "B"}
+            for _ in range(20):
+                nested = {"type": "box", "child": nested}
+            with self.assertRaises(dashboards.DashboardError):
+                dashboards.parse_layout_node(nested)
+
 
 if __name__ == "__main__":
     unittest.main()

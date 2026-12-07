@@ -46,6 +46,7 @@ logger = logging.getLogger("dashboards")
 DASHBOARD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 RESERVED_DASHBOARD_IDS = frozenset({"auto", "refresh"})
 CONFIG_VERSION = 2
+MAX_LAYOUT_DEPTH = 16
 
 
 class DashboardError(ValueError):
@@ -104,113 +105,137 @@ class DashboardSpec:
 def parse_widget(data: dict[str, Any]) -> Widget:
     """Instantiates a FolioCast v2 Widget from JSON."""
     wtype = str(data.get("type") or "").strip().lower()
-    if wtype == "header":
-        return HeaderWidget(
-            badge=str(data.get("badge", "FOLIOCAST")),
-            title=str(data.get("title", "{site.name}")),
-            subtitle=str(data.get("subtitle", "{site.region}")),
-            show_time=bool(data.get("show_time", True)),
-            show_battery=bool(data.get("show_battery", True)),
-            show_date=bool(data.get("show_date", True)),
-            show_brightness=bool(data.get("show_brightness", True)),
-            show_refresh=bool(data.get("show_refresh", True)),
-            show_divider=bool(data.get("show_divider", True)),
-        )
-    if wtype in ("transit_departures", "transit_hero", "transit_bar"):
-        default_style = "bar" if wtype == "transit_bar" else "hero"
-        return TransitDeparturesWidget(
-            feed=str(data.get("feed", "njt_bus")),
-            style=str(data.get("style", default_style)),
-            title=str(data.get("title", "")),
-            max_stops=int(data.get("max_stops", 2)),
-            max_departures=int(data.get("max_departures", 5)),
-        )
-    if wtype in ("micromobility", "micromobility_hero", "micromobility_bar"):
-        default_style = "bar" if wtype == "micromobility_bar" else "hero"
-        return MicromobilityWidget(
-            feed=str(data.get("feed", "citibike")),
-            style=str(data.get("style", default_style)),
-            title=str(data.get("title", "")),
-            max_stations=(
-                int(data["max_stations"])
-                if data.get("max_stations") is not None
-                else None
-            ),
-        )
-    if wtype == "weather_hero":
-        return WeatherHeroWidget(
-            feed=str(data.get("feed", "weather")),
-            show_details=bool(data.get("show_details", True)),
-            border=bool(data.get("border", True)),
-        )
-    if wtype == "precip_card":
-        return PrecipCardWidget(
-            feed=str(data.get("feed", "weather")),
-            title=str(data.get("title", "PRECIPITATION")),
-            subtitle=str(data.get("subtitle", "Rain probability today")),
-            badge=str(data.get("badge", "TODAY")),
-            border=bool(data.get("border", True)),
-        )
-    if wtype == "weather_forecast":
-        return WeatherForecastWidget(
-            feed=str(data.get("feed", "weather")),
-            days=int(data.get("days", 4)),
-            border=bool(data.get("border", True)),
-        )
-    if wtype == "metric_card":
-        return MetricCardWidget(
-            title=str(data.get("title", "METRIC")),
-            value=data.get("value"),
-            feed=data.get("feed"),
-            path=str(data.get("path", "")),
-            source=data.get("source"),
-            unit=str(data.get("unit", "")),
-            subtitle=str(data.get("subtitle", "")),
-            badge=data.get("badge"),
-            border=bool(data.get("border", True)),
-        )
-    if wtype == "entity_list":
-        return EntityListWidget(
-            entities=list(data.get("entities") or []),
-            feed=data.get("feed"),
-            title=str(data.get("title", "")),
-            border=bool(data.get("border", True)),
-        )
-    if wtype == "text_notice":
-        return TextNoticeWidget(
-            title=str(data.get("title", "NOTICE")),
-            body=str(data.get("body", "")),
-            border=bool(data.get("border", True)),
-            badge=data.get("badge", "NOTICE"),
-        )
-    if wtype == "button_bar":
-        raw_btns = data.get("buttons")
-        btns = (
-            [(str(b[0]), str(b[1])) for b in raw_btns]
-            if isinstance(raw_btns, list)
-            else None
-        )
-        return ButtonBarWidget(buttons=btns)
+    try:
+        if wtype == "header":
+            return HeaderWidget(
+                badge=str(data.get("badge", "FOLIOCAST")),
+                title=str(data.get("title", "{site.name}")),
+                subtitle=str(data.get("subtitle", "{site.region}")),
+                show_time=bool(data.get("show_time", True)),
+                show_battery=bool(data.get("show_battery", True)),
+                show_date=bool(data.get("show_date", True)),
+                show_brightness=bool(data.get("show_brightness", True)),
+                show_refresh=bool(data.get("show_refresh", True)),
+                show_divider=bool(data.get("show_divider", True)),
+            )
+        if wtype in ("transit_departures", "transit_hero", "transit_bar"):
+            default_style = "bar" if wtype == "transit_bar" else "hero"
+            return TransitDeparturesWidget(
+                feed=str(data.get("feed", "njt_bus")),
+                style=str(data.get("style", default_style)),
+                title=str(data.get("title", "")),
+                max_stops=int(data.get("max_stops", 2)),
+                max_departures=int(data.get("max_departures", 5)),
+            )
+        if wtype in ("micromobility", "micromobility_hero", "micromobility_bar"):
+            default_style = "bar" if wtype == "micromobility_bar" else "hero"
+            return MicromobilityWidget(
+                feed=str(data.get("feed", "citibike")),
+                style=str(data.get("style", default_style)),
+                title=str(data.get("title", "")),
+                max_stations=(
+                    int(data["max_stations"])
+                    if data.get("max_stations") is not None
+                    else None
+                ),
+            )
+        if wtype == "weather_hero":
+            return WeatherHeroWidget(
+                feed=str(data.get("feed", "weather")),
+                show_details=bool(data.get("show_details", True)),
+                border=bool(data.get("border", True)),
+            )
+        if wtype == "precip_card":
+            return PrecipCardWidget(
+                feed=str(data.get("feed", "weather")),
+                title=str(data.get("title", "PRECIPITATION")),
+                subtitle=str(data.get("subtitle", "Rain probability today")),
+                badge=str(data.get("badge", "TODAY")),
+                border=bool(data.get("border", True)),
+            )
+        if wtype == "weather_forecast":
+            return WeatherForecastWidget(
+                feed=str(data.get("feed", "weather")),
+                days=int(data.get("days", 4)),
+                border=bool(data.get("border", True)),
+            )
+        if wtype == "metric_card":
+            return MetricCardWidget(
+                title=str(data.get("title", "METRIC")),
+                value=data.get("value"),
+                feed=data.get("feed"),
+                path=str(data.get("path", "")),
+                source=data.get("source"),
+                unit=str(data.get("unit", "")),
+                subtitle=str(data.get("subtitle", "")),
+                badge=data.get("badge"),
+                border=bool(data.get("border", True)),
+            )
+        if wtype == "entity_list":
+            raw_entities = data.get("entities") or []
+            if not isinstance(raw_entities, list) or not all(
+                isinstance(e, dict) for e in raw_entities
+            ):
+                raise DashboardError("entity_list.entities must be a list of objects")
+            return EntityListWidget(
+                entities=list(raw_entities),
+                feed=data.get("feed"),
+                title=str(data.get("title", "")),
+                border=bool(data.get("border", True)),
+            )
+        if wtype == "text_notice":
+            return TextNoticeWidget(
+                title=str(data.get("title", "NOTICE")),
+                body=str(data.get("body", "")),
+                border=bool(data.get("border", True)),
+                badge=data.get("badge", "NOTICE"),
+            )
+        if wtype == "button_bar":
+            raw_btns = data.get("buttons")
+            btns: list[tuple[str, str]] | None = None
+            if isinstance(raw_btns, list):
+                btns = []
+                for idx, b in enumerate(raw_btns):
+                    if not isinstance(b, (list, tuple)) or len(b) < 2:
+                        raise DashboardError(
+                            f"button_bar.buttons[{idx}] must be a [label, view] pair"
+                        )
+                    btns.append((str(b[0]), str(b[1])))
+            elif raw_btns is not None:
+                raise DashboardError("button_bar.buttons must be a list")
+            return ButtonBarWidget(buttons=btns)
+    except DashboardError:
+        raise
+    except (TypeError, ValueError, IndexError) as e:
+        raise DashboardError(f"Invalid {wtype!r} widget configuration: {e}") from e
     raise DashboardError(f"Unknown widget type: {wtype!r}")
 
 
-def parse_layout_node(data: dict[str, Any]) -> LayoutNode:
+def parse_layout_node(data: dict[str, Any], _depth: int = 0) -> LayoutNode:
     """Recursively builds a layout tree with explicit axis-specific sizing."""
+    if _depth > MAX_LAYOUT_DEPTH:
+        raise DashboardError(f"Layout nesting exceeds maximum depth {MAX_LAYOUT_DEPTH}")
     if not isinstance(data, dict):
         raise DashboardError("Layout node must be a JSON object")
 
     node_type = str(data.get("type") or "").strip().lower()
-    flex = float(data.get("flex", 1.0))
-    fixed_width = int(data["width"]) if data.get("width") is not None else None
-    fixed_height = int(data["height"]) if data.get("height") is not None else None
-    has_padding = "padding" in data
-    padding = int(data["padding"]) if has_padding else 0
-    padding_x = int(data["padding_x"]) if "padding_x" in data else None
-    padding_y = int(data["padding_y"]) if "padding_y" in data else None
-    gap = int(data.get("gap", 0))
+    try:
+        flex = float(data.get("flex", 1.0))
+        fixed_width = int(data["width"]) if data.get("width") is not None else None
+        fixed_height = int(data["height"]) if data.get("height") is not None else None
+        has_padding = "padding" in data
+        padding = int(data["padding"]) if has_padding else 0
+        padding_x = int(data["padding_x"]) if "padding_x" in data else None
+        padding_y = int(data["padding_y"]) if "padding_y" in data else None
+        gap = int(data.get("gap", 0))
+    except (TypeError, ValueError) as e:
+        raise DashboardError(f"Invalid layout dimensions on {node_type!r}: {e}") from e
 
     if node_type == "vstack":
-        children = [parse_layout_node(c) for c in data.get("children", [])]
+        raw_children = data.get("children", [])
+        if not isinstance(raw_children, list):
+            raise DashboardError("vstack.children must be a list")
+        children = [parse_layout_node(c, _depth + 1) for c in raw_children]
         return VStack(
             children=children,
             flex=flex,
@@ -222,7 +247,10 @@ def parse_layout_node(data: dict[str, Any]) -> LayoutNode:
             gap=gap,
         )
     if node_type == "hstack":
-        children = [parse_layout_node(c) for c in data.get("children", [])]
+        raw_children = data.get("children", [])
+        if not isinstance(raw_children, list):
+            raise DashboardError("hstack.children must be a list")
+        children = [parse_layout_node(c, _depth + 1) for c in raw_children]
         return HStack(
             children=children,
             flex=flex,
@@ -239,12 +267,16 @@ def parse_layout_node(data: dict[str, Any]) -> LayoutNode:
             child_raw = {"type": "vstack", "children": data["children"]}
         if not child_raw:
             raise DashboardError("Box container must have 'child' or 'children'")
-        box_pad = int(data["padding"]) if has_padding else 8
+        try:
+            box_pad = int(data["padding"]) if has_padding else 8
+            radius = int(data.get("radius", 6))
+        except (TypeError, ValueError) as e:
+            raise DashboardError(f"Invalid box properties: {e}") from e
         return Box(
-            child=parse_layout_node(child_raw),
+            child=parse_layout_node(child_raw, _depth + 1),
             border=bool(data.get("border", True)),
             fill=data.get("fill"),
-            radius=int(data.get("radius", 6)),
+            radius=radius,
             padding=box_pad,
             padding_x=padding_x,
             padding_y=padding_y,
@@ -268,6 +300,11 @@ def validate_dashboard_spec(data: Any) -> DashboardSpec:
     """Validates raw v2 dashboard JSON and returns a DashboardSpec."""
     if not isinstance(data, dict):
         raise DashboardError("Dashboard specification must be a JSON object")
+    version = data.get("version", CONFIG_VERSION)
+    if isinstance(version, bool) or version != CONFIG_VERSION:
+        raise DashboardError(
+            f"Dashboard version: only version {CONFIG_VERSION} is supported"
+        )
     did = str(data.get("id") or "").strip().lower()
     if not did or not DASHBOARD_ID_RE.match(did):
         raise DashboardError(
@@ -294,7 +331,7 @@ def validate_dashboard_spec(data: Any) -> DashboardSpec:
         title=title,
         button_label=str(data.get("button_label") or "").strip(),
         description=str(data.get("description") or "").strip(),
-        version=int(data.get("version", CONFIG_VERSION)),
+        version=CONFIG_VERSION,
         layout_data=layout_data,
         explicit_feeds=explicit_feeds,
     )
@@ -526,15 +563,20 @@ class DashboardRegistry:
                 dirs.append(fb)
         return dirs
 
+    def _builtin_map(self) -> dict[str, DashboardSpec]:
+        return {
+            spec.id: spec
+            for spec in (
+                _builtin_transit_bus_spec(),
+                _builtin_transit_rail_spec(),
+                _builtin_transit_path_spec(),
+                _builtin_micromobility_spec(),
+                _builtin_weather_spec(),
+            )
+        }
+
     def _init_builtins(self) -> None:
-        for spec in (
-            _builtin_transit_bus_spec(),
-            _builtin_transit_rail_spec(),
-            _builtin_transit_path_spec(),
-            _builtin_micromobility_spec(),
-            _builtin_weather_spec(),
-        ):
-            self._dashboards[spec.id] = spec
+        self._dashboards.update(self._builtin_map())
 
     def list_ids(self) -> list[str]:
         self.reload_custom_dashboards()
@@ -547,23 +589,35 @@ class DashboardRegistry:
 
     def get(self, dashboard_id: str) -> DashboardSpec | None:
         did = (dashboard_id or "").strip().lower()
+        if not did:
+            return None
+        need_reload = False
         with self._lock:
             spec = self._dashboards.get(did)
-            if spec and spec.file_path and os.path.exists(spec.file_path):
-                try:
-                    mtime = os.path.getmtime(spec.file_path)
-                    if mtime > spec.file_mtime:
-                        with open(spec.file_path, encoding="utf-8") as f:
-                            updated = validate_dashboard_spec(json.load(f))
-                        updated.file_path = spec.file_path
-                        updated.file_mtime = mtime
-                        if updated.id != did:
-                            self._dashboards.pop(did, None)
-                        self._dashboards[updated.id] = updated
-                        return updated if updated.id == did else None
-                except Exception as e:
-                    logger.warning("Hot-reload error for dashboard %s: %s", did, e)
-            return spec
+            if spec is None:
+                need_reload = True
+            elif spec.file_path:
+                if not os.path.exists(spec.file_path):
+                    need_reload = True
+                else:
+                    try:
+                        mtime = os.path.getmtime(spec.file_path)
+                        if mtime > spec.file_mtime:
+                            with open(spec.file_path, encoding="utf-8") as f:
+                                updated = validate_dashboard_spec(json.load(f))
+                            updated.file_path = spec.file_path
+                            updated.file_mtime = mtime
+                            if updated.id != did:
+                                self._dashboards.pop(did, None)
+                            self._dashboards[updated.id] = updated
+                            return updated if updated.id == did else None
+                    except Exception as e:
+                        logger.warning("Hot-reload error for dashboard %s: %s", did, e)
+            if not need_reload:
+                return spec
+        self.reload_custom_dashboards()
+        with self._lock:
+            return self._dashboards.get(did)
 
     def list_all(self) -> list[DashboardSpec]:
         self.reload_custom_dashboards()
@@ -659,15 +713,17 @@ class DashboardRegistry:
                 except Exception as e:
                     logger.warning("Failed to load dashboard from %s: %s", path, e)
         with self._lock:
+            builtins = self._builtin_map()
             stale_ids = [
                 did
                 for did, spec in self._dashboards.items()
-                if not spec.is_builtin
-                and spec.file_path
-                and spec.file_path not in seen_paths
+                if spec.file_path and spec.file_path not in seen_paths
             ]
             for did in stale_ids:
-                self._dashboards.pop(did, None)
+                if did in builtins:
+                    self._dashboards[did] = builtins[did]
+                else:
+                    self._dashboards.pop(did, None)
 
     def render(self, dashboard_id: str, draw: Any, ctx: RenderContext) -> bool:
         """Renders the declarative dashboard tree onto draw; draws honest error card on failure."""

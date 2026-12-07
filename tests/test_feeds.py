@@ -324,6 +324,94 @@ class TestFeedsConfigAndManager(IsolatedConfigMixin, unittest.TestCase):
                 with self.assertRaises(feeds.FeedStorageError):
                     fstore.save_config(feeds.default_feeds_config())
 
+    def test_secret_preservation_strict_validation_close_and_parallel_fetch(self):
+        with tempfile.TemporaryDirectory() as td:
+            fstore = feeds.FeedConfigStore(path=os.path.join(td, "feeds.json"))
+            sstore = site_config.SiteConfigStore(path=os.path.join(td, "site.json"))
+            mgr = feeds.FeedManager(store=fstore, site_store=sstore)
+
+            # Save a feed with secrets in top-level field, headers, and URL query
+            fstore.upsert_feed(
+                "secret_api",
+                {
+                    "type": "http_json",
+                    "url": "https://api.example/v1?api_key=real_url_key",
+                    "password": "real_password",
+                    "headers": {
+                        "Authorization": "Bearer real_tok",
+                        "Cookie": "sid=real_cookie",
+                        "X-Custom": "plain",
+                    },
+                },
+            )
+            listed = mgr.list_feeds()["secret_api"]
+            self.assertEqual(listed["password"], "***")
+            self.assertEqual(listed["headers"]["Authorization"], "***")
+            self.assertEqual(listed["headers"]["Cookie"], "***")
+            self.assertEqual(listed["headers"]["X-Custom"], "plain")
+            self.assertNotIn("real_url_key", listed["url"])
+            self.assertIn("REDACTED", listed["url"])
+
+            # Round-tripping the sanitized spec via save_config preserves real secrets!
+            roundtrip = {"version": 2, "feeds": mgr.list_feeds()}
+            roundtrip["feeds"]["secret_api"]["cache_ttl"] = 120
+            fstore.save_config(roundtrip)
+            stored = fstore.get()["feeds"]["secret_api"]
+            self.assertEqual(stored["password"], "real_password")
+            self.assertEqual(stored["headers"]["Authorization"], "Bearer real_tok")
+            self.assertEqual(stored["headers"]["Cookie"], "sid=real_cookie")
+            self.assertEqual(
+                stored["url"], "https://api.example/v1?api_key=real_url_key"
+            )
+
+            # Strict numeric/type validation rejects bad fields before persistence
+            for bad_field in (
+                {"cache_ttl": True},
+                {"cache_ttl": "fast"},
+                {"cache_ttl": 0},
+                {"timeout": float("nan")},
+                {"timeout": 999},
+                {"latitude": 120.0},
+                {"headers": ["not-a-dict"]},
+                {"stops": ["not-a-dict-item"]},
+                {"routes": "not-a-list"},
+            ):
+                bad_spec = {
+                    "type": "http_json",
+                    "url": "https://a.example",
+                    **bad_field,
+                }
+                with self.assertRaises(feeds.FeedConfigError):
+                    feeds.validate_feeds_config(
+                        {"version": 2, "feeds": {"bad": bad_spec}}
+                    )
+
+            # Replaced/removed providers have close() invoked
+            closed = []
+
+            class _CloseTrackProvider(feeds.FeedProvider):
+                def fetch(self, site, **kw):
+                    return observations.Observation(
+                        data={"ok": True}, status=observations.STATUS_OK
+                    )
+
+                def close(self):
+                    closed.append(self.feed_id)
+
+            p1 = _CloseTrackProvider("t1")
+            p2 = _CloseTrackProvider("t2")
+            mgr.register_provider("t1", p1)
+            mgr.register_provider("t2", p2)
+            # Parallel fetch_many executes multiple feeds cleanly
+            res = mgr.fetch_many(["t1", "t2"])
+            self.assertEqual(res["t1"].status, observations.STATUS_OK)
+            self.assertEqual(res["t2"].status, observations.STATUS_OK)
+            # Bumping feeds generation drops custom providers not in config and calls close()
+            fstore.upsert_feed("extra", {"type": "static", "data": {"x": 1}})
+            mgr.list_feeds()
+            self.assertIn("t1", closed)
+            self.assertIn("t2", closed)
+
 
 if __name__ == "__main__":
     unittest.main()
