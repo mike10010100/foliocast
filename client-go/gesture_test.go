@@ -217,3 +217,38 @@ func TestGestureDetectorLogAndNilCallbacks(t *testing.T) {
 		gd2.TriggerTap(time.Now().Add(time.Duration(i*20) * time.Millisecond))
 	}
 }
+
+func TestGestureDetector_SlowTapDoesNotDoubleFire(t *testing.T) {
+	cfg := DefaultGestureConfig()
+	cfg.InactivityTimeout = 25 * time.Millisecond
+	cfg.DebounceDuration = 10 * time.Millisecond
+	cfg.DoubleTapWindow = 300 * time.Millisecond
+	gd := NewGestureDetector(cfg)
+	defer gd.Stop()
+
+	var mu sync.Mutex
+	brightHits := 0
+	gd.OnBrightnessTap = func(x, y int32) {
+		mu.Lock()
+		brightHits++
+		mu.Unlock()
+	}
+
+	// Finger down on brightness button (580, 32)
+	gd.ProcessEvent(RawEventMsg{EvType: EV_ABS, EvCode: ABS_MT_TRACKING_ID, EvValue: 1})
+	gd.ProcessEvent(RawEventMsg{EvType: EV_ABS, EvCode: ABS_MT_POSITION_X, EvValue: 580})
+	gd.ProcessEvent(RawEventMsg{EvType: EV_ABS, EvCode: ABS_MT_POSITION_Y, EvValue: 32})
+
+	// Wait past InactivityTimeout + DebounceDuration so inactivity fires first
+	time.Sleep(55 * time.Millisecond)
+
+	// Finger lifts: digitizer emits coordinate jitter right before release
+	gd.ProcessEvent(RawEventMsg{EvType: EV_ABS, EvCode: ABS_MT_POSITION_X, EvValue: 581})
+	gd.ProcessEvent(RawEventMsg{EvType: EV_ABS, EvCode: ABS_MT_TRACKING_ID, EvValue: -1})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if brightHits != 1 {
+		t.Fatalf("slow tap fired brightness %d times, want 1", brightHits)
+	}
+}

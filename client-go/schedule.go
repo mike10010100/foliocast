@@ -62,7 +62,7 @@ func (tc *TrackerClient) noteTouch() {
 // overlay's fast-poll hold is active, else the server's advice, else a
 // fallback (see fallbackPollInterval).
 func (tc *TrackerClient) getNextPollInterval(serverIntervalSec int) time.Duration {
-	now := time.Now()
+	now := wallNowFn()
 	o := tc.overlayNow()
 	if o.FastPoll(now) {
 		return PeakPollInterval

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -33,6 +34,12 @@ var (
 
 	otaHTTPClient = &http.Client{
 		Timeout: 180 * time.Second,
+		Transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
+			ResponseHeaderTimeout: 30 * time.Second,
+			IdleConnTimeout:       25 * time.Second,
+			MaxIdleConns:          2,
+		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -51,7 +58,13 @@ func isOTABackoff(sha string) bool {
 	if !ok {
 		return false
 	}
-	return time.Now().Before(entry.nextAttempt)
+	return wallNowFn().Before(entry.nextAttempt.Round(0))
+}
+
+func clearOTABackoffs() {
+	otaBackoffMu.Lock()
+	otaBackoffs = make(map[string]*otaBackoffEntry)
+	otaBackoffMu.Unlock()
 }
 
 func recordOTAFailure(sha string) {
@@ -60,11 +73,12 @@ func recordOTAFailure(sha string) {
 	}
 	otaBackoffMu.Lock()
 	defer otaBackoffMu.Unlock()
+	now := wallNowFn()
 	entry, ok := otaBackoffs[sha]
 	if !ok {
 		delay := 5 * time.Minute
 		otaBackoffs[sha] = &otaBackoffEntry{
-			nextAttempt: time.Now().Add(delay),
+			nextAttempt: now.Add(delay),
 			delay:       delay,
 		}
 	} else {
@@ -73,7 +87,7 @@ func recordOTAFailure(sha string) {
 			newDelay = 6 * time.Hour
 		}
 		entry.delay = newDelay
-		entry.nextAttempt = time.Now().Add(newDelay)
+		entry.nextAttempt = now.Add(newDelay)
 	}
 }
 
@@ -98,8 +112,9 @@ func getOwnExeSHA() string {
 func (tc *TrackerClient) logUntrustedResponse(err error) {
 	lastUntrustedLogMu.Lock()
 	defer lastUntrustedLogMu.Unlock()
-	if time.Since(lastUntrustedLog) >= time.Minute {
-		lastUntrustedLog = time.Now()
+	now := wallNowFn()
+	if now.Sub(lastUntrustedLog.Round(0)) >= time.Minute {
+		lastUntrustedLog = now
 		tc.logRemote(fmt.Sprintf("WARNING: Untrusted response from %s: %v", tc.getServerURL(), err))
 	}
 }
@@ -243,6 +258,9 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 	if err != nil || serverSHA == "" {
 		return false
 	}
+	if serverVer != "" && !otasig.IsNewer(serverVer, Version) {
+		return false
+	}
 	ownSHA := getOwnExeSHA()
 	if ownSHA != "" && serverSHA == ownSHA {
 		return false
@@ -353,6 +371,7 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 
 	rebuiltArgs := buildReexecArgs(os.Args, server, tc.getViewMode(), tc.isManualViewActive())
 	tc.logRemote(fmt.Sprintf("OTA update successful! Hot-reloading into v%s via syscall.Exec...", manifest.Version))
+	tc.flushLogs(ctx)
 	if err := sysExec(BinaryPath, rebuiltArgs, os.Environ()); err != nil {
 		tc.logRemote(fmt.Sprintf("syscall.Exec failed: %v", err))
 		recordOTAFailure(serverSHA)
@@ -435,18 +454,18 @@ func (tc *TrackerClient) fetchAndDrawDashboard(ctx context.Context, exitCancel c
 		}
 	}
 
-	tc.recordPollSuccess()
-
 	serverVer := resp.Header.Get("X-FolioCast-Version")
 	serverSHA := resp.Header.Get("X-FolioCast-SHA256")
 
 	if resp.StatusCode == 205 {
+		tc.recordPollSuccess()
 		tc.logRemote("Server sent HTTP 205 Stop signal. Exiting cleanly...")
 		exitCancel()
 		return 0
 	}
 
 	if resp.StatusCode == http.StatusNotModified {
+		tc.recordPollSuccess()
 		pollSec := parsePollInterval(resp.Header.Get("X-FolioCast-Poll-Interval"))
 		tc.applyResponsePolicy(resp.Header.Get(PolicyHeader), pollSec)
 		tc.processControlHeaders(ctx, resp.Header)
@@ -457,8 +476,11 @@ func (tc *TrackerClient) fetchAndDrawDashboard(ctx context.Context, exitCancel c
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		tc.recordPollFailure(ctx)
 		return 0
 	}
+
+	tc.recordPollSuccess()
 
 	serverPollSec := parsePollInterval(resp.Header.Get("X-FolioCast-Poll-Interval"))
 	tc.applyResponsePolicy(resp.Header.Get(PolicyHeader), serverPollSec)
@@ -537,6 +559,10 @@ func (tc *TrackerClient) processControlHeaders(ctx context.Context, header http.
 	if want := strings.ToLower(strings.TrimSpace(header.Get("X-FolioCast-Mode"))); want != "" && want != currentModeName() {
 		if flags := modeFlags(want); flags != nil {
 			tc.logRemote(fmt.Sprintf("Server requested run mode %q; relaunching.", want))
+			tc.flushLogs(ctx)
+			if want == "oneshot" && (currentRunMode == ModeSleep || currentRunMode == ModeSleepSuspend) {
+				tc.cleanup()
+			}
 			rebuiltArgs := buildReexecArgs(stripModeFlags(os.Args), tc.getServerURL(), tc.getViewMode(), tc.isManualViewActive())
 			rebuiltArgs = append(rebuiltArgs, flags...)
 			if err := sysExec(BinaryPath, rebuiltArgs, os.Environ()); err != nil {

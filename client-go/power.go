@@ -52,13 +52,25 @@ func (tc *TrackerClient) armSysfsWake(in time.Duration) bool {
 	return true
 }
 
+// wallNowFn returns the current wall-clock time with any monotonic clock
+// reading stripped via Round(0). On Linux, Go's monotonic clock (CLOCK_MONOTONIC)
+// pauses during suspend-to-RAM, so elapsed durations and deadlines spanning
+// /sys/power/state suspend must compare wall-clock timestamps. Seam for tests.
+var wallNowFn = func() time.Time {
+	return time.Now().Round(0)
+}
+
 // enterSuspend writes "mem" to /sys/power/state. It blocks until the device
-// resumes (RTC alarm or user input), returning the elapsed time. On failure it
-// returns the error.
+// resumes (RTC alarm or user input), returning the elapsed wall-clock time.
+// On failure it returns the error.
 func (tc *TrackerClient) enterSuspend() (time.Duration, error) {
-	start := time.Now()
+	start := wallNowFn()
 	err := osWriteFile(powerStatePath, []byte("mem"), 0644)
-	return time.Since(start), err
+	elapsed := wallNowFn().Sub(start)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	return elapsed, err
 }
 
 // rtcAlarmStillArmed reports whether the RTC wake alarm is still programmed after
@@ -119,6 +131,10 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 		}
 		lipcSet("com.lab126.powerd", "preventScreenSaver", "1")
 		serverPollSec := tc.fetchAndDrawDashboard(ctx, cancel)
+		if ctx.Err() != nil {
+			tc.cleanup()
+			return
+		}
 		// Sleep mode follows the *schedule's* cadence, deliberately ignoring the
 		// resident-mode "fast poll" hold. Otherwise an off-peak data tap held the
 		// device awake for 10 minutes showing the idle face -- while the button
@@ -126,24 +142,28 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 		// keeps us awake and interactive.
 		interval := time.Duration(serverPollSec) * time.Second
 		if serverPollSec <= 0 {
-			interval = tc.getNextPollInterval(serverPollSec)
+			tc.mu.Lock()
+			p, lastPoll, failures := tc.policy, tc.lastPollSec, tc.consecutiveFailures
+			tc.mu.Unlock()
+			interval = fallbackPollInterval(wallNowFn(), p, lastPoll, failures)
 		}
 
 		policy := tc.currentPolicy()
+		now := wallNowFn()
 		if !allowSuspend || !policy.Suspend || interval < minSuspendInterval {
-			waitInterval := policy.clampToBoundary(time.Now(), interval)
+			waitInterval := policy.clampToBoundary(now, alignDelay(now, interval))
 			tc.logRemote(fmt.Sprintf("Sleep mode: staying awake for %s (allow=%v, suspend=%v).", waitInterval.Round(time.Second), allowSuspend, policy.Suspend))
-			if !tc.sleepWallClock(ctx, waitInterval) {
+			if !tc.waitOrInteract(ctx, cancel, waitInterval, policy) {
 				tc.cleanup()
 				return
 			}
 			continue
 		}
 
-		wakeInterval := policy.clampToBoundary(time.Now(), interval)
+		wakeInterval := policy.clampToBoundary(now, interval)
 		if wakeInterval < minSuspendInterval {
 			tc.logRemote(fmt.Sprintf("Sleep mode: boundary wake in %s (< minSuspendInterval); staying awake.", wakeInterval.Round(time.Second)))
-			if !tc.sleepWallClock(ctx, wakeInterval) {
+			if !tc.waitOrInteract(ctx, cancel, wakeInterval, policy) {
 				tc.cleanup()
 				return
 			}
@@ -159,6 +179,13 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 			tc.logRemote("Sleep mode: framework stopped, screensaver unloaded.")
 		}
 
+		// Wait for any active diagnostics (notably probeRTCWake which mutates
+		// /sys/class/rtc/rtc0/wakealarm) before arming the RTC and dropping Wi-Fi.
+		if !tc.waitPendingDiagnostics(ctx) || ctx.Err() != nil {
+			tc.cleanup()
+			return
+		}
+
 		// Touch cannot wake this SoC (the Parade driver never arms its IRQ for
 		// wake, and the touch rails are cut in suspend), so we do not arm it.
 		// The power button is the wake source; pressing it starts an interaction
@@ -168,7 +195,7 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 		if !tc.armSysfsWake(wakeInterval) {
 			tc.logRemote("Sleep mode: could not arm RTC; wall-clock wait.")
 			tc.setWireless(true)
-			if !tc.sleepWallClock(ctx, wakeInterval) {
+			if !tc.waitOrInteract(ctx, cancel, wakeInterval, policy) {
 				tc.cleanup()
 				return
 			}
@@ -176,13 +203,22 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 		}
 
 		tc.logRemote(fmt.Sprintf("Sleep mode: suspending for %s (rtc armed, face=%s).", wakeInterval.Round(time.Second), tc.getPresentation()))
+		tc.flushLogs(ctx)
+		tc.closeIdleConnections()
 		tc.setWireless(false)
-		time.Sleep(suspendSettleDelay)
+		if !sleepWithContext(ctx, suspendSettleDelay) {
+			tc.disarmRTC()
+			tc.setWireless(true)
+			tc.cleanup()
+			return
+		}
 		elapsed, err := tc.enterSuspend()
+		tc.closeIdleConnections()
 		tc.setWireless(true)
 		if err != nil {
+			tc.disarmRTC()
 			tc.logRemote(fmt.Sprintf("Sleep mode: suspend failed (%v) after %s; wall-clock wait.", err, elapsed.Round(time.Second)))
-			if !tc.sleepWallClock(ctx, wakeInterval) {
+			if !tc.waitOrInteract(ctx, cancel, wakeInterval, policy) {
 				tc.cleanup()
 				return
 			}
@@ -193,12 +229,9 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 		// means a person woke us by pressing the power button, not the schedule.
 		if tc.rtcAlarmStillArmed() {
 			tc.disarmRTC()
+			tc.drainPowerWake()
 			tc.logRemote(fmt.Sprintf("Power-button wake after %s: starting interactive session.", elapsed.Round(time.Second)))
-			sessionTimeout := policy.Session
-			if interactionHoldDuration != 90*time.Second || sessionTimeout == 0 {
-				sessionTimeout = interactionHoldDuration
-			}
-			if !tc.interactionAwake(ctx, cancel, sessionTimeout) {
+			if !tc.runInteractiveSession(ctx, cancel, policy) {
 				tc.cleanup()
 				return
 			}
@@ -208,22 +241,69 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 	}
 }
 
+func (tc *TrackerClient) isInteractiveFace() bool {
+	return tc.getPresentation() == "interactive" || tc.inSession()
+}
+
+func (tc *TrackerClient) waitOrInteract(ctx context.Context, cancel context.CancelFunc, d time.Duration, policy Policy) bool {
+	ok, powerWake := tc.sleepWallClockWake(ctx, d)
+	if !ok {
+		return false
+	}
+	if powerWake && !tc.isInteractiveFace() {
+		return tc.runInteractiveSession(ctx, cancel, policy)
+	}
+	return true
+}
+
+func (tc *TrackerClient) runInteractiveSession(ctx context.Context, cancel context.CancelFunc, policy Policy) bool {
+	sessionTimeout := policy.Session
+	if interactionHoldDuration != 90*time.Second || sessionTimeout == 0 {
+		sessionTimeout = interactionHoldDuration
+	}
+	return tc.interactionAwake(ctx, cancel, sessionTimeout)
+}
+
+func (tc *TrackerClient) drainPowerWake() {
+	for {
+		select {
+		case <-tc.powerWakeCh:
+		default:
+			return
+		}
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 // waitForNetwork waits until the default route is reachable, so a fetch right
 // after resume doesn't fail before Wi-Fi has re-associated. Bounded so it can't
 // hang; the caller still proceeds and lets the fetch retry if it times out.
 func (tc *TrackerClient) waitForNetwork(ctx context.Context) bool {
 	for i := 0; i < 20; i++ {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return false
-		default:
 		}
 		if checkNetworkFn(ctx) {
 			return true
 		}
-		time.Sleep(500 * time.Millisecond)
+		if !sleepWithContext(ctx, 500*time.Millisecond) {
+			return false
+		}
 	}
-	return true
+	return ctx.Err() == nil
 }
 
 // checkNetworkFn reports whether the network looks usable. Seam for tests.
@@ -247,5 +327,22 @@ func (tc *TrackerClient) sleepWallClock(ctx context.Context, d time.Duration) bo
 		return true
 	case <-tc.refreshCh:
 		return true
+	}
+}
+
+// sleepWallClockWake waits `d`, interruptible by ctx, forced refresh taps, or
+// a power-key press on an idle/dormant screen.
+func (tc *TrackerClient) sleepWallClockWake(ctx context.Context, d time.Duration) (ok bool, powerWake bool) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false, false
+	case <-timer.C:
+		return true, false
+	case <-tc.refreshCh:
+		return true, false
+	case <-tc.powerWakeCh:
+		return true, true
 	}
 }

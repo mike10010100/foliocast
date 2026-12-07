@@ -143,4 +143,38 @@ func TestActionRestartRebootUpdateClearBackup(t *testing.T) {
 	if res, ok := runAction(context.Background(), "clear_backup"); !ok || res != "mocked" {
 		t.Fatalf("unexpected clear_backup result: %s", res)
 	}
+
+	// Lifecycle update clears OTA backoff without killing lab126_gui
+	recordOTAFailure("deadbeef")
+	if !isOTABackoff("deadbeef") {
+		t.Fatal("expected OTA backoff set")
+	}
+	if res, ok := tc.runLifecycleAction(context.Background(), "update"); !ok || !strings.Contains(res, "cleared OTA backoff") {
+		t.Fatalf("unexpected lifecycle update result: (%q, %v)", res, ok)
+	}
+	if isOTABackoff("deadbeef") {
+		t.Error("expected lifecycle update to clear OTA backoffs")
+	}
+}
+
+func TestActionDisableAds_MissingSqlite3(t *testing.T) {
+	orig := execCommandContext
+	defer func() { execCommandContext = orig }()
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		script := ""
+		if len(arg) >= 2 {
+			script = arg[1]
+		}
+		if strings.Contains(script, "command -v sqlite3") {
+			return exec.Command("sh", "-c", "exit 1")
+		}
+		return exec.Command("echo", "done")
+	}
+	res := actionDisableAds(context.Background())
+	if strings.Contains(res, "sqlite3 update:") {
+		t.Fatalf("must not run sqlite3 update when sqlite3 is missing: %s", res)
+	}
+	if !strings.Contains(res, "rm adunits:") {
+		t.Fatalf("expected adunits cleanup, got: %s", res)
+	}
 }

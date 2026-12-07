@@ -202,3 +202,53 @@ func TestClientLog_PostDiagnosticsTruncation(t *testing.T) {
 		t.Fatal("timed out waiting for truncated /diag post")
 	}
 }
+
+func TestClientLog_FlushLogsAndJSONEscapingSizeCap(t *testing.T) {
+	patchRuntime(t)
+
+	var mu sync.Mutex
+	var logs []string
+	var diagBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		switch r.URL.Path {
+		case "/log":
+			logs = append(logs, string(b))
+		case "/diag":
+			diagBody = string(b)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// 1. flushLogs delivers queued messages synchronously before return
+	ctx, cancel := context.WithCancel(context.Background())
+	tc := NewTrackerClient(srv.URL, "auto")
+	tc.startLogSender(ctx)
+	tc.logRemote("pre-suspend-1")
+	tc.logRemote("pre-suspend-2")
+	tc.flushLogs(ctx)
+	mu.Lock()
+	if len(logs) != 2 || logs[0] != "pre-suspend-1" || logs[1] != "pre-suspend-2" {
+		t.Errorf("flushLogs delivered %v, want [pre-suspend-1 pre-suspend-2]", logs)
+	}
+	mu.Unlock()
+	cancel()
+	tc.Wait()
+
+	// 2. HTML-escaped characters (<>&") that expand 6x in JSON still stay <= 64 KiB
+	osReadFile = func(path string) ([]byte, error) {
+		return []byte(strings.Repeat(`<>&"`, 8000)), nil
+	}
+	tc2 := NewTrackerClient(srv.URL, "auto")
+	tc2.postDiagnostics(context.Background(), true)
+	tc2.waitPendingDiagnostics(context.Background())
+	tc2.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(diagBody) == 0 || len(diagBody) > 65536 {
+		t.Fatalf("diag payload size = %d, want 1..65536", len(diagBody))
+	}
+}

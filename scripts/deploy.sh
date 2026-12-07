@@ -29,9 +29,9 @@ VERSION=""
 if [[ -f "VERSION" ]]; then
     VERSION=$(tr -d '[:space:]' < VERSION)
 elif [[ -f "server/version.py" ]]; then
-    VERSION=$(python3 -c "import server.version; print(server.version.VERSION)" 2>/dev/null || true)
+    VERSION=$(PYTHONPATH=server python3 -c "import version; print(version.VERSION)" 2>/dev/null || true)
 elif [[ -f "server/server.py" ]]; then
-    VERSION=$(python3 -c "import server.server; print(server.server.SERVER_VERSION)" 2>/dev/null || true)
+    VERSION=$(PYTHONPATH=server python3 -c "import server; print(server.SERVER_VERSION)" 2>/dev/null || true)
 fi
 
 if [[ -z "${VERSION}" ]]; then
@@ -66,6 +66,9 @@ if [[ ! -s "${OTA_SIGNING_KEY_FILE}" ]]; then
         echo "  Back it up: devices only accept updates signed by this key." >&2
         exit 1
     fi
+else
+    ALLOW_UNSIGNED_OTA=0
+    export ALLOW_UNSIGNED_OTA
 fi
 
 # Docker multi-stage compiles and signs foliocast-arm automatically
@@ -91,9 +94,9 @@ while (( ELAPSED < MAX_WAIT_SECS )); do
         echo "✅ FolioCast is healthy and serving dashboard (took ${ELAPSED}s)."
         break
     fi
-    if [[ "${HEALTH_STATUS}" == "exited" || "${HEALTH_STATUS}" == "dead" ]]; then
+    if [[ "${HEALTH_STATUS}" == "exited" || "${HEALTH_STATUS}" == "dead" || "${HEALTH_STATUS}" == "unhealthy" ]]; then
         echo ""
-        echo "❌ Error: Container '${CONTAINER_NAME}' stopped unexpectedly (status: ${HEALTH_STATUS})." >&2
+        echo "❌ Error: Container '${CONTAINER_NAME}' failed health/startup (status: ${HEALTH_STATUS})." >&2
         docker logs --tail 50 "${CONTAINER_NAME}" >&2 || true
         exit 1
     fi
@@ -113,6 +116,9 @@ if [[ "${HEALTH_STATUS}" != "healthy" ]]; then
         echo "Check logs: docker logs ${CONTAINER_NAME}" >&2
         exit 1
     fi
+else
+    ALLOW_UNSIGNED_OTA=0
+    export ALLOW_UNSIGNED_OTA
 fi
 
 echo "----------------------------------------------------------------------"

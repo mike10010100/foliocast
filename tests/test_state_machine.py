@@ -52,11 +52,15 @@ class TestStateMachineV2(IsolatedConfigMixin, unittest.TestCase):
         self.assertTrue(st_night.suspend)
 
         # interactive=True promotes overnight view to interaction_view ("transit_bus")
+        # and enables realtime arrivals so waking at night shows live data
         st_night_int = state_machine.resolve(
             cfg, datetime(2026, 10, 12, 2, 0, tzinfo=NY), interactive=True
         )
         self.assertEqual(st_night_int.view, "transit_bus")
         self.assertEqual(st_night_int.presentation, "interactive")
+        self.assertTrue(st_night_int.realtime)
+        self.assertFalse(st_night_int.suspend)
+        self.assertFalse(st_night.realtime)
 
     def test_policy_header_v2_and_transitions(self):
         cfg = state_machine.default_config()

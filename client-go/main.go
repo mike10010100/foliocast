@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -51,12 +53,16 @@ type TrackerClient struct {
 	client         *http.Client
 	refreshCh      chan struct{}
 	touchCh        chan struct{}
+	powerWakeCh    chan struct{}
 	logCh          chan string
+	logFlushCh     chan chan struct{}
+	logRunning     atomic.Bool
 	logStarted     sync.Once
 	panelOnce      sync.Once
 	panelSize      PanelSize
 	exitOnPowerKey bool
 	wg             sync.WaitGroup
+	diagWg         sync.WaitGroup
 
 	mu                  sync.Mutex
 	clientID            string
@@ -77,8 +83,15 @@ func NewTrackerClient(server string, initialView string) *TrackerClient {
 	policy := defaultPolicy()
 	var overlay Overlay
 	if initialView != "" && initialView != "auto" {
-		overlay = Overlay{}.Transition(InteractionEvent{Kind: EvViewTap, View: initialView}, time.Now(), policy)
+		overlay = Overlay{}.Transition(InteractionEvent{Kind: EvViewTap, View: initialView}, wallNowFn(), policy)
 		overlay.FastUntil = time.Time{}
+	}
+	transport := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
+		ResponseHeaderTimeout: 10 * time.Second,
+		IdleConnTimeout:       25 * time.Second,
+		MaxIdleConns:          4,
+		MaxIdleConnsPerHost:   2,
 	}
 	return &TrackerClient{
 		clientID:  GetClientID(),
@@ -86,17 +99,26 @@ func NewTrackerClient(server string, initialView string) *TrackerClient {
 		overlay:   overlay,
 		policy:    policy,
 		client: &http.Client{
-			Timeout: 15 * time.Second,
+			Timeout:   15 * time.Second,
+			Transport: transport,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
 		refreshCh:        make(chan struct{}, 1),
 		touchCh:          make(chan struct{}, 1),
+		powerWakeCh:      make(chan struct{}, 1),
 		logCh:            make(chan string, 64),
+		logFlushCh:       make(chan chan struct{}, 1),
 		exitOnPowerKey:   true,
 		presentation:     "interactive",
 		discoveryBackoff: time.Minute,
+	}
+}
+
+func (tc *TrackerClient) closeIdleConnections() {
+	if tc.client != nil {
+		tc.client.CloseIdleConnections()
 	}
 }
 
@@ -192,13 +214,19 @@ func (tc *TrackerClient) setInteracting(v bool) {
 }
 
 func (tc *TrackerClient) interactionAwake(ctx context.Context, cancel context.CancelFunc, d time.Duration) bool {
+	prePolicy := tc.currentPolicy()
+	prePresentation := tc.getPresentation()
 	tc.interact(InteractionEvent{Kind: EvPowerWake})
 	defer func() {
 		tc.interact(InteractionEvent{Kind: EvSessionEnd})
+		tc.restorePostSessionPolicy(prePolicy.Phase, prePolicy.Suspend, prePresentation)
 		if !tc.overlayNow().LightingHeld() {
 			if currB := lipcGet("com.lab126.powerd", "flIntensity"); currB != "" && currB != "0" {
 				lipcSet("com.lab126.powerd", "flIntensity", "0")
+				lipcSet("com.lab126.powerd", "schedAmberLevel", "0")
 				tc.logRemote(fmt.Sprintf("Interactive session ended: cleared frontlight (was %s).", currB))
+			} else if currW := lipcGet("com.lab126.powerd", "schedAmberLevel"); currW != "" && currW != "0" {
+				lipcSet("com.lab126.powerd", "schedAmberLevel", "0")
 			}
 		}
 	}()
@@ -207,10 +235,15 @@ func (tc *TrackerClient) interactionAwake(ctx context.Context, cancel context.Ca
 
 	rendered := false
 	for i := 0; i < 5 && !rendered; i++ {
-		tc.waitForNetwork(ctx)
+		if !tc.waitForNetwork(ctx) {
+			return false
+		}
 		if tc.fetchAndDrawDashboard(ctx, cancel) > 0 {
 			rendered = true
 			break
+		}
+		if ctx.Err() != nil {
+			return false
 		}
 		if !tc.sleepWallClock(ctx, 2*time.Second) {
 			return false
@@ -235,10 +268,16 @@ func (tc *TrackerClient) interactionAwake(ctx context.Context, cancel context.Ca
 			return false
 		case <-timer.C:
 			return true
+		case <-tc.powerWakeCh:
+			tc.logRemote("Interactive session ended early via power button.")
+			return true
 		case <-tc.touchCh:
 			reset()
 		case <-tc.refreshCh:
 			tc.fetchAndDrawDashboard(ctx, cancel)
+			if ctx.Err() != nil {
+				return false
+			}
 			reset()
 		}
 	}
@@ -259,12 +298,12 @@ func (tc *TrackerClient) recordPollFailure(ctx context.Context) {
 	tc.mu.Lock()
 	tc.consecutiveFailures++
 	count := tc.consecutiveFailures
-	now := time.Now()
+	now := wallNowFn()
 	backoff := tc.discoveryBackoff
 	if backoff < time.Minute {
 		backoff = time.Minute
 	}
-	shouldRediscover := count >= 3 && now.Sub(tc.lastDiscoveryTime) >= backoff
+	shouldRediscover := count >= 3 && now.Sub(tc.lastDiscoveryTime.Round(0)) >= backoff
 	if shouldRediscover {
 		tc.lastDiscoveryTime = now
 		tc.discoveryBackoff = backoff * 2
@@ -316,7 +355,9 @@ func run(parent context.Context) {
 
 	serverURL := GetServerURL()
 	initialView := ResolveViewMode(os.Args)
-	ctx, cancel := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	sigCtx, sigStop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer sigStop()
+	ctx, cancel := context.WithCancel(sigCtx)
 	tc := NewTrackerClient(serverURL, initialView)
 	defer func() {
 		cancel()
@@ -326,13 +367,9 @@ func run(parent context.Context) {
 	tc.wg.Add(1)
 	go func() {
 		defer tc.wg.Done()
-		select {
-		case <-parent.Done():
-			return
-		case <-ctx.Done():
-			if parent.Err() == nil {
-				tc.logRemote("OS signal received. Exiting...")
-			}
+		<-ctx.Done()
+		if sigCtx.Err() != nil && parent.Err() == nil {
+			tc.logRemote("OS signal received. Exiting...")
 		}
 	}()
 
@@ -365,6 +402,7 @@ func run(parent context.Context) {
 	if mode == ModeOneshot {
 		tc.logRemote("Oneshot mode: rendering once and exiting.")
 		tc.fetchAndDrawDashboard(ctx, cancel)
+		tc.flushLogs(ctx)
 		return
 	}
 

@@ -17,6 +17,11 @@ func TestResolveServerURL(t *testing.T) {
 		want     string
 	}{
 		{
+			name: "CLI flag with trailing slash trimmed",
+			args: []string{"/tmp/foliocast-arm", "-server", "http://10.0.0.5:8000/"},
+			want: "http://10.0.0.5:8000",
+		},
+		{
 			name: "CLI flag with space",
 			args: []string{"/tmp/foliocast-arm", "-server", "http://10.0.0.5:8000"},
 			want: "http://10.0.0.5:8000",

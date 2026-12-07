@@ -42,10 +42,14 @@ func lipcGet(prop, key string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// cleanup performs full cleanup, resets screensaver, clears screen, and restores Kindle UI
+// cleanup performs full cleanup, disarms any pending RTC alarm, resets screensaver, and restores Kindle UI.
 func (tc *TrackerClient) cleanup() {
 	tc.logRemote("Cleaning up and exiting to Kindle Home...")
+	flushCtx, cancel := context.WithTimeout(context.Background(), logFlushTimeout)
+	tc.flushLogs(flushCtx)
+	cancel()
 
+	tc.disarmRTC()
 	lipcSet("com.lab126.powerd", "preventScreenSaver", "0")
 
 	// Low-power mode stops the Amazon UI framework (lab126_gui) to allow

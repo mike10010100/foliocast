@@ -90,18 +90,20 @@ func GestureConfigForHeight(designH int32) GestureDetectorConfig {
 
 // GestureDetector handles tap recognition, dynamic slot hit-testing, and debouncing.
 type GestureDetector struct {
-	cfg             GestureDetectorConfig
-	curX            int32
-	curY            int32
-	rawX            int32
-	rawY            int32
-	touchActive     bool
-	tapEmitted      bool
-	inactivityTimer *time.Timer
-	singleTapTimer  *time.Timer
-	lastTapTime     time.Time
-	lastTriggerTime time.Time
-	mu              sync.Mutex
+	cfg               GestureDetectorConfig
+	curX              int32
+	curY              int32
+	rawX              int32
+	rawY              int32
+	touchActive       bool
+	tapEmitted        bool
+	awaitingRelease   bool
+	inactivityFiredAt time.Time
+	inactivityTimer   *time.Timer
+	singleTapTimer    *time.Timer
+	lastTapTime       time.Time
+	lastTriggerTime   time.Time
+	mu                sync.Mutex
 
 	OnSingleTap     func(x, y int32)
 	OnDoubleTap     func(x, y int32)
@@ -319,8 +321,14 @@ func (gd *GestureDetector) ProcessEvent(ev RawEventMsg) {
 	isTouchRelease := IsExplicitTouchRelease(ev)
 
 	gd.mu.Lock()
-	if isTouchDown || (!isTouchRelease && !gd.touchActive) {
+	if isTouchDown {
 		gd.tapEmitted = false
+		gd.awaitingRelease = false
+	} else if !isTouchRelease && !gd.touchActive {
+		if !gd.awaitingRelease || time.Since(gd.inactivityFiredAt) > gd.cfg.DoubleTapWindow {
+			gd.tapEmitted = false
+			gd.awaitingRelease = false
+		}
 	}
 	gd.touchActive = !isTouchRelease
 
@@ -334,6 +342,8 @@ func (gd *GestureDetector) ProcessEvent(ev RawEventMsg) {
 			if gd.touchActive && !gd.tapEmitted {
 				gd.tapEmitted = true
 				gd.touchActive = false
+				gd.awaitingRelease = true
+				gd.inactivityFiredAt = time.Now()
 				gd.mu.Unlock()
 				gd.TriggerTap(time.Now())
 				return
@@ -346,6 +356,7 @@ func (gd *GestureDetector) ProcessEvent(ev RawEventMsg) {
 
 	shouldTrigger := !gd.tapEmitted
 	gd.tapEmitted = true
+	gd.awaitingRelease = false
 	gd.mu.Unlock()
 
 	if shouldTrigger {

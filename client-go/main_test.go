@@ -47,6 +47,7 @@ func patchRuntime(t *testing.T) {
 	origOTAPub := OTAPublicKey
 	origAllowLoopback := allowLoopbackDiscovery
 	origMinPoll := minPollIntervalSec
+	origWallNow := wallNowFn
 
 	GetClientID = func() string { return "test-client-id-1234" }
 
@@ -82,6 +83,7 @@ func patchRuntime(t *testing.T) {
 		OTAPublicKey = origOTAPub
 		allowLoopbackDiscovery = origAllowLoopback
 		minPollIntervalSec = origMinPoll
+		wallNowFn = origWallNow
 
 		otaBackoffMu.Lock()
 		otaBackoffs = make(map[string]*otaBackoffEntry)

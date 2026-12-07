@@ -131,7 +131,11 @@ func (tc *TrackerClient) runEventLoop(ctx context.Context, cancel context.Cancel
 					cancel()
 					return
 				}
-				tc.logRemote("Power key ignored (dedicated dashboard mode).")
+				tc.logRemote("Power key pressed (dedicated dashboard mode).")
+				select {
+				case tc.powerWakeCh <- struct{}{}:
+				default:
+				}
 				continue
 			}
 			gd.ProcessEvent(ev)
