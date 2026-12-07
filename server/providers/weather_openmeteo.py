@@ -72,7 +72,7 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return default
 
 
@@ -81,7 +81,7 @@ def _safe_round(val: Any, default: int = 0) -> int:
         return default
     try:
         return int(round(float(val)))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return default
 
 

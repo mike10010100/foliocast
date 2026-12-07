@@ -2,7 +2,7 @@ import ipaddress
 import socket
 import threading
 import time
-from typing import Any, Optional
+from typing import Any
 
 try:
     from zeroconf import ServiceInfo, Zeroconf
@@ -27,7 +27,7 @@ def is_private_address(addr: str) -> bool:
     return ip.is_loopback or ip.is_link_local or ip.is_private
 
 
-def _usable_ip(addr: Any) -> Optional[str]:
+def _usable_ip(addr: Any) -> str | None:
     """Returns addr as a string if it is a concrete IPv4/IPv6 address."""
     try:
         ip = ipaddress.ip_address(str(addr))
@@ -38,7 +38,7 @@ def _usable_ip(addr: Any) -> Optional[str]:
     return str(ip)
 
 
-def get_local_ip() -> Optional[str]:
+def get_local_ip() -> str | None:
     """
     Best-effort address of the default-route interface (for the startup banner
     and mDNS). Returns None, never "localhost", when there is no route.
@@ -51,7 +51,7 @@ def get_local_ip() -> Optional[str]:
         return None
 
 
-def local_ip_for_peer(peer_ip: str, peer_port: int = DISCOVERY_PORT) -> Optional[str]:
+def local_ip_for_peer(peer_ip: str, peer_port: int = DISCOVERY_PORT) -> str | None:
     """
     Returns the local address the kernel would use to reach peer_ip, i.e. the
     interface the prober is on. Correct on multi-homed hosts and with no
@@ -76,7 +76,7 @@ def format_http_url(host: str, port: int) -> str:
 def start_discovery_responder(
     http_port: int = 8000,
     version: str = VERSION,
-    port: Optional[int] = None,
+    port: int | None = None,
 ) -> threading.Thread:
     """
     Listens on UDP 8001 for FOLIOCAST_DISCOVER broadcasts and replies with
@@ -91,7 +91,7 @@ def start_discovery_responder(
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-            except (AttributeError, OSError):
+            except AttributeError, OSError:
                 pass
             sock.bind(("", disc_port))
             print(f"[Discovery] UDP broadcast responder active on port {disc_port}")
@@ -131,7 +131,7 @@ def start_discovery_responder(
 
 def start_mdns_advertiser(
     http_port: int = 8000, version: str = VERSION
-) -> tuple[Optional[Any], Optional[Any]]:
+) -> tuple[Any | None, Any | None]:
     """
     Registers _foliocast._tcp.local. service with Zeroconf / mDNS.
     """

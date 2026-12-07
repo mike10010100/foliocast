@@ -5,7 +5,7 @@ compatible with Pillow and ScaledDraw.
 """
 
 import math
-from typing import Any, Optional
+from typing import Any
 
 
 def draw_cloud(
@@ -86,7 +86,7 @@ def draw_sun(
     ray_out: int,
     fill: str = "black",
     ray_w: int = 2,
-    angles: Optional[tuple[int, ...]] = None,
+    angles: tuple[int, ...] | None = None,
 ) -> None:
     """Draws a solid sun disc with radial rays."""
     draw.ellipse([cx - r_disc, cy - r_disc, cx + r_disc, cy + r_disc], fill=fill)
@@ -187,7 +187,7 @@ def draw_weather_icon(
     x: int,
     y: int,
     size: int = 64,
-    glyph: Optional[str] = "SUN",
+    glyph: str | None = "SUN",
 ) -> None:
     """
     Renders a crisp vector meteorological icon inside the bounding box (x, y, x + size, y + size).

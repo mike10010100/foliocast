@@ -37,13 +37,18 @@ fi
 # 3. Check common mount path candidates
 if [[ -z "${KINDLE_DIR}" ]]; then
     CANDIDATES=(
-        "/media/${USER}/Kindle"
-        "/run/media/${USER}/Kindle"
         "/media/Kindle"
         "/mnt/Kindle"
         "/mnt/kindle"
         "/Volumes/Kindle"
     )
+    if [[ -n "${USER:-}" ]]; then
+        CANDIDATES=(
+            "/media/${USER}/Kindle"
+            "/run/media/${USER}/Kindle"
+            "${CANDIDATES[@]}"
+        )
+    fi
     for cand in "${CANDIDATES[@]}"; do
         if [[ -d "${cand}/documents" ]]; then
             KINDLE_DIR="${cand}"
@@ -85,8 +90,8 @@ if [[ -z "${KINDLE_DIR}" || ! -d "${KINDLE_DIR}/documents" ]]; then
         echo "  $0 /path/to/Kindle"
         echo ""
         echo "Checking common mount locations:"
-        echo "  - /media/${USER}/Kindle"
-        echo "  - /run/media/${USER}/Kindle"
+        echo "  - /media/${USER:-<user>}/Kindle"
+        echo "  - /run/media/${USER:-<user>}/Kindle"
         echo "  - /Volumes/Kindle"
     fi
     echo "======================================================================"
@@ -104,7 +109,7 @@ if [[ ! -w "${DOCUMENTS_DIR}" ]]; then
     echo "======================================================================"
     echo "FAT32 filesystems mounted by root require explicit user ownership."
     echo "Please run:"
-    echo "  sudo umount \"${KINDLE_DIR}\" && sudo mount -o uid=\$(id -u),gid=\$(id -g) /dev/disk/by-label/Kindle \"${KINDLE_DIR}\""
+    echo "  sudo umount \"${KINDLE_DIR}\" && sudo mount -o uid=\$(id -u),gid=\$(id -g) \"${KINDLE_DEV:-/dev/disk/by-label/Kindle}\" \"${KINDLE_DIR}\""
     echo ""
     echo "Then re-run:"
     echo "  $0"
@@ -144,11 +149,10 @@ echo "📂 Copying launcher to ${DOCUMENTS_DIR}/FolioCast.sh..."
 cp client-go/launcher/FolioCast.sh "${DOCUMENTS_DIR}/FolioCast.sh"
 chmod +x "${DOCUMENTS_DIR}/FolioCast.sh" 2>/dev/null || true
 
-# 3. Stage the binary in documents (both primary and backup for immediate offline boot)
-echo "📦 Staging binary at ${DOCUMENTS_DIR}/foliocast-arm..."
-cp build/foliocast-arm "${DOCUMENTS_DIR}/foliocast-arm"
+# 3. Stage the backup binary in documents for immediate offline boot (FolioCast.sh runs it from /tmp)
+echo "📦 Staging backup binary at ${DOCUMENTS_DIR}/foliocast_backup..."
 cp build/foliocast-arm "${DOCUMENTS_DIR}/foliocast_backup"
-chmod +x "${DOCUMENTS_DIR}/foliocast-arm" "${DOCUMENTS_DIR}/foliocast_backup" 2>/dev/null || true
+chmod +x "${DOCUMENTS_DIR}/foliocast_backup" 2>/dev/null || true
 
 # Optional server configuration argument
 SERVER_URL="${2:-}"

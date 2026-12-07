@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from paths import resolve_cache_dir, resolve_site_config_path
@@ -132,7 +132,7 @@ def _as_float(value: Any, lo: float, hi: float, where: str) -> float:
     return val
 
 
-def parse_site_config(data: Any, base: Optional[SiteConfig] = None) -> SiteConfig:
+def parse_site_config(data: Any, base: SiteConfig | None = None) -> SiteConfig:
     """Validates a v2 site JSON object and merges onto base."""
     base = base or default_site_config()
     if not isinstance(data, dict):
@@ -251,7 +251,7 @@ def apply_env_overrides(
         try:
             ZoneInfo(tz_raw)
             updates["timezone"] = tz_raw
-        except (ZoneInfoNotFoundError, KeyError, ValueError):
+        except ZoneInfoNotFoundError, KeyError, ValueError:
             warnings.append(f"FOLIOCAST_SITE_TIMEZONE {tz_raw!r} invalid; ignored")
 
     units_raw = _env(env, "FOLIOCAST_SITE_UNITS").lower()
@@ -267,7 +267,7 @@ def apply_env_overrides(
 
 
 def load_site_config(
-    path: Optional[str], env: Mapping[str, str]
+    path: str | None, env: Mapping[str, str]
 ) -> tuple[SiteConfig, list[str]]:
     cfg = default_site_config()
     if path and os.path.exists(path):
@@ -291,8 +291,8 @@ class SiteConfigStore:
 
     def __init__(
         self,
-        path: Optional[str] = None,
-        env: Optional[Mapping[str, str]] = None,
+        path: str | None = None,
+        env: Mapping[str, str] | None = None,
         log: Any = print,
     ) -> None:
         self.env: Mapping[str, str] = dict(os.environ if env is None else env)
@@ -309,7 +309,7 @@ class SiteConfigStore:
         self.generation = 0
         self.get()
 
-    def _file_stamp(self) -> Optional[tuple[int, int]]:
+    def _file_stamp(self) -> tuple[int, int] | None:
         try:
             st = os.stat(self.path)
         except OSError:
@@ -344,7 +344,7 @@ class SiteConfigStore:
             return self._config
 
     def save_config(
-        self, data: dict[str, Any], target_path: Optional[str] = None
+        self, data: dict[str, Any], target_path: str | None = None
     ) -> tuple[SiteConfig, list[str]]:
         with self._lock:
             new_cfg = parse_site_config(data, base=self._config)
@@ -431,23 +431,23 @@ def get_site_config() -> SiteConfig:
     return SITE_STORE.get()
 
 
-def site_timezone(site: Optional[SiteConfig] = None) -> ZoneInfo | None:
+def site_timezone(site: SiteConfig | None = None) -> ZoneInfo | None:
     """Returns ZoneInfo for the active site's configured IANA timezone."""
     cfg = site or SITE_STORE.get()
     try:
         return ZoneInfo(cfg.timezone)
-    except (ZoneInfoNotFoundError, KeyError, ValueError):
+    except ZoneInfoNotFoundError, KeyError, ValueError:
         return None
 
 
-def site_now(site: Optional[SiteConfig] = None) -> datetime:
+def site_now(site: SiteConfig | None = None) -> datetime:
     """Returns the current timezone-aware datetime in the site's configured timezone."""
     tz = site_timezone(site)
     return datetime.now(tz) if tz is not None else datetime.now()
 
 
 def save_site_config(
-    data: dict[str, Any], target_path: Optional[str] = None
+    data: dict[str, Any], target_path: str | None = None
 ) -> SiteConfig:
     cfg, _ = SITE_STORE.save_config(data, target_path=target_path)
     return cfg

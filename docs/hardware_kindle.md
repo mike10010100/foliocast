@@ -10,16 +10,16 @@ This guide covers deployment, hardware interfacing, touch controls, frontlight/p
 
 ## 1. Hardware Specifications
 
-| Specification | Kindle Paperwhite 5 (PW5) | Standard Kindle (PW3 / PW4) |
-|---|---|---|
-| **SoC Architecture** | NXP i.MX7Dual (ARM Cortex-A7, 32-bit ARMv7) | NXP i.MX6SoloLite / i.MX6SLL |
-| **Panel Size** | 6.8" E-Ink Carta 1200 | 6.0" E-Ink Carta |
-| **Panel Resolution** | 1236 × 1648 (Portrait) / 1648 × 1236 (Landscape) | 1072 × 1448 or 600 × 800 |
-| **Pixel Density** | 300 PPI | 212–300 PPI |
-| **Digitizer** | FocalTech / Parade `pt_mt` Multi-Touch (`/dev/input/event1`) | Neonode zForce IR or Synaptics |
-| **Power Key** | ROHM BD71828 PMIC Key (`/dev/input/event0`) | GPIO / PMIC Key (`/dev/input/event0`) |
-| **Frontlight** | 17 LEDs (White `flIntensity` + Amber `schedAmberLevel`) via `lipc` | Single White Channel |
-| **OS Environment** | Custom Linux 4.9.x kernel with Lab126 userland | Linux 3.x / 4.x |
+| Specification | Kindle Paperwhite 5 (PW5) | Kindle Scribe | Standard Kindle (PW3 / PW4) |
+|---|---|---|---|
+| **SoC Architecture** | NXP i.MX7Dual (ARM Cortex-A7, 32-bit ARMv7) | MediaTek MT8113 (ARMv7 userspace) | NXP i.MX6SoloLite / i.MX6SLL |
+| **Panel Size** | 6.8" E-Ink Carta 1200 | 10.2" E-Ink Carta 1200 | 6.0" E-Ink Carta |
+| **Panel Resolution** | 1236 × 1648 (Portrait) / 1648 × 1236 (Landscape) | 1860 × 2480 (Portrait) / 2480 × 1860 (Landscape) | 1072 × 1448 or 600 × 800 |
+| **Pixel Density** | 300 PPI | 300 PPI | 212–300 PPI |
+| **Digitizer** | FocalTech / Parade `pt_mt` Multi-Touch (`/dev/input/event1`) | Multi-Touch + Wacom EMR | Neonode zForce IR or Synaptics |
+| **Power Key** | ROHM BD71828 PMIC Key (`/dev/input/event0`) | PMIC Key (`/dev/input/event0`) | GPIO / PMIC Key (`/dev/input/event0`) |
+| **Frontlight** | 17 LEDs (White `flIntensity` + Amber `schedAmberLevel`) via `lipc` | 35 LEDs (White + Amber) via `lipc` | Single White Channel |
+| **OS Environment** | Custom Linux 4.9.x kernel with Lab126 userland | Custom Linux 4.14+ with Lab126 userland | Linux 3.x / 4.x |
 
 ---
 
@@ -46,8 +46,8 @@ What the installer does automatically:
 1. Detects the Kindle USB block device (`/dev/disk/by-label/Kindle` or `usb-Kindle*`), checks active mounts (`findmnt` and common Linux/macOS mount points), and attempts `udisksctl mount` if unmounted.
 2. Verifies write permissions on `<KINDLE_DIR>/documents` (providing exact FAT32 `uid`/`gid` remount commands if mounted root-only).
 3. Fails closed if `secrets/ota_ed25519.key` is absent (unless `ALLOW_UNSIGNED_OTA=1` is passed), then cross-compiles `client-go` for `linux/arm` (`GOARM=7`) with `VERSION` and the base64 Ed25519 release public key into `build/foliocast-arm`.
-4. Copies [`client-go/launcher/FolioCast.sh`](../client-go/launcher/FolioCast.sh) to `documents/FolioCast.sh` and removes legacy `TransitTracker.sh` copies if present.
-5. Stages `build/foliocast-arm` to both `documents/foliocast-arm` and `documents/foliocast_backup` for immediate offline boot, and optionally writes `documents/foliocast_server.txt` when a second argument is supplied:
+4. Copies [`client-go/launcher/FolioCast.sh`](../client-go/launcher/FolioCast.sh) to `documents/FolioCast.sh`.
+5. Stages `build/foliocast-arm` to `documents/foliocast_backup` for immediate offline boot (the launcher copies it to `/tmp/foliocast-arm` on launch), and optionally writes `documents/foliocast_server.txt` when a second argument is supplied:
    ```bash
    ./scripts/install_kindle_usb.sh /media/$USER/Kindle http://192.168.1.100:8000
    ```
@@ -118,8 +118,8 @@ During interactive phases or power-button sessions, bottom-edge touch zones (`y 
 
 Pressing the physical Kindle power button emits `KEY_POWER` (`116`) on `/dev/input/event0`:
 - **In Dedicated Low-Power Mode (`sleep` / `sleep-suspend`, the Docker default)**:
-  - **While suspended**: Wakes the SoC (detected via a still-armed RTC wakealarm) and starts a 90-second interactive session with session lighting and live touch buttons (switching to `interaction_view`, e.g. `transit_bus`, if configured on overnight/dormant phases).
-  - **While already awake**: Ignored (`exitOnPowerKey = false`) so pressing power to check the dashboard never accidentally kills the wall monitor.
+  - **While suspended or on an idle/dormant screen**: Wakes the SoC (detected via a still-armed RTC wakealarm) or handles `KEY_POWER` while awake to start a 90-second interactive session with session lighting and live touch buttons (switching to `interaction_view`, e.g. `transit_bus`, if configured on overnight/dormant phases).
+  - **During an active interactive session**: Pressing power exits the interactive session early and returns to idle/suspend (never killing the wall monitor).
 - **In `resident` Mode**: Pressing the power button cleanly exits FolioCast, restarts `lab126_gui`, and returns to Kindle Home.
 
 ---

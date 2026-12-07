@@ -48,7 +48,7 @@ type ServerOffer struct {
 }
 
 // ParseDiscoveryOffer parses a raw UDP payload such as:
-// "FOLIOCAST_OFFER http://192.168.86.193:8000 1.42.0"
+// "FOLIOCAST_OFFER http://192.168.1.100:8000 2.0.0"
 func ParseDiscoveryOffer(raw string) (*ServerOffer, error) {
 	trimmed := strings.TrimSpace(raw)
 	if !strings.HasPrefix(trimmed, "FOLIOCAST_OFFER") {
@@ -169,7 +169,7 @@ func DiscoverViaUDP(ctx context.Context, port int, timeout time.Duration) (strin
 	}
 }
 
-// DiscoverViaSubnetSweep scans the local /24 subnet for a running bus tracker server
+// DiscoverViaSubnetSweep scans the local /24 subnet for a running FolioCast server.
 func DiscoverViaSubnetSweep(ctx context.Context, httpPort int) (string, error) {
 	ifaces, err := netInterfaces()
 	if err != nil {
@@ -197,7 +197,7 @@ func DiscoverViaSubnetSweep(ctx context.Context, httpPort int) (string, error) {
 	}
 
 	if len(baseSubnets) == 0 {
-		baseSubnets = append(baseSubnets, "192.168.86.", "192.168.1.")
+		baseSubnets = append(baseSubnets, "192.168.1.", "192.168.0.")
 	}
 
 	sweepCtx, cancel := context.WithCancel(ctx)

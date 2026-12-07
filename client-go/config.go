@@ -9,8 +9,8 @@ import (
 
 // DefaultCandidateServers lists fallback server addresses probed in sequence.
 var DefaultCandidateServers = []string{
-	"http://192.168.86.193:8000",
 	"http://192.168.1.100:8000",
+	"http://192.168.0.100:8000",
 }
 
 // ResolveServerURL determines the target host server URL in order of priority:

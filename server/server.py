@@ -312,7 +312,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             try:
                 self.wfile.write(data)
-            except (BrokenPipeError, ConnectionResetError, OSError):
+            except BrokenPipeError, ConnectionResetError, OSError:
                 pass
 
     def _send_json(self, code: int, data: Any) -> None:
@@ -321,6 +321,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self._write_body(payload)
 
@@ -355,7 +357,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 chunks.append(chunk)
                 remaining -= len(chunk)
             return b"".join(chunks)
-        except (ValueError, OSError):
+        except ValueError, OSError:
             self.close_connection = True
             self._send_empty(400)
             return None
@@ -435,6 +437,28 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except FeedStorageError as e:
                 self._send_json(500, {"error": str(e)})
             except FeedConfigError as e:
+                self._send_json(400, {"error": str(e)})
+            return
+        if parsed.path.startswith("/dashboards/"):
+            if not check_control_auth(self):
+                self._send_forbidden()
+                return
+            did = parsed.path[len("/dashboards/") :].strip().lower()
+            if not did or "/" in did:
+                self._send_empty(404)
+                return
+            try:
+                REGISTRY.delete_custom_dashboard(did)
+                invalidate_render_cache()
+                self._send_json(
+                    200,
+                    {
+                        "status": "deleted",
+                        "id": did,
+                        "dashboards": [d.to_dict() for d in REGISTRY.list_all()],
+                    },
+                )
+            except DashboardError as e:
                 self._send_json(400, {"error": str(e)})
             return
         self._send_empty(404)
@@ -1007,18 +1031,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if present not in ("interactive", "idle", "dormant"):
                 present = "interactive"
             screen = params.get("screen", ["pw5"])[0].strip().lower()
+            if screen not in ("pw5", "scribe", "browser"):
+                screen = "pw5"
+            sched_state = state_machine.get_schedule_state()
             payload, csp = render_web_ui(
                 version=SERVER_VERSION,
                 site_dict=SITE_STORE.get().to_dict(),
                 feeds_dict=FEED_MANAGER.list_feeds(),
-                schedule_report=state_machine.get_schedule_report(),
                 dashboards=[d.to_dict() for d in REGISTRY.list_all()],
-                devices=registry.list_devices_dicts(poll_interval=poll_interval),
                 current_view=current_view,
                 presentation=present,
                 use_mock=("mock" in params),
                 screen=screen,
                 stopped=registry.global_stopped,
+                phase_name=sched_state.phase,
+                poll_interval=sched_state.poll_interval,
+                site_error=SITE_STORE.error,
+                feeds_error=FEED_STORE.error,
+                schedule_error=state_machine.STORE.error,
             )
             self._send_headers(
                 200,

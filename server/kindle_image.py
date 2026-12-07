@@ -1,4 +1,4 @@
-from typing import Any, Optional
+from typing import Any
 
 from PIL import Image
 
@@ -29,7 +29,7 @@ def sanitize_kindle_panel(w: Any, h: Any) -> tuple[int, int]:
     try:
         w = int(w)
         h = int(h)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return PW5_LANDSCAPE
     if not (600 <= w <= 2600 and 400 <= h <= 2000):
         return PW5_LANDSCAPE
@@ -43,7 +43,7 @@ def format_for_kindle(
     base_img: Image.Image,
     orientation: str = "landscape",
     rotation: int = 90,
-    target: Optional[tuple[int, int]] = None,
+    target: tuple[int, int] | None = None,
 ) -> Image.Image:
     """
     Prepares an already-rendered dashboard for the Kindle Paperwhite 5.

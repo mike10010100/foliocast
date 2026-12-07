@@ -683,6 +683,29 @@ class DashboardRegistry:
         self.register(spec)
         return spec
 
+    def delete_custom_dashboard(self, dashboard_id: str) -> None:
+        """Deletes a custom dashboard JSON file and restores built-in spec if overridden."""
+        did = (dashboard_id or "").strip().lower()
+        if not did or not DASHBOARD_ID_RE.match(did):
+            raise DashboardError(f"Invalid dashboard id {did!r}")
+        spec = self.get(did)
+        if spec is None:
+            raise DashboardError(f"Unknown dashboard {did!r}")
+        if spec.is_builtin or not spec.file_path:
+            raise DashboardError(f"Cannot delete built-in dashboard {did!r}")
+        file_path = spec.file_path
+        try:
+            if os.path.exists(file_path):
+                os.remove(file_path)
+        except OSError as err:
+            raise DashboardError(f"Failed to delete dashboard {did}: {err}") from err
+        with self._lock:
+            builtins = self._builtin_map()
+            if did in builtins:
+                self._dashboards[did] = builtins[did]
+            else:
+                self._dashboards.pop(did, None)
+
     def reload_custom_dashboards(self) -> None:
         search_dirs = [d for d in self._search_dirs() if os.path.isdir(d)]
         seen_paths: set[str] = set()

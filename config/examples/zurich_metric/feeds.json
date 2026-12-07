@@ -5,11 +5,12 @@
       "type": "gtfs",
       "agency": "SBB / VBZ",
       "mode": "rail",
-      "static_url": "https://opentransportdata.swiss/en/dataset/timetable-2025-gtfs2020/permalink",
+      "static_url": "https://opentransportdata.swiss/en/dataset/timetable-2026-gtfs2020/permalink",
       "trip_updates_url": "https://api.opentransportdata.swiss/la/gtfs-rt",
       "headers": {
         "Authorization": "${OPENTRANSPORTDATA_KEY}"
       },
+      "routes": ["S2", "S3", "S5", "S6", "S7", "S8", "S9", "S11", "S12", "S14", "S15", "S16", "IR36", "IC1", "IC3", "IC8"],
       "stops": [
         {
           "id": "8503000",

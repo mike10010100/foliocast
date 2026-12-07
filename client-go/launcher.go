@@ -43,7 +43,7 @@ func resolveLauncherPath(args []string) string {
 
 // selfUpdateLauncher compares the embedded launcher with the file at launcherPath.
 // Per spec §8: It rewrites the file atomically only when BOTH:
-// 1. The existing file contains the marker line "# Name: Transit Tracker"
+// 1. The existing file contains the marker line "# Name: FolioCast"
 // 2. Its bytes differ from the embedded copy.
 func selfUpdateLauncher(launcherPath string) error {
 	if len(embeddedLauncher) == 0 {

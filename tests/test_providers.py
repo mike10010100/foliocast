@@ -64,7 +64,7 @@ class _FakeURLResp:
     def read(self, n: int = -1) -> bytes:
         return self._raw if n < 0 else self._raw[:n]
 
-    def __enter__(self) -> "_FakeURLResp":
+    def __enter__(self) -> _FakeURLResp:
         return self
 
     def __exit__(self, *args: object) -> None:

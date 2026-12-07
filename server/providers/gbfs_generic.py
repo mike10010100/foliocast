@@ -11,7 +11,8 @@ import threading
 import time
 import urllib.request
 import uuid
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from geo import (
     CIRCUITY_MULTIPLIER,
@@ -82,7 +83,7 @@ def compact_gbfs_station(raw: dict[str, Any]) -> dict[str, Any] | None:
         lat_f = round(float(lat), 6)
         lon_f = round(float(lon), 6)
         cap = int(raw.get("capacity", 0) or 0)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     # GBFS v3 names can be localized lists [{"text": "...", "language": "en"}]
     if isinstance(name, list) and name and isinstance(name[0], dict):
@@ -142,7 +143,7 @@ def select_closest_gbfs_stations(
         try:
             slat = float(s["lat"])
             slon = float(s["lon"])
-        except (KeyError, TypeError, ValueError):
+        except KeyError, TypeError, ValueError:
             continue
         if abs(slat - lat) > d_lat or abs(slon - lon) > d_lon:
             continue
@@ -301,7 +302,7 @@ class GenericGBFSProvider(FeedProvider):
                 return None
             stations = extract_gbfs_stations(doc)
             return stations if stations else None
-        except (OSError, ValueError, UnicodeDecodeError):
+        except OSError, ValueError, UnicodeDecodeError:
             return None
 
     def _get_catalog(

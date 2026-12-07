@@ -170,18 +170,39 @@ jobs:
       - name: Build image
         run: DOCKER_BUILDKIT=1 docker build --secret id=ota_signing_key,src="$RUNNER_TEMP/ci_ota.key" -t foliocast:ci .
 
-      - name: Smoke test (signed release + identity present, non-root)
+      - name: Smoke test (signed release + identity present, non-root, PNG + RO config)
         run: |
           set -euo pipefail
           docker run --rm --entrypoint sh foliocast:ci -c \
             'test -s foliocast-arm && test -s foliocast-arm.manifest.json && test -s server_identity.cert.json && test -s server_identity.key && command -v setpriv'
-          docker run -d --name fc-ci -p 18000:8000 foliocast:ci
+          mkdir -p "$RUNNER_TEMP/ro-config/dashboards"
+          cat > "$RUNNER_TEMP/ro-config/dashboards/smoke_ro.json" <<'EOF'
+          {
+            "version": 2,
+            "id": "smoke_ro",
+            "title": "Smoke Read-Only",
+            "button_label": "SMOKE",
+            "layout": {"type": "text_notice", "title": "RO", "body": "Mounted read-only"}
+          }
+          EOF
+          chmod -R a+rX "$RUNNER_TEMP/ro-config"
+          docker run -d --name fc-ci -p 18000:8000 \
+            -v "$RUNNER_TEMP/ro-config:/app/config:ro" \
+            foliocast:ci
+          trap 'docker rm -f fc-ci >/dev/null 2>&1 || true' EXIT
           for i in $(seq 1 30); do curl -fsS http://localhost:18000/healthz && break; sleep 1; done
           curl -fsS -o /dev/null http://localhost:18000/foliocast-arm.manifest
           curl -fsS -o /dev/null http://localhost:18000/api/site
           curl -fsS -o /dev/null http://localhost:18000/api/feeds
+          curl -fsS -o /dev/null http://localhost:18000/dashboards/smoke_ro
+          curl -fsS "http://localhost:18000/dashboard.png?mock=1" -o "$RUNNER_TEMP/dash.png"
+          curl -fsS "http://localhost:18000/dashboards/smoke_ro.png?mock=1" -o "$RUNNER_TEMP/ro.png"
+          python3 -c '
+          for p in ("'"$RUNNER_TEMP"'/dash.png", "'"$RUNNER_TEMP"'/ro.png"):
+              raw = open(p, "rb").read(8)
+              assert raw == b"\x89PNG\r\n\x1a\n", f"invalid PNG header in {p}: {raw!r}"
+          '
           docker top fc-ci | grep 'server.py' | grep -vq '^root'
-          docker rm -f fc-ci
 
   release:
     name: Auto-Create GitHub Release
@@ -223,14 +244,24 @@ jobs:
         if: steps.check_released.outputs.released == 'false'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: "${{ steps.pkg_info.outputs.version }}"
           TAG_NAME: "v${{ steps.pkg_info.outputs.version }}"
         run: |
+          set -euo pipefail
           echo "Creating GitHub Release ${TAG_NAME}..."
+          NOTES_FILE="$RUNNER_TEMP/release_notes.md"
           if [ -f CHANGELOG.md ]; then
+            awk -v ver="## [${VERSION}]" '
+              index($0, ver) == 1 { capture=1; print; next }
+              capture && (/^## \[/ || /^---$/) { exit }
+              capture { print }
+            ' CHANGELOG.md > "${NOTES_FILE}"
+          fi
+          if [ -s "${NOTES_FILE}" ]; then
             gh release create "${TAG_NAME}" \
               --target "${GITHUB_SHA}" \
               --title "${TAG_NAME} - Production Release" \
-              --notes-file CHANGELOG.md
+              --notes-file "${NOTES_FILE}"
           else
             gh release create "${TAG_NAME}" \
               --target "${GITHUB_SHA}" \

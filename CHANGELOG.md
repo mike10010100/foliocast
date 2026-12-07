@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.0] - 2026-12-07
+
+### Added
+
+- **Full-Featured Web Control Plane UI (`server/web_ui.py`)**:
+  - Upgraded the Web UI with per-device fleet targeting (`all` or individual `client_id`), sticky run-mode switching (`POST /mode`), lifecycle action runner (`restart`/`update`/`reboot`/`clear_backup`), diagnostics & hardware probe queuing (`POST /diag/request`, `POST /diag/probe`), and a rich fleet table (online/stopped status, client/firmware versions, pending actions/modes, battery + charging bolt, panel dimensions, relative last-seen age, IP).
+  - Added native accessible `<dialog>` modals for inspecting per-device recent logs + `/diag` snapshots and for live/mock testing any configured feed (`GET /api/feeds/<id>`).
+  - Added schedule runtime override controls (`force_phase`, `force_fast_poll`, clear override, reset) + upcoming 24-hour transitions view, a custom dashboard list/editor/delete panel, screen resolution selector (`PW5 1648×1236`, `Scribe 2480×1860`, `800×480`), active states across all preview tab bars, config error banners, a stopped-fleet HTTP 205 notice, automatic preview cache-busting after saves, and structured `try/catch` error/success feedback.
+- **Custom Dashboard Deletion API (`server/dashboards.py`, `server/server.py`)**:
+  - Added `DELETE /dashboards/<id>` (authenticated via `X-FolioCast-Token`) and `DashboardRegistry.delete_custom_dashboard()`, refusing built-in deletions and cleanly restoring built-in specs if a custom override file is deleted.
+
+### Changed
+
+- **Web UI Auth Parity & Strict Security Headers (`server/web_ui.py`, `server/server.py`, `server/render_dashboard.py`)**:
+  - Stopped embedding unauthenticated fleet telemetry (`/devices`) and schedule config (`/schedule`) inside `GET /` HTML; sensitive control-plane views now hydrate client-side via authenticated `fetch()` once unlocked with `X-FolioCast-Token`.
+  - Tightened Web UI CSP with `frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'`, URL-encoded query links, added `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff` to JSON responses, and overlaid per-request `batt_level`/`is_charging` cleanly onto `"system"` feed observations.
+- **CI Release Notes, Docker Smoke Test & Tooling (`ci.yml`, `pyproject.toml`)**:
+  - Updated GitHub Release automation in `.github/workflows/ci.yml` to extract only the matching `## [X.Y.Z]` section from `CHANGELOG.md` instead of posting the full changelog history.
+  - Enhanced CI Docker smoke testing to verify valid PNG output from `/dashboard.png?mock=1` and read-only `./config:/app/config:ro` custom dashboard mounting.
+  - Aligned `pyproject.toml` `ruff.target-version` to `py314` and restricted `S101` (`assert`) exemption strictly to `tests/*`.
+- **v1→v2 Cleanup & Documentation Sync**:
+  - Fixed NJT env var documentation in `config/examples/njt_bus_hoboken/README.md`, updated `config/examples/zurich_metric/feeds.json` to the 2026 Swiss GTFS timetable permalink with route filters, cleaned up `scripts/install_kindle_usb.sh` (removed unused duplicate `documents/foliocast-arm` copy, guarded `${USER:-}`, fixed remount device hint), replaced personal LAN subnet defaults in `client-go/config.go` & `client-go/discovery.go`, removed stale v1 comments/`tracker-arm` ignore entries, and synchronized `docs/api.md`, `docs/security.md`, and `docs/hardware_kindle.md`.
+
+---
+
 ## [2.3.5] - 2026-12-07
 
 ### Fixed

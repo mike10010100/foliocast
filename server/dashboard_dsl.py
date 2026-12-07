@@ -203,14 +203,14 @@ def _allocate_axis(
     flex_avail = max(0, avail - fixed_sum)
     flex_indices = [
         i
-        for i, (c, fs) in enumerate(zip(children, fixed_sizes))
+        for i, (c, fs) in enumerate(zip(children, fixed_sizes, strict=True))
         if fs is None and c.flex > 0
     ]
     flex_sum = sum(children[i].flex for i in flex_indices) or 1.0
 
     sizes = [0] * len(children)
     used_flex = 0
-    for i, (c, fs) in enumerate(zip(children, fixed_sizes)):
+    for i, (c, fs) in enumerate(zip(children, fixed_sizes, strict=True)):
         if fs is not None:
             sizes[i] = max(0, fs)
         elif i in flex_indices:
@@ -265,7 +265,7 @@ class VStack(LayoutNode):
             return
         sizes = _allocate_axis(self.children, r.h, self.gap, "y")
         curr_y = r.y0
-        for child, child_h in zip(self.children, sizes):
+        for child, child_h in zip(self.children, sizes, strict=True):
             y1 = min(r.y1, curr_y + child_h)
             if y1 > curr_y:
                 child_rect = Rect(r.x0, curr_y, r.x1, y1)
@@ -315,7 +315,7 @@ class HStack(LayoutNode):
             return
         sizes = _allocate_axis(self.children, r.w, self.gap, "x")
         curr_x = r.x0
-        for child, child_w in zip(self.children, sizes):
+        for child, child_w in zip(self.children, sizes, strict=True):
             x1 = min(r.x1, curr_x + child_w)
             if x1 > curr_x:
                 child_rect = Rect(curr_x, r.y0, x1, r.y1)

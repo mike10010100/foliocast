@@ -127,7 +127,7 @@ issued_at=<unix-epoch>
 
 ## 5. Control Plane Authentication & Web UI Hardening
 
-All state-mutating and administrative endpoints require authentication: `GET`/`POST /schedule`, `POST /api/site`, `POST /api/feeds`, `POST`/`DELETE /api/feeds/<id>`, `POST /dashboards` & `/dashboards/<id>`, `GET /devices`, `GET`/`POST /action`, `GET`/`POST /mode`, `GET /diag`, `POST /diag/request`, `POST /diag/probe`, `POST /stop`, and `POST /resume`.
+All state-mutating and administrative endpoints require authentication: `GET`/`POST /schedule`, `POST /api/site`, `POST /api/feeds`, `POST`/`DELETE /api/feeds/<id>`, `POST`/`DELETE /dashboards/<id>`, `POST /dashboards`, `GET /devices`, `GET`/`POST /action`, `GET`/`POST /mode`, `GET /diag`, `POST /diag/request`, `POST /diag/probe`, `POST /stop`, and `POST /resume`.
 
 ### 5.1 Zero-Bypass & POST-Only Mutation Policy
 - **Header-Only Authentication**: Every gated endpoint requires `X-FolioCast-Token: <token>`.
@@ -138,14 +138,15 @@ All state-mutating and administrative endpoints require authentication: `GET`/`P
 - **Automatic Token Generation**: When `FOLIOCAST_CONTROL_TOKEN` is unset, `init_control_token()` generates a cryptographically random 128-bit hex token (`secrets.token_hex(16)`), saves it with `0600` permissions at `<CACHE_DIR>/control_token`, and prints it once at startup.
 - **Strict Body Limits & URL Validation**: POST handlers require `Content-Length` (`411` if missing) and enforce strict byte caps (`4 KiB` for commands, `64 KiB` for site/schedule/dashboards/logs/diagnostics, `256 KiB` for feeds, returning `413` on overflow). Feed URLs (`http_json`, `gtfs`, `gbfs`, `path_rail`) are strictly restricted to `http://` and `https://` schemes at both config-save and fetch time; sensitive feed fields (`headers` containing `auth`/`token`/`key`, `password`, `secret`, `api_key`) are redacted in `GET /api/feeds`.
 
-### 5.2 Content Security Policy (CSP) & Web Sanitization
-- The Web UI (`server/web_ui.py`) emits a per-request nonce-based CSP along with clickjacking and MIME-sniffing protections:
+### 5.2 Content Security Policy (CSP), Auth Parity & Web Sanitization
+- The Web UI (`server/web_ui.py`) emits a per-request nonce-based CSP along with clickjacking and MIME-sniffing protections (also emitted on JSON API responses):
   ```http
-  Content-Security-Policy: default-src 'self'; img-src 'self' data:; script-src 'self' 'nonce-<nonce>'; style-src 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'nonce-<nonce>'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'
   X-Frame-Options: DENY
   X-Content-Type-Options: nosniff
   ```
-- Dynamic values are escaped with `html.escape`; incoming client logs, diagnostics, and provider error messages strip control characters and redact `token=`, `key=`, and `api_key=` query parameters via `server/logsafe.py`.
+- **Auth Parity on `GET /`**: Sensitive fleet telemetry (`/devices`), diagnostics/logs (`/diag`), and schedule configuration (`/schedule`) are never embedded in unauthenticated HTML; they hydrate client-side via authenticated `fetch()` once the operator unlocks the Web UI with `X-FolioCast-Token`.
+- Dynamic values are escaped with `html.escape` and URL-encoded with `urllib.parse.quote`; incoming client logs, diagnostics, and provider error messages strip control characters and redact URL userinfo, query parameters, JSON/dict secret fields, and `Bearer`/`Basic` auth headers via `server/logsafe.py`.
 - The browser stores the control token in `localStorage` and sends it solely via `fetch()` headers (`X-FolioCast-Token`).
 
 ---

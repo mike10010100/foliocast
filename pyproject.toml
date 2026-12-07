@@ -1,6 +1,6 @@
 [tool.ruff]
 line-length = 88
-target-version = "py39"
+target-version = "py314"
 
 [tool.ruff.lint]
 select = [
@@ -15,7 +15,6 @@ select = [
 ]
 ignore = [
     "E501", # line length is handled by ruff format
-    "S101", # allow assert in tests
     "S104", # binding to 0.0.0.0 is intended for LAN server
     "S110", # try-except-pass in fallback/cleanup routines
     "S112", # try-except-continue in fallback loops
