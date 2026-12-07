@@ -663,7 +663,9 @@ def resolve(
         presentation=presentation,
         status_note=note,
         lighting=phase.lighting,
-        realtime=phase.realtime,
+        realtime=True
+        if (interactive or presentation == "interactive" or cfg.force_fast_poll)
+        else phase.realtime,
         suspend=phase.suspend and presentation != "interactive",
         view=effective_view,
         until=until,

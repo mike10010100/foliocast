@@ -35,7 +35,7 @@ func normalizeServerURL(raw string) string {
 	if !strings.HasPrefix(val, "http://") && !strings.HasPrefix(val, "https://") {
 		val = "http://" + val
 	}
-	return val
+	return strings.TrimRight(val, "/")
 }
 
 // ResolveServerURLWithDiscoverer allows dependency injection of auto-discovery for testing.
@@ -100,7 +100,7 @@ func GetServerURL() string {
 		os.Getenv,
 		os.ReadFile,
 		func() (string, error) {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
 			return autoDiscover(ctx)
 		},

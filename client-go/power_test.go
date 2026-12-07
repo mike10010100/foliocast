@@ -1062,3 +1062,388 @@ func TestRunSleepLoop_AwakeBranchClampsToBoundary(t *testing.T) {
 		t.Fatal("runSleepLoop timed out")
 	}
 }
+
+func TestEnterSuspend_UsesWallClockAcrossSuspend(t *testing.T) {
+	patchRuntime(t)
+	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	var calls int32
+	wallNowFn = func() time.Time {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			return base
+		}
+		return base.Add(10 * time.Minute)
+	}
+	osWriteFile = func(path string, data []byte, perm os.FileMode) error { return nil }
+	tc := NewTrackerClient("http://127.0.0.1:8000", "auto")
+	elapsed, err := tc.enterSuspend()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if elapsed != 10*time.Minute {
+		t.Fatalf("enterSuspend elapsed = %v, want 10m0s", elapsed)
+	}
+}
+
+func TestRunSleepLoop_HTTP205StopExitsWithoutSuspending(t *testing.T) {
+	patchRuntime(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/diag" || r.URL.Path == "/log" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(205)
+	}))
+	defer srv.Close()
+
+	GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 85} }
+	checkNetworkFn = func(context.Context) bool { return true }
+	origSettle := suspendSettleDelay
+	suspendSettleDelay = 0
+	defer func() { suspendSettleDelay = origSettle }()
+
+	var suspendCalled int32
+	osWriteFile = func(path string, data []byte, perm os.FileMode) error {
+		if path == powerStatePath && string(data) == "mem" {
+			atomic.StoreInt32(&suspendCalled, 1)
+		}
+		return nil
+	}
+	origExec := execCommand
+	execCommand = func(name string, arg ...string) *exec.Cmd { return origExec("true") }
+	defer func() { execCommand = origExec }()
+	origCtx := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		return origCtx(ctx, "true")
+	}
+	defer func() { execCommandContext = origCtx }()
+
+	tc := NewTrackerClient(srv.URL, "auto")
+	tc.mu.Lock()
+	tc.lastPollSec = 600
+	tc.policy = Policy{Phase: "offpeak", Suspend: true, Until: time.Now().Add(time.Hour)}
+	tc.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		tc.runSleepLoop(ctx, cancel, true)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runSleepLoop did not exit immediately on HTTP 205 Stop")
+	}
+	if atomic.LoadInt32(&suspendCalled) != 0 {
+		t.Error("HTTP 205 Stop must exit cleanly without writing to /sys/power/state")
+	}
+}
+
+func TestRunSleepLoop_WaitsForActiveDiagnosticsBeforeArmingRTC(t *testing.T) {
+	patchRuntime(t)
+	png := []byte{0x89, 0x50, 0x4E, 0x47}
+	diagDone := make(chan struct{})
+	var diagUploaded int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/diag" {
+			time.Sleep(40 * time.Millisecond)
+			atomic.StoreInt32(&diagUploaded, 1)
+			select {
+			case <-diagDone:
+			default:
+				close(diagDone)
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.URL.Path == "/log" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Diag", "1")
+		w.WriteHeader(http.StatusOK)
+		w.Write(png)
+	}))
+	defer srv.Close()
+
+	GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 85} }
+	osCreate = tempFileCreate(t)
+	osReadFile = func(string) ([]byte, error) { return nil, os.ErrNotExist }
+	checkNetworkFn = func(context.Context) bool { return true }
+	origSettle := suspendSettleDelay
+	suspendSettleDelay = 0
+	defer func() { suspendSettleDelay = origSettle }()
+
+	var armedBeforeDiag int32
+	var suspendHit int32
+	osWriteFile = func(path string, data []byte, perm os.FileMode) error {
+		if path == sysfsWakeAlarmPath && strings.HasPrefix(string(data), "+") {
+			if atomic.LoadInt32(&diagUploaded) == 0 {
+				atomic.StoreInt32(&armedBeforeDiag, 1)
+			}
+		}
+		if path == powerStatePath && string(data) == "mem" {
+			atomic.StoreInt32(&suspendHit, 1)
+		}
+		return nil
+	}
+	origExec := execCommand
+	execCommand = func(name string, arg ...string) *exec.Cmd { return origExec("true") }
+	defer func() { execCommand = origExec }()
+	origCtx := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		return origCtx(ctx, "true")
+	}
+	defer func() { execCommandContext = origCtx }()
+
+	tc := NewTrackerClient(srv.URL, "auto")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		tc.runSleepLoop(ctx, cancel, true)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for atomic.LoadInt32(&suspendHit) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	if atomic.LoadInt32(&suspendHit) == 0 {
+		t.Fatal("expected suspend to run after diagnostics finished")
+	}
+	if atomic.LoadInt32(&armedBeforeDiag) != 0 {
+		t.Error("RTC wakealarm was armed before pending diagnostics completed")
+	}
+}
+
+func TestRunSleepLoop_PowerKeyWhileAwakeStartsSessionAndEndsEarly(t *testing.T) {
+	patchRuntime(t)
+	png := []byte{0x89, 0x50, 0x4E, 0x47}
+	var interactiveReq int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/diag" || r.URL.Path == "/log" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.URL.Query().Get("present") == "interactive" {
+			atomic.AddInt32(&interactiveReq, 1)
+			w.Header().Set("X-FolioCast-Presentation", "interactive")
+		} else {
+			w.Header().Set("X-FolioCast-Presentation", "idle")
+		}
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
+		w.WriteHeader(http.StatusOK)
+		w.Write(png)
+	}))
+	defer srv.Close()
+
+	GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 85} }
+	osCreate = tempFileCreate(t)
+	checkNetworkFn = func(context.Context) bool { return true }
+	origHold := interactionHoldDuration
+	interactionHoldDuration = 5 * time.Second
+	defer func() { interactionHoldDuration = origHold }()
+
+	origExec := execCommand
+	execCommand = func(name string, arg ...string) *exec.Cmd { return origExec("true") }
+	defer func() { execCommand = origExec }()
+	origCtx := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		return origCtx(ctx, "true")
+	}
+	defer func() { execCommandContext = origCtx }()
+
+	tc := NewTrackerClient(srv.URL, "auto")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		tc.runSleepLoop(ctx, cancel, false) // wall-clock -sleep mode
+		close(done)
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+	// First power press wakes idle face into interactive session.
+	tc.powerWakeCh <- struct{}{}
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&interactiveReq) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if atomic.LoadInt32(&interactiveReq) == 0 {
+		t.Fatal("expected power press in -sleep idle mode to start interactive session")
+	}
+	// Second power press ends interactive session early (well before 5s).
+	tc.powerWakeCh <- struct{}{}
+	time.Sleep(40 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runSleepLoop did not exit cleanly")
+	}
+}
+
+func TestInteractionAwake_ClearsWarmthAndRestoresSuspend(t *testing.T) {
+	patchRuntime(t)
+	png := []byte{0x89, 0x50, 0x4E, 0x47}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Policy", "v=2;phase=overnight;suspend=0;session=90;fast=600;hold=2700;sl=8,12")
+		w.Header().Set("X-FolioCast-Presentation", "interactive")
+		w.WriteHeader(http.StatusOK)
+		w.Write(png)
+	}))
+	defer srv.Close()
+
+	GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 85} }
+	osCreate = tempFileCreate(t)
+	checkNetworkFn = func(context.Context) bool { return true }
+
+	var mu sync.Mutex
+	var currentIntensity = "0"
+	var currentWarmth = "0"
+	origCtx := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		mu.Lock()
+		defer mu.Unlock()
+		if name == "lipc-get-prop" && len(arg) >= 2 {
+			if arg[1] == "flIntensity" {
+				return origCtx(ctx, "echo", currentIntensity)
+			}
+			if arg[1] == "schedAmberLevel" {
+				return origCtx(ctx, "echo", currentWarmth)
+			}
+		}
+		if name == "lipc-set-prop" && len(arg) >= 4 {
+			if arg[2] == "flIntensity" {
+				currentIntensity = arg[3]
+			}
+			if arg[2] == "schedAmberLevel" {
+				currentWarmth = arg[3]
+			}
+		}
+		return origCtx(ctx, "true")
+	}
+	defer func() { execCommandContext = origCtx }()
+
+	tc := NewTrackerClient(srv.URL, "auto")
+	tc.applyResponsePolicy("v=2;phase=overnight;suspend=1;session=90;fast=600;hold=2700;sl=8,12", 3600)
+	tc.setPresentation("dormant")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if !tc.interactionAwake(ctx, cancel, 20*time.Millisecond) {
+		t.Fatal("expected interactionAwake to finish normally")
+	}
+
+	mu.Lock()
+	if currentIntensity != "0" || currentWarmth != "0" {
+		t.Errorf("expected both intensity and warmth cleared to 0, got intensity=%q warmth=%q", currentIntensity, currentWarmth)
+	}
+	mu.Unlock()
+	if !tc.currentPolicy().Suspend {
+		t.Error("expected pre-session Suspend=true to be restored on session exit")
+	}
+	if tc.getPresentation() != "dormant" {
+		t.Errorf("expected pre-session presentation 'dormant' restored, got %q", tc.getPresentation())
+	}
+}
+
+func TestPR1DefensiveBranches_Coverage(t *testing.T) {
+	patchRuntime(t)
+
+	// 1. enterSuspend clamps negative wall-clock jumps to 0
+	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	var calls int32
+	wallNowFn = func() time.Time {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			return base
+		}
+		return base.Add(-5 * time.Second)
+	}
+	osWriteFile = func(string, []byte, os.FileMode) error { return nil }
+	tc := NewTrackerClient("http://127.0.0.1:8000", "auto")
+	if elapsed, err := tc.enterSuspend(); err != nil || elapsed != 0 {
+		t.Errorf("expected clamped 0 elapsed, got (%v, %v)", elapsed, err)
+	}
+
+	// 2. sleepWithContext cancels cleanly
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	if sleepWithContext(cctx, time.Second) {
+		t.Error("expected sleepWithContext false on cancelled ctx")
+	}
+
+	// 3. flushLogs returns promptly on cancelled ctx & waitPendingDiagnostics returns false on cancel
+	tc.logRunning.Store(true)
+	tc.flushLogs(cctx)
+	tc.logRunning.Store(false)
+	tc.diagWg.Add(1)
+	if tc.waitPendingDiagnostics(cctx) {
+		t.Error("expected waitPendingDiagnostics false on cancelled ctx")
+	}
+	tc.diagWg.Done()
+
+	// 4. fetchAndDrawDashboard records failure on HTTP 500
+	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv500.Close()
+	GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 80} }
+	tc500 := NewTrackerClient(srv500.URL, "auto")
+	if got := tc500.fetchAndDrawDashboard(context.Background(), func() {}); got != 0 {
+		t.Errorf("expected 0 poll sec on HTTP 500, got %d", got)
+	}
+	tc500.mu.Lock()
+	fails := tc500.consecutiveFailures
+	tc500.mu.Unlock()
+	if fails != 1 {
+		t.Errorf("expected consecutiveFailures=1 on HTTP 500, got %d", fails)
+	}
+
+	// 5. processControlHeaders oneshot switch from sleep-suspend calls cleanup before sysExec
+	origMode := currentRunMode
+	currentRunMode = ModeSleepSuspend
+	defer func() { currentRunMode = origMode }()
+	var execCalled bool
+	sysExec = func(string, []string, []string) error {
+		execCalled = true
+		return nil
+	}
+	origExec := execCommand
+	execCommand = func(name string, arg ...string) *exec.Cmd { return origExec("true") }
+	defer func() { execCommand = origExec }()
+	origCtx := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		return origCtx(ctx, "true")
+	}
+	defer func() { execCommandContext = origCtx }()
+	hdr := http.Header{}
+	hdr.Set("X-FolioCast-Mode", "oneshot")
+	tc500.processControlHeaders(context.Background(), hdr)
+	if !execCalled {
+		t.Error("expected sysExec on oneshot mode switch")
+	}
+
+	// 6. runLifecycleAction restart fallback cleans up and calls runAction
+	origExit := osExit
+	origDelay := exitDelay
+	exitDelay = 0
+	exitCh := make(chan int, 1)
+	osExit = func(code int) { exitCh <- code }
+	defer func() { osExit = origExit; exitDelay = origDelay }()
+	sysExec = func(string, []string, []string) error { return os.ErrNotExist }
+	if res, ok := tc500.runLifecycleAction(context.Background(), "restart"); !ok || !strings.Contains(res, "restarting") {
+		t.Errorf("unexpected restart fallback: (%q, %v)", res, ok)
+	}
+	select {
+	case <-exitCh:
+	case <-time.After(time.Second):
+		t.Error("timed out waiting for restart fallback exit")
+	}
+}

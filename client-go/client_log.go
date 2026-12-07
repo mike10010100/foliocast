@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
+	"time"
 )
+
+var logFlushTimeout = 1500 * time.Millisecond
 
 func (tc *TrackerClient) logRemote(msg string) {
 	select {
@@ -15,15 +19,34 @@ func (tc *TrackerClient) logRemote(msg string) {
 	}
 }
 
+func (tc *TrackerClient) drainPendingLogs(ctx context.Context) {
+	for {
+		select {
+		case msg := <-tc.logCh:
+			tc.postLog(ctx, msg)
+		default:
+			return
+		}
+	}
+}
+
 func (tc *TrackerClient) startLogSender(ctx context.Context) {
 	tc.logStarted.Do(func() {
+		tc.logRunning.Store(true)
 		tc.wg.Add(1)
 		go func() {
 			defer tc.wg.Done()
+			defer tc.logRunning.Store(false)
 			for {
 				select {
 				case <-ctx.Done():
+					flushCtx, cancel := context.WithTimeout(context.Background(), logFlushTimeout)
+					tc.drainPendingLogs(flushCtx)
+					cancel()
 					return
+				case done := <-tc.logFlushCh:
+					tc.drainPendingLogs(ctx)
+					close(done)
 				case msg := <-tc.logCh:
 					tc.postLog(ctx, msg)
 				}
@@ -32,11 +55,54 @@ func (tc *TrackerClient) startLogSender(ctx context.Context) {
 	})
 }
 
+// flushLogs blocks until all queued remote log entries have been sent by
+// startLogSender (bounded by logFlushTimeout), preventing logs queued right
+// before suspend or syscall.Exec from being dropped or delayed.
+func (tc *TrackerClient) flushLogs(ctx context.Context) {
+	if !tc.logRunning.Load() {
+		return
+	}
+	done := make(chan struct{})
+	timer := time.NewTimer(logFlushTimeout)
+	defer timer.Stop()
+	select {
+	case tc.logFlushCh <- done:
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+// waitPendingDiagnostics waits for any in-flight diagnostics upload (notably
+// active RTC probes) to finish before suspending or dropping Wi-Fi.
+func (tc *TrackerClient) waitPendingDiagnostics(ctx context.Context) bool {
+	done := make(chan struct{})
+	go func() {
+		tc.diagWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func (tc *TrackerClient) postLog(ctx context.Context, msg string) {
 	tc.postText(ctx, "/log", msg)
 }
 
-const maxDiagReportBytes = 56000
+const (
+	maxDiagReportBytes  = 56000
+	maxDiagPayloadBytes = 64000
+)
 
 // DiagnosticsEnvelope is the structured JSON payload uploaded to POST /diag.
 type DiagnosticsEnvelope struct {
@@ -60,8 +126,10 @@ func (tc *TrackerClient) postDiagnostics(ctx context.Context, active bool) {
 	mode := currentModeName()
 
 	tc.wg.Add(1)
+	tc.diagWg.Add(1)
 	go func() {
 		defer tc.wg.Done()
+		defer tc.diagWg.Done()
 		if active {
 			report += "\n\n" + RunActiveProbe().Format()
 		}
@@ -82,6 +150,21 @@ func (tc *TrackerClient) postDiagnostics(ctx context.Context, active bool) {
 		if err != nil {
 			tc.postText(ctx, "/diag", report)
 			return
+		}
+		// JSON escaping of <, >, &, ", \n can expand the envelope past the
+		// server's 64 KiB /diag body cap; trim proportionally if needed.
+		const truncSuffix = "\n...[truncated]"
+		for len(payload) > maxDiagPayloadBytes && len(env.Report) > len(truncSuffix)+64 {
+			excess := len(payload) - maxDiagPayloadBytes
+			cut := len(env.Report) - excess - 256
+			if cut < 64 {
+				cut = 64
+			}
+			env.Report = env.Report[:cut] + truncSuffix
+			payload, err = json.Marshal(env)
+			if err != nil {
+				return
+			}
 		}
 		tc.postPayload(ctx, "/diag", "application/json", payload)
 	}()
@@ -106,6 +189,7 @@ func (tc *TrackerClient) postPayload(ctx context.Context, path, contentType stri
 	req.Header.Set("X-FolioCast-Mode", strings.TrimSpace(currentModeName()))
 	resp, err := tc.client.Do(req)
 	if err == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
 	}
 }

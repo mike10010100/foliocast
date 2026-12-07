@@ -43,12 +43,20 @@ var diagnosticProbes = map[string]DeviceAction{
 // runLifecycleAction handles actions with access to TrackerClient for self-reexec.
 func (tc *TrackerClient) runLifecycleAction(ctx context.Context, name string) (string, bool) {
 	if name == "restart" {
+		tc.logRemote("Restart action received; re-execing client binary...")
+		tc.flushLogs(ctx)
 		rebuilt := buildReexecArgs(os.Args, tc.getServerURL(), tc.getViewMode(), tc.isManualViewActive())
 		if err := sysExec(BinaryPath, rebuilt, os.Environ()); err == nil {
 			return "re-execed client binary", true
 		}
-		// Fallback if BinaryPath is unavailable (e.g. unit test environment)
+		// Fallback if BinaryPath is unavailable: restore framework UI before exit.
+		tc.cleanup()
 		return runAction(ctx, name)
+	}
+	if name == "update" {
+		clearOTABackoffs()
+		_ = osRemove(BackupPath)
+		return "cleared OTA backoff and backup; checking for verified update", true
 	}
 	return runAction(ctx, name)
 }
@@ -102,7 +110,7 @@ func actionUpdate(ctx context.Context) string {
 		}
 		osExit(0)
 	}()
-	return shell(ctx, "rm -f /tmp/foliocast-arm 2>&1; echo update scheduled on restart")
+	return shell(ctx, "rm -f /tmp/foliocast-arm /mnt/us/documents/foliocast_backup 2>&1; echo update scheduled on restart")
 }
 
 func actionClearBackup(ctx context.Context) string {
@@ -145,7 +153,8 @@ func probeLIPC(ctx context.Context) string {
 func actionDisableAds(ctx context.Context) string {
 	var b strings.Builder
 	db := "/var/local/appreg.db"
-	if shell(ctx, "command -v sqlite3") != "" {
+	sqlitePath := shell(ctx, "command -v sqlite3")
+	if sqlitePath != "" && !strings.HasPrefix(sqlitePath, "<error:") && !strings.Contains(sqlitePath, "<exit:") {
 		sql := `sqlite3 ` + db + ` "UPDATE properties SET value='false' WHERE name='adunit.viewable';" 2>&1`
 		b.WriteString("sqlite3 update: " + shell(ctx, sql) + "\n")
 	}

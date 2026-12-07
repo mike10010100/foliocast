@@ -98,7 +98,7 @@ wait_for_network() {
             return 0
         fi
         if command -v ifconfig >/dev/null 2>&1; then
-            if ifconfig 2>/dev/null | grep -q 'inet '; then
+            if ifconfig 2>/dev/null | grep 'inet ' | grep -qv '127\.0\.0\.1'; then
                 return 0
             fi
         fi
@@ -314,6 +314,7 @@ if [ -f "$SERVER_CONFIG" ]; then
             http://*|https://*) SERVER="$SERVER_VAL" ;;
             *) SERVER="http://$SERVER_VAL" ;;
         esac
+        SERVER="${SERVER%/}"
     fi
 fi
 
@@ -334,6 +335,7 @@ if [ -n "$SERVER" ]; then
         http://*|https://*) ;;
         *) SERVER="http://$SERVER" ;;
     esac
+    SERVER="${SERVER%/}"
 
     # Restore from backup if binary missing or invalid
     if [ ! -x "$BINARY" ] || ! is_elf "$BINARY"; then

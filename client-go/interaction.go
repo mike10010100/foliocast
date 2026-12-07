@@ -204,11 +204,13 @@ func (p Policy) boundaryDelay(now time.Time) time.Duration {
 	if p.Until.IsZero() {
 		return 0
 	}
-	d := p.Until.Sub(now) + PollSettleOffset
+	now = now.Round(0)
+	until := p.Until.Round(0)
+	d := until.Sub(now) + PollSettleOffset
 	if d >= boundaryMinDelay {
 		return d
 	}
-	if now.Sub(p.Until) < boundarySkewGrace {
+	if now.Sub(until) < boundarySkewGrace {
 		return boundaryRetryDelay
 	}
 	return 0
@@ -226,7 +228,7 @@ func (p Policy) clampToBoundary(now time.Time, d time.Duration) time.Duration {
 // current reports whether the policy still describes now (no known boundary,
 // or the boundary has not passed).
 func (p Policy) current(now time.Time) bool {
-	return p.Until.IsZero() || now.Before(p.Until)
+	return p.Until.IsZero() || now.Round(0).Before(p.Until.Round(0))
 }
 
 // String renders the policy for logs.
@@ -319,6 +321,9 @@ type Overlay struct {
 // Timers are expired first (as for EvTick) for every event except
 // EvPowerWake and EvSessionEnd, which are driven by the session loop itself.
 func (o Overlay) Transition(ev InteractionEvent, now time.Time, p Policy) Overlay {
+	// Strip monotonic clock readings so hold/fast deadlines advance across
+	// Linux suspend-to-RAM (where CLOCK_MONOTONIC pauses while RTC advances).
+	now = now.Round(0)
 	switch ev.Kind {
 	case EvPowerWake:
 		o.State = StateSession
@@ -369,7 +374,8 @@ func (o Overlay) Transition(ev InteractionEvent, now time.Time, p Policy) Overla
 
 // expire ends a hold once both of its timers have lapsed.
 func (o Overlay) expire(now time.Time) Overlay {
-	if o.State == StateHold && !now.Before(o.HoldUntil) && !now.Before(o.FastUntil) {
+	now = now.Round(0)
+	if o.State == StateHold && !now.Before(o.HoldUntil.Round(0)) && !now.Before(o.FastUntil.Round(0)) {
 		return Overlay{}
 	}
 	return o
@@ -382,7 +388,7 @@ func (o Overlay) LightingHeld() bool {
 
 // FastPoll reports whether resident-mode polling should stay fast at now.
 func (o Overlay) FastPoll(now time.Time) bool {
-	return o.State != StateIdle && now.Before(o.FastUntil)
+	return o.State != StateIdle && now.Round(0).Before(o.FastUntil.Round(0))
 }
 
 // ---------------------------------------------------------------------------
@@ -393,7 +399,7 @@ func (o Overlay) FastPoll(now time.Time) bool {
 func (tc *TrackerClient) interact(ev InteractionEvent) Overlay {
 	tc.mu.Lock()
 	prev := tc.overlay.State
-	tc.overlay = tc.overlay.Transition(ev, time.Now(), tc.policy)
+	tc.overlay = tc.overlay.Transition(ev, wallNowFn(), tc.policy)
 	o := tc.overlay
 	tc.mu.Unlock()
 	if o.State != prev {
@@ -421,16 +427,22 @@ func (tc *TrackerClient) inSession() bool {
 }
 
 // applyResponsePolicy records the policy and poll interval from an accepted
-// 200/304 dashboard response. A phase change ends a hold.
+// 200/304 dashboard response. A phase change ends a hold. A malformed policy
+// header is ignored without clobbering the last valid policy.
 func (tc *TrackerClient) applyResponsePolicy(header string, pollSec int) {
 	p := defaultPolicy()
 	if header != "" {
 		parsed, valid := parsePolicy(header)
-		if valid {
-			p = parsed
-		} else {
+		if !valid {
 			tc.logRemote(fmt.Sprintf("Ignoring malformed %s %q.", PolicyHeader, header))
+			if pollSec > 0 {
+				tc.mu.Lock()
+				tc.lastPollSec = pollSec
+				tc.mu.Unlock()
+			}
+			return
 		}
+		p = parsed
 	}
 	tc.mu.Lock()
 	old := tc.policy
@@ -445,5 +457,19 @@ func (tc *TrackerClient) applyResponsePolicy(header string, pollSec int) {
 	}
 	if old.Phase != "" && p.Phase != "" && old.Phase != p.Phase {
 		tc.interact(InteractionEvent{Kind: EvPhaseChanged})
+	}
+}
+
+// restorePostSessionPolicy restores the pre-session suspend preference and
+// presentation if the schedule phase has not changed, so a failed post-session
+// fetch cannot leave the device stuck awake from &present=interactive.
+func (tc *TrackerClient) restorePostSessionPolicy(prePhase string, preSuspend bool, prePresentation string) {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.policy.Phase == prePhase && preSuspend {
+		tc.policy.Suspend = true
+		if prePresentation != "" {
+			tc.presentation = prePresentation
+		}
 	}
 }

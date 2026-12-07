@@ -83,6 +83,9 @@ ENV PYTHONUNBUFFERED=1
 ENV PORT=8000
 ENV CACHE_DIR=/app/cache
 
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS -o /dev/null "http://localhost:${PORT:-8000}/healthz" || exit 1
+
 # Start as root only long enough to fix ownership of a pre-existing cache
 # volume, then drop to the unprivileged user for the server itself.
 CMD ["sh", "-c", "chown -R foliocast:foliocast /app/cache 2>/dev/null || true; exec setpriv --reuid=foliocast --regid=foliocast --init-groups python3 server.py"]

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import threading
 import time
 import urllib.parse
@@ -35,14 +36,14 @@ from kindle_image import (
     native_render_scale,
     sanitize_kindle_panel,
 )
-from logsafe import safe_log_lines
+from logsafe import redact, safe_log_lines
 from ota import get_valid_manifest, load_binary, sha256_file
 from paths import resolve_cache_dir
 from PIL import Image
 from render_dashboard import render_dashboard_image, resolve_view
 from site_config import SITE_STORE, SiteConfigError, SiteStorageError
 from version import VERSION
-from web_ui import render_web_ui
+from web_ui import FAVICON_SVG, render_web_ui
 
 __all__ = [
     "CONTROL_TOKEN",
@@ -945,6 +946,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if parsed.path == "/favicon.ico":
+            svg_bytes = FAVICON_SVG.encode("utf-8")
+            self._send_headers(
+                200,
+                [
+                    ("Content-Type", "image/svg+xml"),
+                    ("Content-Length", str(len(svg_bytes))),
+                    ("Cache-Control", "public, max-age=86400"),
+                ],
+            )
+            self._write_body(svg_bytes)
+            return
+
         if parsed.path in ("/", "/index.html"):
             current_view = params.get("view", ["auto"])[0].strip().lower()
             present = params.get("present", ["interactive"])[0].strip().lower()
@@ -1211,12 +1225,45 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._write_body(img_bytes)
 
     def log_message(self, format: str, *args: Any) -> None:
-        print(f"[Server] {self.address_string()} - {args[0]}")
+        if "Request timed out" in format:
+            return
+        try:
+            msg = format % args if args else format
+        except Exception:
+            msg = " ".join(str(a) for a in args) if args else format
+        if ("GET /healthz " in msg or "GET /health " in msg) and '" 200 ' in msg:
+            return
+        safe_lines = safe_log_lines(redact(msg), max_lines=1)
+        clean = safe_lines[0] if safe_lines else ""
+        print(f"[Server] {self.address_string()} - {clean}")
+
+
+class FolioCastHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with daemon worker threads for clean SIGTERM shutdown."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _install_shutdown_signals(httpd: ThreadingHTTPServer) -> None:
+    """Registers SIGTERM/SIGINT handlers to trigger clean httpd.shutdown()."""
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        sig_name = (
+            signal.Signals(signum).name
+            if signum in signal.Signals._value2member_map_
+            else str(signum)
+        )
+        print(f"\nReceived {sig_name}, shutting down server...")
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
 
 
 if __name__ == "__main__":  # pragma: no cover
-    httpd = ThreadingHTTPServer(("", PORT), DashboardHandler)
-    local_ip = get_local_ip()
+    httpd = FolioCastHTTPServer(("", PORT), DashboardHandler)
+    _install_shutdown_signals(httpd)
+    local_ip = get_local_ip() or "localhost"
     print("==================================================")
     print(f"  FolioCast Server v{SERVER_VERSION} on Port {PORT}")
     print(f"  Local View:      http://localhost:{PORT}")

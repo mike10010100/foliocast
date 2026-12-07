@@ -528,6 +528,63 @@ class TestServerHTTPV2(IsolatedConfigMixin, unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertTrue(body.startswith(b"\x89PNG"))
 
+    def test_favicon_ico_log_filtering_and_sigterm_handler(self):
+        st, hdrs, body = http_get(self.port, "/favicon.ico")
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("Content-Type"), "image/svg+xml")
+        self.assertEqual(body.decode("utf-8"), web_ui.FAVICON_SVG)
+
+        # Verify log_message quiets 200 /healthz and idle keep-alive timeouts,
+        # preserves status codes, and redacts query tokens.
+        logged: list[str] = []
+
+        class _DummyHandler:
+            def address_string(self):
+                return "127.0.0.1"
+
+        dummy = _DummyHandler()
+        with patch("builtins.print", side_effect=lambda s: logged.append(s)):
+            DashboardHandler.log_message(
+                dummy, '"%s" %s %s', "GET /healthz HTTP/1.1", "200", "42"
+            )
+            DashboardHandler.log_message(dummy, "Request timed out: %r", TimeoutError())
+            DashboardHandler.log_message(
+                dummy,
+                '"%s" %s %s',
+                "GET /dashboard.png?token=supersecret HTTP/1.1",
+                "200",
+                "1234",
+            )
+            DashboardHandler.log_message(
+                dummy, '"%s" %s %s', "GET /healthz HTTP/1.1", "500", "0"
+            )
+        self.assertEqual(len(logged), 2)
+        self.assertIn("200", logged[0])
+        self.assertNotIn("supersecret", logged[0])
+        self.assertIn("500", logged[1])
+
+        # Verify SIGTERM installer wires clean shutdown
+        import signal as _sig
+
+        registered = {}
+        with patch(
+            "signal.signal", side_effect=lambda s, fn: registered.__setitem__(s, fn)
+        ):
+            server._install_shutdown_signals(self.httpd)
+        self.assertIn(_sig.SIGTERM, registered)
+        called = threading.Event()
+
+        class _FakeHTTPD:
+            def shutdown(self):
+                called.set()
+
+        with patch(
+            "signal.signal", side_effect=lambda s, fn: registered.__setitem__(s, fn)
+        ):
+            server._install_shutdown_signals(_FakeHTTPD())
+        registered[_sig.SIGTERM](_sig.SIGTERM, None)
+        self.assertTrue(called.wait(timeout=2.0))
+
 
 if __name__ == "__main__":
     unittest.main()

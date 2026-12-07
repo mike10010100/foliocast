@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.4] - 2026-12-06
+
+### Fixed
+
+- **Wall-Clock Suspend Accounting & Timer Expiry (`client-go/power.go`, `client-go/interaction.go`, `client-go/dashboard.go`, `client-go/main.go`, `client-go/schedule.go`)**:
+  - Stripped Go monotonic clock readings (`wallNowFn` / `.Round(0)`) for suspend-spanning timestamps and deadlines so `enterSuspend()` reports real wall-clock sleep duration instead of frozen `CLOCK_MONOTONIC` (`~2s`), and `Overlay` (`HoldUntil` / `FastUntil`), OTA backoff, and LAN rediscovery backoff advance accurately across Linux `mem` suspend-to-RAM.
+  - Stopped `runSleepLoop` from calling `getNextPollInterval` on failed fetches so a lingering fast-poll hold never traps sleep mode into 60s awake polling.
+- **Pre-Suspend Log Flushing, Dedicated HTTP Transport & Idle Socket Cleanup (`client-go/client_log.go`, `client-go/main.go`, `client-go/power.go`, `client-go/dashboard.go`)**:
+  - Added `flushLogs()` and a dedicated `*http.Transport` with `ResponseHeaderTimeout` + `CloseIdleConnections()` before/after disabling Wi-Fi and suspending, eliminating recurring 30s server keep-alive timeouts and delayed/dropped pre-suspend logs.
+  - Added final JSON payload size capping in `postDiagnostics` so HTML/quote escaping cannot exceed the server's 64 KiB `/diag` cap.
+- **Kindle `sleep-suspend` Control-Plane & Interaction Fixes (`client-go/power.go`, `client-go/actions.go`, `client-go/input.go`, `client-go/gesture.go`, `client-go/kindle.go`, `client-go/config.go`, `client-go/launcher/FolioCast.sh`, `server/state_machine.py`)**:
+  - Checked `ctx.Err()` after `fetchAndDrawDashboard` and during suspend settle delay so HTTP `205` Stop / `SIGTERM` exits immediately and runs `cleanup()` instead of suspending for 10–60 minutes.
+  - Waited for in-flight diagnostics (`waitPendingDiagnostics`) before arming `/sys/class/rtc/rtc0/wakealarm` so `X-FolioCast-Diag: full` (`probeRTCWake`) can never clear an armed RTC alarm before suspend.
+  - Hardened `X-FolioCast-Action: update` / `restart` fallback and `sleep-suspend` → `oneshot` mode switches so `lab126_gui` is restored instead of leaving the Kindle frozen, and fixed `actionDisableAds`'s `sqlite3` check.
+  - Enabled physical power-button wake on idle/dormant screens while awake in `-sleep` / non-suspend windows (and early interactive session exit on power press), cleared both frontlight intensity and warmth (`schedAmberLevel`) on session exit, restored pre-session `Suspend` preference if a post-session fetch fails, preserved existing policy on malformed `X-FolioCast-Policy` headers, fixed slow-tap double-firing in `GestureDetector`, promoted `realtime=True` during overnight interactive wakes (`state_machine.py`), skipped redundant OTA manifest fetches when `X-FolioCast-Version` is not newer, stripped trailing `/` in server URLs, and fixed `FolioCast.sh` `wait_for_network` loopback matching.
+- **Docker Config Persistence, Custom Dashboards & Clean Shutdown (`server/paths.py`, `server/dashboards.py`, `server/server.py`, `docker-compose.yml`, `Dockerfile`, `scripts/deploy.sh`)**:
+  - Fixed `REPO_DIR` in Docker (`/app` instead of `/`) and `resolve_dashboards_dir()` so host-mounted `./config/dashboards/*.json` files always load even when read-only for UID `foliocast`, with writable `/app/cache/dashboards` fallback for UI/API saves.
+  - Unset default `SITE_CONFIG` / `FEEDS_CONFIG` / `SCHEDULE_CONFIG` overrides in `docker-compose.yml` so read-only `/app/cache/*.json` fallback configs persist across container restarts, added Docker JSON log rotation, added `HEALTHCHECK` to `Dockerfile`, and forced `ALLOW_UNSIGNED_OTA=0` + fast `unhealthy` failure in `scripts/deploy.sh`.
+  - Added `SIGTERM` clean shutdown (`FolioCastHTTPServer` with `daemon_threads=True`) to cleanly unregister mDNS on container stops, served `/favicon.ico`, quieted routine `200 /healthz` and idle keep-alive timeout log noise, and included redacted HTTP status codes in server logs.
+
+---
+
 ## [2.3.3] - 2026-12-04
 
 ### Added

@@ -9,6 +9,7 @@ All built-in and custom dashboards share one unified declarative DSL tree:
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -38,7 +39,7 @@ from dashboard_dsl import (
     Widget,
     WidgetNode,
 )
-from paths import resolve_dashboards_dir
+from paths import resolve_dashboards_dir, resolve_dashboards_fallback_dir
 
 logger = logging.getLogger("dashboards")
 
@@ -49,6 +50,15 @@ CONFIG_VERSION = 2
 
 class DashboardError(ValueError):
     """Raised when a dashboard specification fails validation."""
+
+
+def _is_read_only_error(err: OSError) -> bool:
+    if isinstance(err, PermissionError):
+        return True
+    if err.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+        return True
+    msg = str(err).lower()
+    return "read-only" in msg or "permission denied" in msg
 
 
 @dataclass
@@ -499,11 +509,22 @@ class DashboardRegistry:
     """Thread-safe registry for built-in and hot-reloaded custom v2 dashboards."""
 
     def __init__(self, dashboards_dir: str | None = None) -> None:
+        self._explicit_dir = dashboards_dir is not None
         self.dashboards_dir = dashboards_dir or resolve_dashboards_dir()
         self._dashboards: dict[str, DashboardSpec] = {}
         self._lock = threading.RLock()
         self._init_builtins()
         self.reload_custom_dashboards()
+
+    def _search_dirs(self) -> list[str]:
+        dirs: list[str] = []
+        if self.dashboards_dir:
+            dirs.append(self.dashboards_dir)
+        if not self._explicit_dir:
+            fb = resolve_dashboards_fallback_dir()
+            if fb and os.path.abspath(fb) not in {os.path.abspath(d) for d in dirs}:
+                dirs.append(fb)
+        return dirs
 
     def _init_builtins(self) -> None:
         for spec in (
@@ -555,49 +576,88 @@ class DashboardRegistry:
 
     def save_custom_dashboard(self, data: dict[str, Any]) -> DashboardSpec:
         spec = validate_dashboard_spec(data)
-        os.makedirs(self.dashboards_dir, exist_ok=True)
-        file_path = os.path.join(self.dashboards_dir, f"{spec.id}.json")
-        tmp = f"{file_path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+
+        def _write_in_dir(target_dir: str) -> str:
+            os.makedirs(target_dir, exist_ok=True)
+            file_path = os.path.join(target_dir, f"{spec.id}.json")
+            tmp = f"{file_path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(spec.to_dict(), f, indent=2)
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
+                os.replace(tmp, file_path)
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+            return file_path
+
         try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(spec.to_dict(), f, indent=2)
-            os.replace(tmp, file_path)
-        finally:
-            if os.path.exists(tmp):
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
+            file_path = _write_in_dir(self.dashboards_dir)
+        except OSError as err:
+            if not _is_read_only_error(err):
+                raise DashboardError(
+                    f"Failed to save dashboard {spec.id}: {err}"
+                ) from err
+            fallback_dir = resolve_dashboards_fallback_dir()
+            if os.path.abspath(fallback_dir) == os.path.abspath(self.dashboards_dir):
+                raise DashboardError(
+                    f"Failed to save dashboard {spec.id}: {err}"
+                ) from err
+            try:
+                file_path = _write_in_dir(fallback_dir)
+                logger.info(
+                    "Dashboards dir %s not writable (%s); saved %s to %s",
+                    self.dashboards_dir,
+                    err,
+                    spec.id,
+                    file_path,
+                )
+            except OSError as ferr:
+                raise DashboardError(
+                    f"Failed to save dashboard {spec.id} to {self.dashboards_dir} ({err}) and {fallback_dir} ({ferr})"
+                ) from ferr
+
         spec.file_path = file_path
         spec.file_mtime = os.path.getmtime(file_path)
         self.register(spec)
         return spec
 
     def reload_custom_dashboards(self) -> None:
-        if not self.dashboards_dir or not os.path.isdir(self.dashboards_dir):
-            return
+        search_dirs = [d for d in self._search_dirs() if os.path.isdir(d)]
         seen_paths: set[str] = set()
-        for fname in sorted(os.listdir(self.dashboards_dir)):
-            if not fname.endswith(".json"):
-                continue
-            path = os.path.join(self.dashboards_dir, fname)
-            seen_paths.add(path)
-            try:
-                mtime = os.path.getmtime(path)
-                with self._lock:
-                    existing = next(
-                        (s for s in self._dashboards.values() if s.file_path == path),
-                        None,
-                    )
-                    if existing and existing.file_mtime >= mtime:
-                        continue
-                with open(path, encoding="utf-8") as f:
-                    spec = validate_dashboard_spec(json.load(f))
-                spec.file_path = path
-                spec.file_mtime = mtime
-                self.register(spec)
-            except Exception as e:
-                logger.warning("Failed to load dashboard from %s: %s", path, e)
+        for dpath in search_dirs:
+            for fname in sorted(os.listdir(dpath)):
+                if not fname.endswith(".json"):
+                    continue
+                path = os.path.join(dpath, fname)
+                seen_paths.add(path)
+                try:
+                    mtime = os.path.getmtime(path)
+                    with self._lock:
+                        existing = next(
+                            (
+                                s
+                                for s in self._dashboards.values()
+                                if s.file_path == path
+                            ),
+                            None,
+                        )
+                        if existing and existing.file_mtime >= mtime:
+                            continue
+                    with open(path, encoding="utf-8") as f:
+                        spec = validate_dashboard_spec(json.load(f))
+                    spec.file_path = path
+                    spec.file_mtime = mtime
+                    self.register(spec)
+                except Exception as e:
+                    logger.warning("Failed to load dashboard from %s: %s", path, e)
         with self._lock:
             stale_ids = [
                 did

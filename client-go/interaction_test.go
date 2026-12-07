@@ -318,6 +318,12 @@ func TestTrackerClient_ApplyResponsePolicy(t *testing.T) {
 		t.Errorf("expected peak phase, got %q", tc.currentPolicy().Phase)
 	}
 
+	// 3b. Malformed header after valid policy preserves previous policy
+	tc.applyResponsePolicy("not-valid-policy", 120)
+	if tc.currentPolicy().Phase != "peak" || tc.currentPolicy().Suspend {
+		t.Errorf("malformed header clobbered active policy: %+v", tc.currentPolicy())
+	}
+
 	// 4. Arm hold, then phase change clears hold
 	tc.interact(InteractionEvent{Kind: EvViewTap, View: "transit_bus"})
 	if tc.getViewMode() != "transit_bus" {

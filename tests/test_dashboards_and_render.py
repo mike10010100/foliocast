@@ -1294,6 +1294,69 @@ class TestDashboardDSLAndWidgets(IsolatedConfigMixin, unittest.TestCase):
             )
             self.assertEqual(img_missing.size[0], 800)
 
+    def test_dashboards_readonly_primary_and_cache_fallback(self):
+        import errno as _errno
+        from unittest.mock import patch
+
+        import paths as _paths
+
+        with tempfile.TemporaryDirectory() as td:
+            ro_cfg = os.path.join(td, "config")
+            ro_dash = os.path.join(ro_cfg, "dashboards")
+            cache_dir = os.path.join(td, "cache")
+            os.makedirs(ro_dash, exist_ok=True)
+            os.makedirs(cache_dir, exist_ok=True)
+
+            # Pre-seed a read-only custom dashboard on the host config dir
+            host_spec = {
+                "id": "host_custom",
+                "title": "Host Custom",
+                "layout": {"type": "text_notice", "title": "Hi", "body": "Host"},
+            }
+            with open(
+                os.path.join(ro_dash, "host_custom.json"), "w", encoding="utf-8"
+            ) as f:
+                json.dump(host_spec, f)
+
+            with patch.dict(
+                os.environ,
+                {"CONFIG_DIR": ro_cfg, "CACHE_DIR": cache_dir, "DASHBOARDS_DIR": ""},
+            ):
+                # resolve_dashboards_dir must return existing ro_dash even when W_OK is False
+                with patch("os.access", return_value=False):
+                    self.assertEqual(_paths.resolve_dashboards_dir(), ro_dash)
+
+                reg = dashboards.DashboardRegistry()
+                self.assertIsNotNone(reg.get("host_custom"))
+
+                # Simulate PermissionError when writing to ro_dash -> falls back to cache/dashboards
+                real_open = open
+
+                def _fail_ro_open(path, *args, **kwargs):
+                    mode = args[0] if args else kwargs.get("mode", "r")
+                    if "w" in str(mode) and str(path).startswith(ro_dash):
+                        raise PermissionError(_errno.EACCES, "read-only", path)
+                    return real_open(path, *args, **kwargs)
+
+                ui_spec = {
+                    "id": "ui_saved",
+                    "title": "UI Saved",
+                    "layout": {"type": "text_notice", "title": "UI", "body": "Saved"},
+                }
+                with patch("builtins.open", side_effect=_fail_ro_open):
+                    saved = reg.save_custom_dashboard(ui_spec)
+                self.assertTrue(
+                    saved.file_path is not None
+                    and saved.file_path.startswith(
+                        os.path.join(cache_dir, "dashboards")
+                    )
+                )
+
+                # Fresh registry loads BOTH host_custom (from config) and ui_saved (from cache)
+                reg2 = dashboards.DashboardRegistry()
+                self.assertIsNotNone(reg2.get("host_custom"))
+                self.assertIsNotNone(reg2.get("ui_saved"))
+
 
 if __name__ == "__main__":
     unittest.main()

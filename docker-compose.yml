@@ -39,10 +39,11 @@ services:
       # Desired client run mode (resident | oneshot | sleep | sleep-suspend)
       - FOLIOCAST_DEFAULT_MODE=${FOLIOCAST_DEFAULT_MODE:-sleep-suspend}
       - FOLIOCAST_MAX_DEVICES=${FOLIOCAST_MAX_DEVICES:-64}
-      # Config file paths (hot-reloaded automatically, no restart needed)
-      - SITE_CONFIG=${SITE_CONFIG:-/app/config/site.json}
-      - FEEDS_CONFIG=${FEEDS_CONFIG:-/app/config/feeds.json}
-      - SCHEDULE_CONFIG=${SCHEDULE_CONFIG:-/app/config/schedule.json}
+      # Config file paths (leave unset to auto-resolve /app/config/*.json with
+      # /app/cache/*.json fallback persistence when /app/config is read-only)
+      - SITE_CONFIG=${SITE_CONFIG:-}
+      - FEEDS_CONFIG=${FEEDS_CONFIG:-}
+      - SCHEDULE_CONFIG=${SCHEDULE_CONFIG:-}
       # Testing / override aids
       - FORCE_FAST_POLL=${FORCE_FAST_POLL:-}
       - FORCE_PHASE=${FORCE_PHASE:-}
@@ -61,6 +62,11 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 secrets:
   ota_signing_key:

@@ -12,7 +12,12 @@ import os
 from typing import Optional
 
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
-REPO_DIR = os.path.dirname(SERVER_DIR)
+_PARENT_DIR = os.path.dirname(SERVER_DIR)
+REPO_DIR = (
+    SERVER_DIR
+    if _PARENT_DIR == "/" or os.path.isdir(os.path.join(SERVER_DIR, "config"))
+    else _PARENT_DIR
+)
 DOCKER_CACHE_DIR = "/app/cache"
 
 
@@ -60,18 +65,24 @@ def resolve_config_dir() -> str:
 
 
 def resolve_dashboards_dir() -> str:
-    """Resolves DASHBOARDS_DIR. Never raises."""
+    """Resolves primary DASHBOARDS_DIR (readable even if mounted read-only). Never raises."""
     env = os.environ.get("DASHBOARDS_DIR", "").strip()
     if env:
         return env
     dash_dir = os.path.join(resolve_config_dir(), "dashboards")
+    if os.path.isdir(dash_dir):
+        return dash_dir
     try:
         os.makedirs(dash_dir, exist_ok=True)
-        if os.access(dash_dir, os.W_OK):
-            return dash_dir
+        return dash_dir
     except OSError:
         pass
-    return os.path.join(REPO_DIR, "config", "dashboards")
+    return os.path.join(resolve_cache_dir(), "dashboards")
+
+
+def resolve_dashboards_fallback_dir() -> str:
+    """Writable fallback directory in CACHE_DIR for UI-saved custom dashboards."""
+    return os.path.join(resolve_cache_dir(), "dashboards")
 
 
 def _resolve_config_file(env_name: str, filename: str) -> str:
