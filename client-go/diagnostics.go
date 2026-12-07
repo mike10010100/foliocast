@@ -373,7 +373,7 @@ func gatherLauncherInfo() string {
 }
 
 // schedulerProbeFiles are the concrete text files/paths worth dumping to
-// understand how the tracker is launched and how jobs are scheduled here.
+// understand how FolioCast is launched and how jobs are scheduled here.
 var schedulerProbeFiles = []string{
 	"/etc/crontab/root",             // crond's actual spool file
 	"/var/local/kmc/kmc.conf",       // KMC config

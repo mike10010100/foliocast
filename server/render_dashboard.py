@@ -73,6 +73,25 @@ def render_dashboard_image(
     else:
         obs_map = {}
 
+    if "system" in obs_map:
+        sys_obs = obs_map["system"]
+        sys_raw = sys_obs.data
+        if isinstance(sys_raw, dict):
+            sys_data = dict(sys_raw)
+            if batt_level is not None:
+                sys_data["batt_level"] = batt_level
+            if not is_mock:
+                sys_data["is_charging"] = is_charging
+            obs_map["system"] = Observation(
+                data=sys_data,
+                status=sys_obs.status,
+                as_of=sys_obs.as_of,
+                source=sys_obs.source,
+                is_live=sys_obs.is_live,
+                is_mock=sys_obs.is_mock,
+                error=sys_obs.error,
+            )
+
     native_w = max(1, int(round(width * scale)))
     native_h = max(1, int(round(height * scale)))
     img = Image.new("RGB", (native_w, native_h), color="white")

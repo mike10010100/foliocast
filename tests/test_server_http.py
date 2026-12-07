@@ -688,6 +688,111 @@ class TestServerHTTPV2(IsolatedConfigMixin, unittest.TestCase):
             )
             self.assertEqual(st_del500, 500)
 
+    def test_pr3_web_ui_auth_parity_csp_and_delete_dashboards(self):
+        # 1. Auth parity: registered device serial/IP MUST NOT leak in unauthenticated GET /
+        get_device_registry().update_telemetry(
+            "G001SECRET999",
+            remote_ip="10.99.88.77",
+            battery=73,
+            client_version="2.4.0",
+        )
+        st, hdrs, body = http_get(self.port, "/?screen=scribe&present=idle")
+        self.assertEqual(st, 200)
+        page = body.decode("utf-8")
+        self.assertNotIn("G001SECRET999", page)
+        self.assertNotIn("10.99.88.77", page)
+        self.assertIn("w=2480&h=1860", page)
+        self.assertIn('id="diagDialog"', page)
+        self.assertIn('id="feedTestDialog"', page)
+
+        # Strict CSP & security headers on both HTML and JSON responses
+        csp = hdrs.get("Content-Security-Policy", "")
+        for directive in (
+            "frame-ancestors 'none'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "form-action 'self'",
+            "img-src 'self' data:",
+        ):
+            self.assertIn(directive, csp)
+        st_j, hdrs_j, _ = http_get(self.port, "/healthz")
+        self.assertEqual(st_j, 200)
+        self.assertEqual(hdrs_j.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(hdrs_j.get("X-Frame-Options"), "DENY")
+
+        # Browser screen mode (800x480) + stopped notice + config error banner
+        get_device_registry().set_stopped("all", True)
+        with patch.object(server.SITE_STORE, "error", "invalid test site"):
+            st_b, _, body_b = http_get(self.port, "/?screen=browser")
+        self.assertEqual(st_b, 200)
+        page_b = body_b.decode("utf-8")
+        self.assertIn("stoppedNotice", page_b)
+        self.assertIn("invalid test site", page_b)
+        self.assertNotIn("kindle=", page_b.split('id="previewImg"', 1)[1][:120])
+        get_device_registry().set_stopped("all", False)
+
+        # 2. DELETE /dashboards/<id> auth, validation, and custom CRUD lifecycle
+        self.assertEqual(
+            http_request("DELETE", self.port, "/dashboards/transit_bus")[0], 403
+        )
+        self.assertEqual(
+            http_request(
+                "DELETE",
+                self.port,
+                "/dashboards/transit_bus",
+                headers=self._auth_hdrs(),
+            )[0],
+            400,
+        )
+        self.assertEqual(
+            http_request(
+                "DELETE",
+                self.port,
+                "/dashboards/nonexistent",
+                headers=self._auth_hdrs(),
+            )[0],
+            400,
+        )
+        self.assertEqual(
+            http_request(
+                "DELETE",
+                self.port,
+                "/dashboards/bad/nested",
+                headers=self._auth_hdrs(),
+            )[0],
+            404,
+        )
+
+        custom_doc = json.dumps(
+            {
+                "version": 2,
+                "id": "ephemeral_ui",
+                "title": "Ephemeral UI",
+                "button_label": "EPH",
+                "layout": {"type": "text_notice", "title": "Hi", "body": "Delete me"},
+            }
+        ).encode("utf-8")
+        self.assertEqual(
+            http_request(
+                "POST",
+                self.port,
+                "/dashboards/ephemeral_ui",
+                headers=self._auth_hdrs(),
+                body=custom_doc,
+            )[0],
+            200,
+        )
+        self.assertEqual(http_get(self.port, "/dashboards/ephemeral_ui")[0], 200)
+        st_del, _, body_del = http_request(
+            "DELETE",
+            self.port,
+            "/dashboards/ephemeral_ui",
+            headers=self._auth_hdrs(),
+        )
+        self.assertEqual(st_del, 200)
+        self.assertEqual(json.loads(body_del)["status"], "deleted")
+        self.assertEqual(http_get(self.port, "/dashboards/ephemeral_ui")[0], 404)
+
 
 if __name__ == "__main__":
     unittest.main()

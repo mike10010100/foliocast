@@ -1,9 +1,7 @@
 """Canonical domain models and epistemic Observation envelope for FolioCast v2."""
 
 from dataclasses import asdict, dataclass, is_dataclass
-from typing import Any, Generic, Optional, TypeVar
-
-T = TypeVar("T")
+from typing import Any
 
 STATUS_OK = "ok"
 STATUS_STALE = "stale"
@@ -12,7 +10,7 @@ STATUS_ERROR = "error"
 
 
 @dataclass(frozen=True)
-class Observation(Generic[T]):
+class Observation[T]:
     """
     Uniform epistemic wrapper for every feed snapshot.
 
@@ -22,9 +20,9 @@ class Observation(Generic[T]):
     - is_mock == True marks synthetic preview payloads explicitly.
     """
 
-    data: Optional[T]
+    data: T | None
     status: str = STATUS_OK
-    as_of: Optional[float] = None
+    as_of: float | None = None
     source: str = ""
     is_live: bool = False
     is_mock: bool = False
@@ -66,8 +64,8 @@ class TransitStop:
     mode: str = "bus"
     direction: str = ""
     corridor: str = ""
-    lat: Optional[float] = None
-    lon: Optional[float] = None
+    lat: float | None = None
+    lon: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,8 +91,8 @@ class Departure:
     headsign: str
     stop_id: str
     eta_text: str
-    minutes: Optional[int] = None
-    epoch: Optional[float] = None
+    minutes: int | None = None
+    epoch: float | None = None
     track: str = ""
     train_id: str = ""
     status_text: str = ""

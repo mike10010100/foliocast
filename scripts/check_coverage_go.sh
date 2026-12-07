@@ -14,8 +14,8 @@ THRESHOLD="${1:-93}"
 
 cd "${ROOT_DIR}/client-go"
 
-PROFILE="$(mktemp "${TMPDIR:-/tmp}/transit-go-cover.XXXXXX")"
-TEST_LOG="$(mktemp "${TMPDIR:-/tmp}/transit-go-test.XXXXXX")"
+PROFILE="$(mktemp "${TMPDIR:-/tmp}/foliocast-go-cover.XXXXXX")"
+TEST_LOG="$(mktemp "${TMPDIR:-/tmp}/foliocast-go-test.XXXXXX")"
 trap 'rm -f "${PROFILE}" "${TEST_LOG}"' EXIT
 
 if ! go test -coverprofile="${PROFILE}" ./... >"${TEST_LOG}" 2>&1; then

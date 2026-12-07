@@ -220,7 +220,7 @@ class DeviceRegistry:
             if battery is not None:
                 try:
                     rec.battery = float(battery)
-                except (ValueError, TypeError):
+                except ValueError, TypeError:
                     pass
             if charging is not None:
                 if isinstance(charging, str):
@@ -356,7 +356,7 @@ class DeviceRegistry:
                     parsed = json.load(f)
                 if isinstance(parsed, dict):
                     structured = parsed
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 pass
         return text, structured, mtime
 

@@ -13,7 +13,7 @@ import json
 import os
 import re
 import threading
-from typing import Any, NamedTuple, Optional
+from typing import Any, NamedTuple
 
 from paths import artifact_candidates, find_artifact
 
@@ -72,7 +72,7 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def find_binary_path(binary_path: Optional[str] = None) -> Optional[str]:
+def find_binary_path(binary_path: str | None = None) -> str | None:
     if binary_path:
         return binary_path if os.path.isfile(binary_path) else None
     for path in BINARY_SEARCH_PATHS:
@@ -92,7 +92,7 @@ def clear_caches() -> None:
         _manifest_cache.update({"key": None, "info": None})
 
 
-def load_binary(binary_path: Optional[str] = None) -> Optional[BinaryBlob]:
+def load_binary(binary_path: str | None = None) -> BinaryBlob | None:
     path = find_binary_path(binary_path)
     if path is None:
         return None
@@ -124,7 +124,7 @@ def load_binary(binary_path: Optional[str] = None) -> Optional[BinaryBlob]:
         return blob
 
 
-def get_binary_info(binary_path: Optional[str] = None) -> BinaryInfo:
+def get_binary_info(binary_path: str | None = None) -> BinaryInfo:
     blob = load_binary(binary_path)
     if blob is None:
         return BinaryInfo(False, 0.0, "", 0)
@@ -171,7 +171,7 @@ def manifest_path_for(binary_path: str) -> str:
     return os.path.join(os.path.dirname(binary_path), MANIFEST_NAME)
 
 
-def get_valid_manifest(binary_path: Optional[str] = None) -> Optional[ManifestInfo]:
+def get_valid_manifest(binary_path: str | None = None) -> ManifestInfo | None:
     blob = load_binary(binary_path)
     if blob is None:
         return None
@@ -184,7 +184,7 @@ def get_valid_manifest(binary_path: Optional[str] = None) -> Optional[ManifestIn
     with _cache_lock:
         if _manifest_cache["key"] == key:
             return _manifest_cache["info"]
-    info: Optional[ManifestInfo] = None
+    info: ManifestInfo | None = None
     try:
         with open(mpath, "rb") as f:
             raw = f.read(MAX_MANIFEST_SIZE + 1)

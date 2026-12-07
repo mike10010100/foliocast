@@ -7,7 +7,7 @@
 This document specifies all HTTP endpoints exposed by the **FolioCast v2 Server** (`server/server.py`). All protocol headers use `X-FolioCast-*` and all cryptographic signatures use `foliocast-*-v2`.
 
 > [!NOTE]
-> Read-only rendering and health endpoints are open on the LAN; every state-mutating or administrative endpoint requires `X-FolioCast-Token` over `POST` (or `DELETE /api/feeds/<id>`) with zero loopback bypass.
+> Read-only rendering and health endpoints are open on the LAN; every state-mutating or administrative endpoint requires `X-FolioCast-Token` over `POST` (or `DELETE /api/feeds/<id>` and `DELETE /dashboards/<id>`) with zero loopback bypass.
 
 ---
 
@@ -20,7 +20,7 @@ Renders and delivers the active dashboard PNG image tailored to the requesting K
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `kindle` | `string` | *(omitted)* | When omitted, renders standard `800×480` browser PNG. When set (e.g. `kindle=pw5`), renders at native Kindle landscape resolution (`1648×1236` default via `ScaledDraw`) and applies `rotate`. |
-| `w`, `h` | `int` | `1648`, `1236` | Explicit Kindle landscape panel dimensions (used when `kindle` is set). |
+| `w`, `h` | `int` | `1648`, `1236` | Explicit Kindle landscape panel dimensions (used when `kindle` is set; supports up to `2600×2000`, including Kindle Scribe `2480×1860`). |
 | `rotate` | `int` | `90` | Rotation in degrees when `kindle` is set (`0`, `90`, `180`, `270`). Pass `rotate=0` for upright landscape browser preview. |
 | `view` | `string` | `"auto"` | View selection: `auto`, built-ins (`transit_bus`, `transit_rail`, `transit_path`, `micromobility`, `weather`), or any custom dashboard ID in `config/dashboards/`. |
 | `mock` | `flag` | *(omitted)* | Any presence (`?mock=1`) renders synthetic mock observations without polluting live provider caches. |
@@ -98,6 +98,9 @@ Returns service identity and version. When called with a valid 32-char lowercase
 }
 ```
 
+### 2.3 `GET /favicon.ico`
+Serves the FolioCast SVG browser favicon (`image/svg+xml`, `Cache-Control: public, max-age=86400`).
+
 ---
 
 ## 3. OTA Firmware Distribution
@@ -124,7 +127,7 @@ Returns the signed `foliocast-ota-v2` release manifest verbatim from `foliocast-
 Both schedule endpoints require `X-FolioCast-Token`.
 
 ### 4.1 `GET /schedule`
-Returns the active v2 schedule config, resolved current phase, upcoming 24-hour transitions, and runtime overrides.
+Returns the active v2 schedule config, resolved current phase, active runtime `overrides` (`force_phase`, `force_fast_poll`), and upcoming 24-hour transitions.
 
 ### 4.2 `POST /schedule`
 Mutates schedule configuration or runtime overrides (JSON or form-encoded, max 64 KiB):
@@ -221,8 +224,9 @@ Renders dashboard `<id>` directly with the same query parameters, `ETag`/`304`, 
 ### 7.3 `GET /dashboards/<id>/data`
 Executes demand-driven `FEED_MANAGER.fetch_many(spec.referenced_feeds())` and returns live (or `?mock=1`) `Observation` JSON payloads for every feed referenced by `<id>`.
 
-### 7.4 `POST /dashboards` and `POST /dashboards/<id>`
-Validates and atomically persists a custom v2 dashboard JSON to `config/dashboards/<id>.json`. **Requires `X-FolioCast-Token`.**
+### 7.4 `POST /dashboards`, `POST /dashboards/<id>`, and `DELETE /dashboards/<id>`
+- **`POST /dashboards` / `POST /dashboards/<id>`**: Validates and atomically persists a custom v2 dashboard JSON to `config/dashboards/<id>.json` (falling back to `<CACHE_DIR>/dashboards/<id>.json` if read-only). **Requires `X-FolioCast-Token`.**
+- **`DELETE /dashboards/<id>`**: Deletes a custom dashboard JSON file (refuses deletion of built-in dashboards; restores the built-in definition if a custom override file is deleted). **Requires `X-FolioCast-Token`.**
 ```json
 {
   "id": "home_status",

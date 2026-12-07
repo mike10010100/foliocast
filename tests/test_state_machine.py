@@ -364,7 +364,7 @@ class TestStateMachineV2(IsolatedConfigMixin, unittest.TestCase):
 
             def fake_open(p, *a, **kw):
                 mode = str(a[0]) if a else str(kw.get("mode", ""))
-                if "ro" in str(p) and "w" in mode:
+                if "/ro/" in str(p) and "w" in mode:
                     raise OSError(errno.EROFS, "ro")
                 return orig_open(p, *a, **kw)
 

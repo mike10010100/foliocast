@@ -5,8 +5,8 @@ Mermaid Diagram Syntax Linter & Validator.
 Scans Markdown documentation files for ```mermaid code blocks and validates
 their syntax, catching common syntax and parsing errors such as:
 - Unquoted parentheses, brackets, or braces in flowchart edge labels:
-    Server -->|tracker-arm (Signed Binary & Manifest)| HttpEngine  # INVALID
-    Server -->|"tracker-arm (Signed Binary & Manifest)"| HttpEngine  # VALID
+    Server -->|foliocast-arm (Signed Binary & Manifest)| HttpEngine  # INVALID
+    Server -->|"foliocast-arm (Signed Binary & Manifest)"| HttpEngine  # VALID
 - Unquoted nested delimiters in node shape definitions:
     Node[Text (Extra)]   # INVALID
     Node["Text (Extra)"] # VALID

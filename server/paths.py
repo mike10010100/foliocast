@@ -9,7 +9,6 @@ fallbacks) lives in ``CACHE_DIR``.
 """
 
 import os
-from typing import Optional
 
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 _PARENT_DIR = os.path.dirname(SERVER_DIR)
@@ -26,7 +25,7 @@ def artifact_candidates(name: str) -> list[str]:
     return [os.path.join(SERVER_DIR, name), os.path.join(REPO_DIR, name)]
 
 
-def find_artifact(name: str) -> Optional[str]:
+def find_artifact(name: str) -> str | None:
     """Returns the first existing candidate path for ``name``, or None."""
     for path in artifact_candidates(name):
         if os.path.exists(path):

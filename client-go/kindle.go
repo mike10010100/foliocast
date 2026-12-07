@@ -116,8 +116,8 @@ func (tc *TrackerClient) getPanelSize() PanelSize {
 //
 // where (px,py) is the raw portrait coordinate and Wl is the landscape width
 // (equal to the portrait height). The bottom button bar lands at portrait
-// px ~= 1145..1215 (design y 556..590), and columns order left-to-right
-// from py ~= 1448 (BUSES) to py ~= 130 (REFRESH).
+// px ~= 1145..1215 (design y 556..590), with equal-width view tabs ordered
+// left-to-right per X-FolioCast-Policy views=<v1..v5>.
 func (tc *TrackerClient) rawTouchToDesign(px, py int32) (int32, int32) {
 	p := tc.getPanelSize()
 	wl := float64(p.LandscapeW)

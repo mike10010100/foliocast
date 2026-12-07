@@ -1506,6 +1506,62 @@ class TestDashboardDSLAndWidgets(IsolatedConfigMixin, unittest.TestCase):
             with self.assertRaises(dashboards.DashboardError):
                 dashboards.parse_layout_node(nested)
 
+            # delete_custom_dashboard removes custom files and restores built-in overrides
+            reg.save_custom_dashboard(
+                {
+                    "version": 2,
+                    "id": "temp_board",
+                    "title": "Temp Board",
+                    "layout": {"type": "text_notice", "title": "T", "body": "B"},
+                }
+            )
+            self.assertIsNotNone(reg.get("temp_board"))
+            reg.delete_custom_dashboard("temp_board")
+            self.assertIsNone(reg.get("temp_board"))
+            with self.assertRaises(dashboards.DashboardError):
+                reg.delete_custom_dashboard("transit_bus")
+            with self.assertRaises(dashboards.DashboardError):
+                reg.delete_custom_dashboard("bad id!")
+            # Overriding a built-in and deleting the override restores the built-in spec
+            reg.save_custom_dashboard(
+                {
+                    "version": 2,
+                    "id": "weather",
+                    "title": "Custom Weather Override",
+                    "layout": {"type": "text_notice", "title": "W", "body": "Custom"},
+                }
+            )
+            self.assertEqual(reg.get("weather").title, "Custom Weather Override")
+            reg.delete_custom_dashboard("weather")
+            self.assertTrue(reg.get("weather").is_builtin)
+
+        # 6. Per-request battery/charging overlay on system feed observation
+        with tempfile.TemporaryDirectory() as td:
+            reg = dashboards.DashboardRegistry(dashboards_dir=td)
+            reg.save_custom_dashboard(
+                {
+                    "version": 2,
+                    "id": "sys_batt",
+                    "title": "Sys Batt",
+                    "layout": {
+                        "type": "metric_card",
+                        "title": "BATT",
+                        "feed": "system",
+                        "path": "batt_level",
+                        "unit": "%",
+                    },
+                }
+            )
+            _, _, obs_map = render_dashboard.render_dashboard_image(
+                view="sys_batt",
+                registry=reg,
+                batt_level=64,
+                is_charging=True,
+                is_mock=False,
+            )
+            self.assertEqual(obs_map["system"].data["batt_level"], 64)
+            self.assertTrue(obs_map["system"].data["is_charging"])
+
 
 if __name__ == "__main__":
     unittest.main()

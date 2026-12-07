@@ -20,7 +20,7 @@ import os
 import re
 import stat
 from collections.abc import Mapping
-from typing import Any, Optional
+from typing import Any
 
 from paths import find_artifact
 
@@ -155,7 +155,7 @@ def verify_cert(cert: dict[str, Any], release_public_key_b64: str) -> bool:
             cert_message(cert["public_key"], cert["issued_at"]),
         )
         return True
-    except (IdentityError, InvalidSignature, ValueError, KeyError):
+    except IdentityError, InvalidSignature, ValueError, KeyError:
         return False
 
 
@@ -190,7 +190,7 @@ class ServerIdentity:
         return [(CERT_HEADER, self.cert_header), (AUTH_HEADER, self.sign(msg))]
 
 
-def _resolve(env_name: str, artifact: str) -> Optional[str]:
+def _resolve(env_name: str, artifact: str) -> str | None:
     override = os.environ.get(env_name, "").strip()
     if override:
         return override
@@ -198,9 +198,9 @@ def _resolve(env_name: str, artifact: str) -> Optional[str]:
 
 
 def load_identity(
-    key_path: Optional[str] = None,
-    cert_path: Optional[str] = None,
-) -> tuple[Optional[ServerIdentity], str]:
+    key_path: str | None = None,
+    cert_path: str | None = None,
+) -> tuple[ServerIdentity | None, str]:
     """
     Loads the server identity. Returns (identity, human-readable status).
     identity is None when signing is unavailable. Never raises.

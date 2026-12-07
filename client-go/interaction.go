@@ -108,7 +108,7 @@ func parseClampedSeconds(s string, lo, hi int64) (time.Duration, bool) {
 //
 //	v=2;phase=<name>;until=<epoch>;suspend=0|1;session=<s>;fast=<s>;hold=<s>;sl=<b>,<w>;views=<v1,v2,...>
 //
-// "v" is required and must be 1. Unknown keys are ignored (forward
+// "v" is required and must be 2. Unknown keys are ignored (forward
 // compatible); numeric values are clamped to their documented ranges; a
 // malformed or duplicated known key rejects the whole header. On rejection
 // it returns defaultPolicy() and false.

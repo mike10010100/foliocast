@@ -194,7 +194,7 @@ def _normalize_rail_item(
     status = str(item.get("STATUS") or "").strip()
     try:
         sec_late = int(float(item.get("SEC_LATE") or 0))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         sec_late = 0
 
     status_has_relative_eta = bool(
