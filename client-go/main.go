@@ -239,6 +239,7 @@ func (tc *TrackerClient) interactionAwake(ctx context.Context, cancel context.Ca
 			return false
 		}
 		if tc.fetchAndDrawDashboard(ctx, cancel) > 0 {
+			tc.flushLogs(ctx)
 			rendered = true
 			break
 		}

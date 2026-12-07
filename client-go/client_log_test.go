@@ -252,3 +252,76 @@ func TestClientLog_FlushLogsAndJSONEscapingSizeCap(t *testing.T) {
 		t.Fatalf("diag payload size = %d, want 1..65536", len(diagBody))
 	}
 }
+
+func TestClientLog_RetryBufferDeliversAfterOutage(t *testing.T) {
+	patchRuntime(t)
+
+	var mu sync.Mutex
+	failServer := true
+	var delivered []string
+	var failAttempts int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		if failServer {
+			failAttempts++
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		delivered = append(delivered, string(b))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	tc := NewTrackerClient(srv.URL, "auto")
+	tc.startLogSender(ctx)
+
+	// Queue logs while the server is unavailable; flushLogs should stop on
+	// the first failure and retain every entry in order.
+	tc.logRemote("offline-1")
+	tc.logRemote("offline-2")
+	tc.flushLogs(ctx)
+
+	mu.Lock()
+	gotDelivered := len(delivered)
+	gotFailAttempts := failAttempts
+	mu.Unlock()
+	if gotDelivered != 0 {
+		t.Fatalf("expected 0 delivered logs while server returns 503, got %d", gotDelivered)
+	}
+	if gotFailAttempts == 0 {
+		t.Fatal("expected at least one send attempt while offline")
+	}
+
+	// Restore connectivity: the next log + flushLogs must deliver offline-1,
+	// offline-2, and online-3 in strict FIFO order.
+	mu.Lock()
+	failServer = false
+	mu.Unlock()
+
+	tc.logRemote("online-3")
+	tc.flushLogs(ctx)
+
+	mu.Lock()
+	got := append([]string(nil), delivered...)
+	mu.Unlock()
+	want := []string{"offline-1", "offline-2", "online-3"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("delivered = %v, want %v", got, want)
+	}
+
+	cancel()
+	tc.Wait()
+
+	// Verify appendLogRetry drops oldest entries once maxBufferedLogs is exceeded.
+	var buf []string
+	for i := 0; i < maxBufferedLogs+5; i++ {
+		buf = appendLogRetry(buf, "m"+string(rune('A'+i%26)))
+	}
+	if len(buf) != maxBufferedLogs {
+		t.Fatalf("appendLogRetry len = %d, want %d", len(buf), maxBufferedLogs)
+	}
+}

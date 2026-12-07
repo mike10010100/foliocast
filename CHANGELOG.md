@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.1] - 2026-12-07
+
+### Fixed
+
+- **Kindle Post-Wake & Offline Remote Log Delivery (`client-go/client_log.go`, `client-go/power.go`, `client-go/main.go`)**:
+  - Deferred `"Sleep mode: woke after ..."` remote logging until after `waitForNetwork()` completes so post-suspend wake logs are no longer dropped while Wi-Fi is still re-associating.
+  - Added a bounded FIFO retry buffer (`maxBufferedLogs = 32`) inside `startLogSender` that preserves remote logs across temporary Wi-Fi/server outages, stops early on the first failed send to avoid offline timeout cascades, and flushes queued entries in order once connectivity returns (including after power-button interactive wakes).
+  - Increased `waitForNetwork()` default route headroom from 10s to 15s (`30 × 500ms`) to absorb slower post-suspend Wi-Fi DHCP wakes without delaying normal fast wakes.
+- **Benign Client Disconnect Traceback Noise (`server/server.py`)**:
+  - Suppressed `ConnectionResetError`, `BrokenPipeError`, `ConnectionAbortedError`, and `TimeoutError` stack traces in `FolioCastHTTPServer.handle_error()` while preserving tracebacks for unexpected server exceptions.
+
+---
+
 ## [2.4.0] - 2026-12-07
 
 ### Added

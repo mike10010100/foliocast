@@ -112,6 +112,7 @@ func (tc *TrackerClient) disarmRTC() {
 // the wall clock. Intervals below minSuspendInterval also stay awake.
 func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.CancelFunc, allowSuspend bool) {
 	prepared := false
+	wakeLog := ""
 	for {
 		select {
 		case <-ctx.Done():
@@ -130,6 +131,10 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 			return
 		}
 		lipcSet("com.lab126.powerd", "preventScreenSaver", "1")
+		if wakeLog != "" {
+			tc.logRemote(wakeLog)
+			wakeLog = ""
+		}
 		serverPollSec := tc.fetchAndDrawDashboard(ctx, cancel)
 		if ctx.Err() != nil {
 			tc.cleanup()
@@ -237,7 +242,7 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 			}
 			continue
 		}
-		tc.logRemote(fmt.Sprintf("Sleep mode: woke after %s.", elapsed.Round(time.Second)))
+		wakeLog = fmt.Sprintf("Sleep mode: woke after %s.", elapsed.Round(time.Second))
 	}
 }
 
@@ -288,18 +293,23 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+var (
+	networkWaitAttempts = 30
+	networkWaitInterval = 500 * time.Millisecond
+)
+
 // waitForNetwork waits until the default route is reachable, so a fetch right
 // after resume doesn't fail before Wi-Fi has re-associated. Bounded so it can't
 // hang; the caller still proceeds and lets the fetch retry if it times out.
 func (tc *TrackerClient) waitForNetwork(ctx context.Context) bool {
-	for i := 0; i < 20; i++ {
+	for i := 0; i < networkWaitAttempts; i++ {
 		if ctx.Err() != nil {
 			return false
 		}
 		if checkNetworkFn(ctx) {
 			return true
 		}
-		if !sleepWithContext(ctx, 500*time.Millisecond) {
+		if !sleepWithContext(ctx, networkWaitInterval) {
 			return false
 		}
 	}

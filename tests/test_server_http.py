@@ -1,13 +1,13 @@
 """Full HTTP integration, Web UI, CRUD, and concurrency tests for server.py & web_ui.py."""
 
 import concurrent.futures
+import io
 import json
 import os
 import tempfile
 import threading
 import unittest
 import urllib.parse
-from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
 import web_ui
@@ -24,7 +24,7 @@ class TestServerHTTPV2(IsolatedConfigMixin, unittest.TestCase):
         self._orig_token = server.CONTROL_TOKEN
         server.CONTROL_TOKEN = "http-test-tok"
         server.invalidate_render_cache()
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), DashboardHandler)
+        self.httpd = server.FolioCastHTTPServer(("127.0.0.1", 0), DashboardHandler)
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
@@ -792,6 +792,29 @@ class TestServerHTTPV2(IsolatedConfigMixin, unittest.TestCase):
         self.assertEqual(st_del, 200)
         self.assertEqual(json.loads(body_del)["status"], "deleted")
         self.assertEqual(http_get(self.port, "/dashboards/ephemeral_ui")[0], 404)
+
+    def test_http_server_suppresses_benign_disconnect_tracebacks(self):
+        err_buf = io.StringIO()
+        with patch("sys.stderr", err_buf):
+            for exc_cls in (
+                ConnectionResetError,
+                BrokenPipeError,
+                ConnectionAbortedError,
+                TimeoutError,
+            ):
+                try:
+                    raise exc_cls("client went away")
+                except exc_cls:
+                    self.httpd.handle_error(None, ("127.0.0.1", 12345))
+        self.assertEqual(err_buf.getvalue(), "")
+
+        err_buf2 = io.StringIO()
+        with patch("sys.stderr", err_buf2):
+            try:
+                raise RuntimeError("unexpected server boom")
+            except RuntimeError:
+                self.httpd.handle_error(None, ("127.0.0.1", 12345))
+        self.assertIn("unexpected server boom", err_buf2.getvalue())
 
 
 if __name__ == "__main__":
