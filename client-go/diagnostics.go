@@ -47,6 +47,8 @@ var diagnosticPaths = []string{
 	"/usr/local/bin/kron",
 	"/usr/bin/kron",
 	"/etc/kron.conf",
+	"/sys/class/power_supply/bd71828-battery/capacity",
+	"/sys/class/power_supply/battery/capacity",
 }
 
 // diagnosticCommands are binaries whose presence reveals what scheduling,

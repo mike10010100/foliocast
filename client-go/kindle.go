@@ -94,6 +94,7 @@ func (tc *TrackerClient) cycleFrontlight() {
 
 	lipcSet("com.lab126.powerd", "flIntensity", strconv.Itoa(nextIntensity))
 	lipcSet("com.lab126.powerd", "schedAmberLevel", strconv.Itoa(nextWarmth))
+	tc.invalidateLightingCache()
 	tc.logRemote(fmt.Sprintf("Frontlight cycled: %s -> intensity %d (warmth %d)", currStr, nextIntensity, nextWarmth))
 }
 

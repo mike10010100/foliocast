@@ -43,6 +43,7 @@ func (tc *TrackerClient) applySessionLighting() {
 	if curr == "" || curr == "0" {
 		lipcSet("com.lab126.powerd", "flIntensity", strconv.Itoa(p.SessionBrightness))
 		lipcSet("com.lab126.powerd", "schedAmberLevel", strconv.Itoa(p.SessionWarmth))
+		tc.invalidateLightingCache()
 		tc.logRemote(fmt.Sprintf("Interaction lighting on (was %q).", curr))
 	}
 }

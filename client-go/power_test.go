@@ -1548,3 +1548,420 @@ func TestSleepLoop_DefersWakeLogUntilAfterWaitForNetwork(t *testing.T) {
 		t.Error("expected waitForNetwork to return true (bounded timeout, non-cancelled ctx)")
 	}
 }
+
+func TestHasDefaultRouteFromProcNetRoute(t *testing.T) {
+	patchRuntime(t)
+
+	upRoute := []byte("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\nwlan0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\n")
+	if !hasDefaultRouteFromProcNetRoute(upRoute) {
+		t.Error("expected UP default route to return true")
+	}
+	downRoute := []byte("Iface\tDestination\tGateway\tFlags\nwlan0\t00000000\t0101A8C0\t0000\n")
+	if hasDefaultRouteFromProcNetRoute(downRoute) {
+		t.Error("expected DOWN default route (flags=0) to return false")
+	}
+	noDefault := []byte("Iface\tDestination\tGateway\tFlags\nwlan0\t0001A8C0\t00000000\t0001\nmalformed\n")
+	if hasDefaultRouteFromProcNetRoute(noDefault) {
+		t.Error("expected non-default route table to return false")
+	}
+
+	// Default checkNetworkFn reads procNetRoutePath with zero subprocess forks.
+	var execCalled bool
+	origCtx := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		execCalled = true
+		return origCtx(ctx, "echo", "default via 192.168.1.1")
+	}
+	defer func() { execCommandContext = origCtx }()
+
+	osReadFile = func(path string) ([]byte, error) {
+		if path == procNetRoutePath {
+			return upRoute, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	if !checkNetworkFn(context.Background()) {
+		t.Error("expected checkNetworkFn true via /proc/net/route")
+	}
+	if execCalled {
+		t.Error("expected zero subprocess forks when /proc/net/route is readable")
+	}
+
+	// Falls back to `ip route` if /proc/net/route cannot be read.
+	osReadFile = func(string) ([]byte, error) { return nil, os.ErrNotExist }
+	if !checkNetworkFn(context.Background()) || !execCalled {
+		t.Error("expected fallback to ip route when /proc/net/route fails")
+	}
+}
+
+func TestSleepLoop_RetriesTransientSuspendFailure(t *testing.T) {
+	patchRuntime(t)
+
+	var mu sync.Mutex
+	var suspendAttempts int
+	var rtcArms int
+	var logMsgs []string
+	var dashHits int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/log" {
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			logMsgs = append(logMsgs, strings.Split(string(b), "\n")...)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if atomic.AddInt32(&dashHits, 1) >= 2 {
+			cancel()
+		}
+		w.Header().Set("X-FolioCast-Poll-Interval", "600")
+		w.Header().Set("X-FolioCast-Policy", "v=2;phase=offpeak;suspend=1;session=90;fast=600;hold=2700;sl=8,12")
+		w.Header().Set("X-FolioCast-Presentation", "idle")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte{0x89, 0x50, 0x4E, 0x47})
+	}))
+	defer srv.Close()
+
+	GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 80} }
+	osCreate = tempFileCreate(t)
+	osReadFile = func(string) ([]byte, error) { return nil, os.ErrNotExist }
+	checkNetworkFn = func(context.Context) bool { return true }
+
+	origSettle := suspendSettleDelay
+	origRetryDelay := suspendRetryDelay
+	suspendSettleDelay = 0
+	suspendRetryDelay = time.Millisecond
+	defer func() {
+		suspendSettleDelay = origSettle
+		suspendRetryDelay = origRetryDelay
+	}()
+
+	osWriteFile = func(path string, data []byte, perm os.FileMode) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if path == sysfsWakeAlarmPath && strings.HasPrefix(string(data), "+") {
+			rtcArms++
+		}
+		if path == powerStatePath && string(data) == "mem" {
+			suspendAttempts++
+			if suspendAttempts == 1 {
+				return os.ErrInvalid // transient EINVAL on first try
+			}
+		}
+		return nil
+	}
+
+	origExec := execCommand
+	execCommand = func(name string, arg ...string) *exec.Cmd { return origExec("true") }
+	defer func() { execCommand = origExec }()
+	origCtx := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		return origCtx(ctx, "true")
+	}
+	defer func() { execCommandContext = origCtx }()
+
+	tc := NewTrackerClient(srv.URL, "auto")
+	tc.startLogSender(ctx)
+	tc.runSleepLoop(ctx, cancel, true)
+	tc.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if suspendAttempts != 2 {
+		t.Errorf("suspendAttempts = %d, want 2 (1 transient EINVAL + 1 successful retry)", suspendAttempts)
+	}
+	if rtcArms < 2 {
+		t.Errorf("rtcArms = %d, want >= 2 (re-armed before retry)", rtcArms)
+	}
+	joined := strings.Join(logMsgs, "\n")
+	if strings.Contains(joined, "wall-clock wait") {
+		t.Errorf("should not fall back to wall-clock wait when retry succeeds; logs:\n%s", joined)
+	}
+	if !strings.Contains(joined, "retries=1") {
+		t.Errorf("expected wake log noting retries=1; logs:\n%s", joined)
+	}
+}
+
+func TestSleepLoop_SkipsRedundantAwakeLogsAndLipcOnPeakTicks(t *testing.T) {
+	patchRuntime(t)
+
+	var mu sync.Mutex
+	var awakeLogs int
+	var wirelessSets int
+	var preventSets int
+	var dashHits int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/log" {
+			b, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(b), "staying awake") {
+				mu.Lock()
+				awakeLogs++
+				mu.Unlock()
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if atomic.AddInt32(&dashHits, 1) >= 3 {
+			cancel()
+		}
+		w.Header().Set("X-FolioCast-Poll-Interval", "60")
+		w.Header().Set("X-FolioCast-Policy", "v=2;phase=peak;suspend=0;session=90;fast=600;hold=2700;sl=8,12")
+		w.Header().Set("X-FolioCast-Presentation", "interactive")
+		w.Header().Set("X-FolioCast-Brightness", "0")
+		w.Header().Set("X-FolioCast-Warmth", "0")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte{0x89, 0x50, 0x4E, 0x47})
+	}))
+	defer srv.Close()
+
+	GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 80} }
+	osCreate = tempFileCreate(t)
+	checkNetworkFn = func(context.Context) bool { return true }
+	origExec := execCommand
+	execCommand = func(name string, arg ...string) *exec.Cmd { return origExec("true") }
+	defer func() { execCommand = origExec }()
+	origCtx := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		if name == "lipc-set-prop" && len(arg) >= 4 {
+			mu.Lock()
+			if arg[2] == "wirelessEnable" {
+				wirelessSets++
+			}
+			if arg[2] == "preventScreenSaver" && arg[3] == "1" {
+				preventSets++
+			}
+			mu.Unlock()
+		}
+		return origCtx(ctx, "true")
+	}
+	defer func() { execCommandContext = origCtx }()
+
+	tc := NewTrackerClient(srv.URL, "auto")
+	tc.startLogSender(ctx)
+	// Fire refresh taps so the 3 peak cycles run instantly without waiting 60s.
+	go func() {
+		for i := 0; i < 10; i++ {
+			time.Sleep(15 * time.Millisecond)
+			select {
+			case tc.refreshCh <- struct{}{}:
+			default:
+			}
+			if ctx.Err() != nil {
+				return
+			}
+		}
+	}()
+	tc.runSleepLoop(ctx, cancel, true)
+	tc.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if awakeLogs != 1 {
+		t.Errorf("awakeLogs = %d across 3 peak ticks, want 1 (state-transition only)", awakeLogs)
+	}
+	if wirelessSets != 1 {
+		t.Errorf("wirelessEnable lipc calls = %d across 3 awake peak ticks, want 1", wirelessSets)
+	}
+	if preventSets != 2 {
+		t.Errorf("preventScreenSaver lipc calls = %d across 3 awake peak ticks, want 2 (initial pre+post only)", preventSets)
+	}
+
+	// Verify sleepRetryBackoff handles power-wake and zero-delay cleanly.
+	ok, pWake := tc.sleepRetryBackoff(context.Background(), 0)
+	if !ok || pWake {
+		t.Errorf("sleepRetryBackoff(0) = (%v, %v), want (true, false)", ok, pWake)
+	}
+	tc.powerWakeCh <- struct{}{}
+	ok, pWake = tc.sleepRetryBackoff(context.Background(), time.Second)
+	if !ok || !pWake {
+		t.Errorf("sleepRetryBackoff(powerWake) = (%v, %v), want (true, true)", ok, pWake)
+	}
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	if ok, _ := tc.sleepRetryBackoff(cctx, time.Second); ok {
+		t.Error("expected sleepRetryBackoff false on cancelled ctx")
+	}
+}
+
+func TestSleepLoop_SuspendRetryExhaustedAndInterrupts(t *testing.T) {
+	patchRuntime(t)
+
+	setupServer := func(t *testing.T, onHit func(int32)) (*httptest.Server, *[]string, *sync.Mutex) {
+		t.Helper()
+		var mu sync.Mutex
+		var logs []string
+		var hits int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/log" {
+				b, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				logs = append(logs, strings.Split(string(b), "\n")...)
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			n := atomic.AddInt32(&hits, 1)
+			if onHit != nil {
+				onHit(n)
+			}
+			w.Header().Set("X-FolioCast-Poll-Interval", "600")
+			w.Header().Set("X-FolioCast-Policy", "v=2;phase=offpeak;suspend=1;session=90;fast=600;hold=2700;sl=8,12")
+			w.Header().Set("X-FolioCast-Presentation", "idle")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte{0x89, 0x50, 0x4E, 0x47})
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &logs, &mu
+	}
+
+	origSettle := suspendSettleDelay
+	origRetryDelay := suspendRetryDelay
+	origHold := interactionHoldDuration
+	suspendSettleDelay = 0
+	suspendRetryDelay = 10 * time.Millisecond
+	interactionHoldDuration = 10 * time.Millisecond
+	defer func() {
+		suspendSettleDelay = origSettle
+		suspendRetryDelay = origRetryDelay
+		interactionHoldDuration = origHold
+	}()
+
+	origExec := execCommand
+	execCommand = func(name string, arg ...string) *exec.Cmd { return origExec("true") }
+	defer func() { execCommand = origExec }()
+	origCtx := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		return origCtx(ctx, "true")
+	}
+	defer func() { execCommandContext = origCtx }()
+
+	// 1. Exhaust all suspend retries -> falls back to wall-clock wait
+	t.Run("exhausted retries fall back to wall-clock wait", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv, logs, mu := setupServer(t, func(n int32) {
+			if n >= 2 {
+				cancel()
+			}
+		})
+		GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 80} }
+		osCreate = tempFileCreate(t)
+		osReadFile = func(string) ([]byte, error) { return nil, os.ErrNotExist }
+		checkNetworkFn = func(context.Context) bool { return true }
+
+		var attempts int32
+		osWriteFile = func(path string, data []byte, perm os.FileMode) error {
+			if path == powerStatePath && string(data) == "mem" {
+				atomic.AddInt32(&attempts, 1)
+				return os.ErrInvalid
+			}
+			return nil
+		}
+
+		tc := NewTrackerClient(srv.URL, "auto")
+		tc.startLogSender(ctx)
+		go func() {
+			for i := 0; i < 20; i++ {
+				time.Sleep(15 * time.Millisecond)
+				if atomic.LoadInt32(&attempts) >= int32(suspendRetryLimit+1) {
+					select {
+					case tc.refreshCh <- struct{}{}:
+					default:
+					}
+				}
+				if ctx.Err() != nil {
+					return
+				}
+			}
+		}()
+		tc.runSleepLoop(ctx, cancel, true)
+		tc.Wait()
+
+		if got := atomic.LoadInt32(&attempts); got < int32(suspendRetryLimit+1) {
+			t.Errorf("suspend attempts = %d, want >= %d", got, suspendRetryLimit+1)
+		}
+		mu.Lock()
+		joined := strings.Join(*logs, "\n")
+		mu.Unlock()
+		if !strings.Contains(joined, "wall-clock wait") {
+			t.Errorf("expected wall-clock wait fallback log, got:\n%s", joined)
+		}
+	})
+
+	// 2. Power button pressed during retry backoff enters interactive session
+	t.Run("power wake during retry starts interactive session", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var tc *TrackerClient
+		srv, logs, mu := setupServer(t, func(n int32) {
+			if n >= 3 {
+				cancel()
+			}
+		})
+		GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 80} }
+		osCreate = tempFileCreate(t)
+		osReadFile = func(string) ([]byte, error) { return nil, os.ErrNotExist }
+		checkNetworkFn = func(context.Context) bool { return true }
+
+		var sentPower int32
+		osWriteFile = func(path string, data []byte, perm os.FileMode) error {
+			if path == powerStatePath && string(data) == "mem" {
+				if atomic.CompareAndSwapInt32(&sentPower, 0, 1) {
+					go func() {
+						time.Sleep(2 * time.Millisecond)
+						select {
+						case tc.powerWakeCh <- struct{}{}:
+						default:
+						}
+					}()
+				}
+				return os.ErrInvalid
+			}
+			return nil
+		}
+
+		tc = NewTrackerClient(srv.URL, "auto")
+		tc.startLogSender(ctx)
+		tc.runSleepLoop(ctx, cancel, true)
+		tc.Wait()
+
+		mu.Lock()
+		joined := strings.Join(*logs, "\n")
+		mu.Unlock()
+		if !strings.Contains(joined, "Power-button wake during suspend retry") {
+			t.Errorf("expected power-wake-during-retry log, got:\n%s", joined)
+		}
+	})
+
+	// 3. Context cancel during retry backoff disarms RTC and cleans up
+	t.Run("cancel during retry backoff cleans up cleanly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv, _, _ := setupServer(t, nil)
+		GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 80} }
+		osCreate = tempFileCreate(t)
+		osReadFile = func(string) ([]byte, error) { return nil, os.ErrNotExist }
+		checkNetworkFn = func(context.Context) bool { return true }
+
+		osWriteFile = func(path string, data []byte, perm os.FileMode) error {
+			if path == powerStatePath && string(data) == "mem" {
+				go func() {
+					time.Sleep(2 * time.Millisecond)
+					cancel()
+				}()
+				return os.ErrInvalid
+			}
+			return nil
+		}
+
+		tc := NewTrackerClient(srv.URL, "auto")
+		tc.runSleepLoop(ctx, cancel, true)
+		tc.Wait()
+	})
+}

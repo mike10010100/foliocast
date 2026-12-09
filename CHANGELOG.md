@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.2] - 2026-12-09
+
+### Changed
+
+- **Kindle Battery & Awake-Cycle Efficiency (`client-go/power.go`, `client-go/dashboard.go`, `client-go/battery.go`, `client-go/client_log.go`, `client-go/main.go`, `client-go/kindle.go`, `client-go/schedule.go`)**:
+  - **Suspend Retry Before Awake Fallback**: Retries transient early `/sys/power/state` failures (`elapsed < 10s`) up to 2× after a 3s interruptible backoff while keeping Wi-Fi off and re-arming the RTC for the remaining duration, preventing a single kernel reject from leaving the Kindle awake for an entire 10m or 60m cycle.
+  - **Partial E-Ink Refresh With Periodic Full Scrub**: Uses non-flashing `eips -g` on routine consecutive same-view, same-presentation awake ticks (cutting full high-voltage EPDC flashes by ~83% during peak), while keeping full-flash `eips -f -g` on startup, view/presentation changes, post-suspend wakes, and every 6th render to clear ghosting.
+  - **Zero-Fork `/proc/net/route` Polling & Reduced `lipc` Forks**: Replaced `ip route` subprocess polling in `waitForNetwork()` with pure-Go `/proc/net/route` parsing at 150ms intervals (with `ip route` fallback), switched `ReadBatteryInfo()` to check Linux sysfs first before falling back to `lipc-get-prop`, cached unchanged schedule frontlight targets (`flIntensity`/`schedAmberLevel`, invalidated on taps, sessions, and suspend resumes), and skipped redundant `wirelessEnable`/`preventScreenSaver` `lipc-set-prop` forks across consecutive awake ticks.
+  - **Batched & Quiet Remote Logging**: Batched buffered log lines into newline-delimited `POST /log` requests (up to 48 KiB per request) and suppressed repetitive steady-state `"staying awake"` / routine `"suspending"` / on-time `"woke after"` chatter while preserving all phase transitions, clamps, retries, wake anomalies, errors, and power-button wakes.
+  - Added `/sys/class/power_supply/*` paths to passive `GatherDiagnostics()` and synced `docs/hardware_kindle.md`.
+
+---
+
 ## [2.4.1] - 2026-12-07
 
 ### Fixed

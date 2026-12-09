@@ -150,7 +150,23 @@ func verifyResponseAuth(releasePub ed25519.PublicKey, nonce, path string, resp *
 var (
 	minPollIntervalSec = 30
 	maxPollIntervalSec = 7200
+	fullRefreshEvery   = 6
 )
+
+func (tc *TrackerClient) shouldFullRefresh(resolvedView, presentation string) bool {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.forceFullRefresh || tc.rendersSinceFull >= fullRefreshEvery {
+		return true
+	}
+	if resolvedView != "" && resolvedView != tc.lastDrawnView {
+		return true
+	}
+	if presentation != "" && presentation != tc.lastDrawnPresent {
+		return true
+	}
+	return false
+}
 
 func parsePollInterval(s string) int {
 	if s == "" {
@@ -510,13 +526,31 @@ func (tc *TrackerClient) fetchAndDrawDashboard(ctx context.Context, exitCancel c
 		return serverPollSec
 	}
 
-	cmd := execCommand("eips", "-f", "-g", ImagePath)
+	resView := resp.Header.Get("X-FolioCast-Resolved-View")
+	if resView == "" {
+		resView = viewMode
+	}
+	pres := tc.getPresentation()
+	fullFlash := tc.shouldFullRefresh(resView, pres)
+	eipsArgs := []string{"-g", ImagePath}
+	if fullFlash {
+		eipsArgs = []string{"-f", "-g", ImagePath}
+	}
+	cmd := execCommand("eips", eipsArgs...)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err == nil {
 		tc.mu.Lock()
 		if newTag := resp.Header.Get("ETag"); newTag != "" {
 			tc.lastETag = newTag
+		}
+		tc.lastDrawnView = resView
+		tc.lastDrawnPresent = pres
+		if fullFlash {
+			tc.forceFullRefresh = false
+			tc.rendersSinceFull = 0
+		} else {
+			tc.rendersSinceFull++
 		}
 		tc.mu.Unlock()
 	}
@@ -576,16 +610,26 @@ func (tc *TrackerClient) processControlHeaders(ctx context.Context, header http.
 		brightStr := header.Get("X-FolioCast-Brightness")
 		warmStr := header.Get("X-FolioCast-Warmth")
 		if brightStr != "" || warmStr != "" {
-			currB := lipcGet("com.lab126.powerd", "flIntensity")
-			currW := lipcGet("com.lab126.powerd", "schedAmberLevel")
+			tc.mu.Lock()
+			unchanged := tc.lightingKnown && brightStr == tc.lastBrightness && warmStr == tc.lastWarmth
+			tc.mu.Unlock()
+			if !unchanged {
+				currB := lipcGet("com.lab126.powerd", "flIntensity")
+				currW := lipcGet("com.lab126.powerd", "schedAmberLevel")
 
-			if brightVal, err := strconv.Atoi(brightStr); err == nil && brightVal >= 0 && brightVal <= 24 && brightStr != currB {
-				lipcSet("com.lab126.powerd", "flIntensity", brightStr)
-				tc.logRemote(fmt.Sprintf("Schedule lighting applied: brightness %s -> %s", currB, brightStr))
-			}
-			if warmVal, err := strconv.Atoi(warmStr); err == nil && warmVal >= 0 && warmVal <= 24 && warmStr != currW {
-				lipcSet("com.lab126.powerd", "schedAmberLevel", warmStr)
-				tc.logRemote(fmt.Sprintf("Schedule lighting applied: warmth %s -> %s", currW, warmStr))
+				if brightVal, err := strconv.Atoi(brightStr); err == nil && brightVal >= 0 && brightVal <= 24 && brightStr != currB {
+					lipcSet("com.lab126.powerd", "flIntensity", brightStr)
+					tc.logRemote(fmt.Sprintf("Schedule lighting applied: brightness %s -> %s", currB, brightStr))
+				}
+				if warmVal, err := strconv.Atoi(warmStr); err == nil && warmVal >= 0 && warmVal <= 24 && warmStr != currW {
+					lipcSet("com.lab126.powerd", "schedAmberLevel", warmStr)
+					tc.logRemote(fmt.Sprintf("Schedule lighting applied: warmth %s -> %s", currW, warmStr))
+				}
+				tc.mu.Lock()
+				tc.lightingKnown = true
+				tc.lastBrightness = brightStr
+				tc.lastWarmth = warmStr
+				tc.mu.Unlock()
 			}
 		}
 	}
