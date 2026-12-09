@@ -816,6 +816,76 @@ class TestServerHTTPV2(IsolatedConfigMixin, unittest.TestCase):
                 self.httpd.handle_error(None, ("127.0.0.1", 12345))
         self.assertIn("unexpected server boom", err_buf2.getvalue())
 
+    def test_expanded_and_jailed_readonly_probes(self):
+        # 1. All 4 new allowlisted system probes queue cleanly via POST /diag/probe
+        for pname in ("probe-power", "probe-net", "probe-procs", "probe-display"):
+            st, _, body = http_request(
+                "POST",
+                self.port,
+                "/diag/probe",
+                headers=self._auth_hdrs(),
+                body=json.dumps({"probe": pname, "client_id": "all"}).encode(),
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(body)["requested"], f"probe:{pname}")
+
+        # 2. Parameterized sysfs/proc & lipc-get probes preserve case
+        for raw, expected in (
+            ("sysfs:/sys/class/power_supply/", "probe:sysfs:/sys/class/power_supply"),
+            (
+                "sysfs:/sys/devices/Platform/EPDC",
+                "probe:sysfs:/sys/devices/Platform/EPDC",
+            ),
+            ("sysfs:/proc/net/wireless", "probe:sysfs:/proc/net/wireless"),
+            ("sysfs:/proc/uptime", "probe:sysfs:/proc/uptime"),
+            (
+                "lipc-get:com.lab126.powerd:flIntensity",
+                "probe:lipc-get:com.lab126.powerd:flIntensity",
+            ),
+        ):
+            st, _, body = http_request(
+                "POST",
+                self.port,
+                "/diag/probe",
+                headers=self._auth_hdrs(),
+                body=json.dumps({"probe": raw, "client_id": "all"}).encode(),
+            )
+            self.assertEqual(st, 200, f"failed for {raw!r}: {body}")
+            self.assertEqual(json.loads(body)["requested"], expected)
+
+        # 3. Jail escapes, shell injection, CR/LF, and leading flags are rejected (400)
+        for bad in (
+            "",
+            "sysfs:/etc/passwd",
+            "sysfs:/proc/1/environ",
+            "sysfs:/sys/../etc/passwd",
+            "sysfs:/sys/./class",
+            "sysfs:/sys/power;id",
+            "lipc-get:com.lab126.powerd",
+            "lipc-get:-flag:prop",
+            "lipc-get:com.lab126.powerd:-flag",
+            "lipc-get:com.lab126.powerd:a;id",
+            "probe-power\r\nX-Evil: 1",
+        ):
+            st, _, _ = http_request(
+                "POST",
+                self.port,
+                "/diag/probe",
+                headers=self._auth_hdrs(),
+                body=json.dumps({"probe": bad, "client_id": "all"}).encode(),
+            )
+            self.assertEqual(st, 400, f"expected 400 for {bad!r}")
+
+        # 4. Web UI renders the new probes and read-only inspector controls
+        st, _, html_bytes = http_get(self.port, "/")
+        self.assertEqual(st, 200)
+        html = html_bytes.decode("utf-8")
+        self.assertIn("probe-power", html)
+        self.assertIn("probe-net", html)
+        self.assertIn("probe-procs", html)
+        self.assertIn("probe-display", html)
+        self.assertIn("customProbeKind", html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.0] - 2026-12-09
+
+### Added
+
+- **Expanded Read-Only Kindle Hardware Probing (`client-go/actions.go`, `server/server.py`, `server/web_ui.py`)**:
+  - Added 4 allowlisted read-only system probes to `POST /diag/probe` and the Web UI: `probe-power` (sysfs `power_supply`, `/sys/power`, CPU frequency governors, active wakeup sources), `probe-net` (Wi-Fi power-save, `/proc/net/wireless`, routes, `wifid` state with SSID/BSSID redaction), `probe-procs` (process table, loadavg, meminfo, interrupts, `dmesg` tail), and `probe-display` (`fb0` attributes, EPDC sysfs, `eips` flags).
+  - Added 2 strictly read-only, non-shell parameterized probes validated on both server and client:
+    - `sysfs:<path>`: pure-Go read-only file/directory inspector jailed to `/sys/` and an allowlisted set of safe `/proc/` diagnostic files/subtrees, enforcing lexical and post-`EvalSymlinks` jail checks, non-regular-file (FIFO/device) rejection, and 16 KiB read caps.
+    - `lipc-get:<target>:<prop>`: invokes `lipc-get-prop` directly (no shell) with strict non-flag identifier validation (`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$`) and case preservation.
+  - Added a 32 KiB output cap on probe responses and wired a **Read-Only Inspector** input into the Web Control Plane UI.
+  - Synchronized `docs/api.md` and `docs/security.md`.
+
+---
+
 ## [2.4.2] - 2026-12-09
 
 ### Changed
