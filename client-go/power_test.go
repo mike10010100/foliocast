@@ -1965,3 +1965,54 @@ func TestSleepLoop_SuspendRetryExhaustedAndInterrupts(t *testing.T) {
 		tc.Wait()
 	})
 }
+
+func TestSetAndRestoreCPUGovernors(t *testing.T) {
+	patchRuntime(t)
+
+	govs := map[string]string{
+		"/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor": "ondemand",
+		"/sys/devices/system/cpu/cpu1/cpufreq/scaling_governor": "powersave",
+		"/sys/devices/system/cpu/cpu2/cpufreq/scaling_governor": "ondemand",
+	}
+	globInputs = func(pattern string) ([]string, error) {
+		return []string{
+			"/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+			"/sys/devices/system/cpu/cpu1/cpufreq/scaling_governor",
+			"/sys/devices/system/cpu/cpu2/cpufreq/scaling_governor",
+			"/sys/devices/system/cpu/cpu3/cpufreq/scaling_governor",
+		}, nil
+	}
+	osReadFile = func(p string) ([]byte, error) {
+		if v, ok := govs[p]; ok {
+			return []byte(v + "\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	osWriteFile = func(p string, data []byte, perm os.FileMode) error {
+		if strings.Contains(p, "cpu2") {
+			return os.ErrPermission
+		}
+		govs[p] = string(data)
+		return nil
+	}
+
+	tc := NewTrackerClient("http://127.0.0.1:8000", "auto")
+	tc.setCPUGovernor("powersave")
+	if govs["/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"] != "powersave" {
+		t.Fatalf("cpu0 governor = %q, want powersave", govs["/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"])
+	}
+	if _, saved := tc.savedGovernors["/sys/devices/system/cpu/cpu1/cpufreq/scaling_governor"]; saved {
+		t.Error("cpu1 was already powersave and should not be in savedGovernors")
+	}
+	if _, saved := tc.savedGovernors["/sys/devices/system/cpu/cpu2/cpufreq/scaling_governor"]; saved {
+		t.Error("cpu2 write failed and should not be in savedGovernors")
+	}
+
+	tc.restoreCPUGovernors()
+	if govs["/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"] != "ondemand" {
+		t.Errorf("cpu0 governor after restore = %q, want ondemand", govs["/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"])
+	}
+	if len(tc.savedGovernors) != 0 {
+		t.Errorf("savedGovernors should be cleared after restore, got %v", tc.savedGovernors)
+	}
+}

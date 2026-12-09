@@ -83,6 +83,7 @@ type TrackerClient struct {
 	rendersSinceFull    int
 	lastDrawnView       string
 	lastDrawnPresent    string
+	savedGovernors      map[string]string
 }
 
 // NewTrackerClient constructs an initialized TrackerClient with default channels and timeouts.

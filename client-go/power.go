@@ -25,7 +25,49 @@ var (
 var (
 	sysfsWakeAlarmPath = "/sys/class/rtc/rtc0/wakealarm"
 	powerStatePath     = "/sys/power/state"
+	cpuFreqGlob        = "/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"
 )
+
+// setCPUGovernor switches all scaling_governor sysfs nodes to gov, remembering
+// each core's previous governor so cleanup() can restore it cleanly.
+func (tc *TrackerClient) setCPUGovernor(gov string) {
+	paths, err := globInputs(cpuFreqGlob)
+	if err != nil || len(paths) == 0 {
+		return
+	}
+	for _, p := range paths {
+		curBytes, err := osReadFile(p)
+		if err != nil {
+			continue
+		}
+		cur := strings.TrimSpace(string(curBytes))
+		if cur == "" || cur == gov {
+			continue
+		}
+		if err := osWriteFile(p, []byte(gov), 0644); err != nil {
+			continue
+		}
+		tc.mu.Lock()
+		if tc.savedGovernors == nil {
+			tc.savedGovernors = make(map[string]string)
+		}
+		if _, exists := tc.savedGovernors[p]; !exists {
+			tc.savedGovernors[p] = cur
+		}
+		tc.mu.Unlock()
+	}
+}
+
+// restoreCPUGovernors restores any CPU frequency governors changed by setCPUGovernor.
+func (tc *TrackerClient) restoreCPUGovernors() {
+	tc.mu.Lock()
+	saved := tc.savedGovernors
+	tc.savedGovernors = nil
+	tc.mu.Unlock()
+	for p, orig := range saved {
+		_ = osWriteFile(p, []byte(orig), 0644)
+	}
+}
 
 // minSuspendInterval is the shortest poll interval at which we bother to
 // suspend. Below this, the ~15-25s suspend/resume round-trip (RTC relock, EPDC
@@ -116,6 +158,7 @@ func (tc *TrackerClient) disarmRTC() {
 // `allowSuspend` gates the whole path for safe testing; without it we wait on
 // the wall clock. Intervals below minSuspendInterval also stay awake.
 func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.CancelFunc, allowSuspend bool) {
+	tc.setCPUGovernor("powersave")
 	prepared := false
 	needNetWake := true
 	loggedAwakeKey := ""

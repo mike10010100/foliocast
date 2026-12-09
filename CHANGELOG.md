@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.1] - 2026-12-09
+
+### Changed
+
+- **Paperwhite 5 Sysfs Battery & `powersave` CPU Governor (`client-go/battery.go`, `client-go/power.go`, `client-go/kindle.go`, `client-go/diagnostics.go`)**:
+  - Added the real PW5 PMIC sysfs path (`/sys/class/power_supply/bd71827_bat/capacity`) first in `ReadBatteryInfo()` (and passive `GatherDiagnostics()`), enabling true zero-fork battery reads on PW5 hardware.
+  - Added best-effort `powersave` CPU scaling governor pinning (`setCPUGovernor("powersave")`) in `runSleepLoop()` to reduce awake `peak` CPU power, with automatic restoration of each core's original governor (`restoreCPUGovernors()`) in `cleanup()`.
+- **Userspace Process, Bluetooth & Tabular Log Polish (`client-go/actions.go`, `server/logsafe.py`, `docs/hardware_kindle.md`)**:
+  - Filtered kernel threads (`PPID == 2`) out of `probe-procs` so all running userspace Kindle daemons are visible, added Bluetooth inspection (`rfkill`, `hciconfig`, `/sys/class/bluetooth`, `btfd` LIPC) to `probe-net`, and added `current_avg` to `probe-power`.
+  - Preserved tabs as spaces in `safe_log_lines()` so tabular kernel/probe outputs remain aligned in logs.
+  - Corrected PW5 SoC documentation in `docs/hardware_kindle.md` to MediaTek MT8113/MT8512 (`hwtcon_v2`, `bd71827_bat`).
+
+---
+
 ## [2.5.0] - 2026-12-09
 
 ### Added
