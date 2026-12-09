@@ -12,7 +12,7 @@ This guide covers deployment, hardware interfacing, touch controls, frontlight/p
 
 | Specification | Kindle Paperwhite 5 (PW5) | Kindle Scribe | Standard Kindle (PW3 / PW4) |
 |---|---|---|---|
-| **SoC Architecture** | NXP i.MX7Dual (ARM Cortex-A7, 32-bit ARMv7) | MediaTek MT8113 (ARMv7 userspace) | NXP i.MX6SoloLite / i.MX6SLL |
+| **SoC Architecture** | MediaTek MT8113 / MT8512 (ARMv7 userspace, `hwtcon_v2`) | MediaTek MT8113 (ARMv7 userspace) | NXP i.MX6SoloLite / i.MX6SLL |
 | **Panel Size** | 6.8" E-Ink Carta 1200 | 10.2" E-Ink Carta 1200 | 6.0" E-Ink Carta |
 | **Panel Resolution** | 1236 × 1648 (Portrait) / 1648 × 1236 (Landscape) | 1860 × 2480 (Portrait) / 2480 × 1860 (Landscape) | 1072 × 1448 or 600 × 800 |
 | **Pixel Density** | 300 PPI | 300 PPI | 212–300 PPI |
@@ -147,8 +147,8 @@ lipc-set-prop -i com.lab126.cmd wirelessEnable 0
 ### 5.2 Kernel Suspend, RTC Wakealarms & `powerd` Hibernation Safety
 
 In `sleep-suspend` mode (`client-go/power.go`):
-1. Stops `lab126_gui` and unloads `blanket` screensaver overlays once so Amazon UI never paints over the dashboard.
-2. Clamps sleep/awake durations to the next schedule phase boundary (`min(poll_interval, until - now)`). Intervals under `minSuspendInterval` (120s) stay awake on wall-clock timers.
+1. Switches CPU frequency scaling governors (`/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`) to `powersave` for lower awake draw (restoring the original governor such as `ondemand` in `cleanup()`), stops `lab126_gui`, and unloads `blanket` screensaver overlays once so Amazon UI never paints over the dashboard.
+2. Reads battery telemetry directly from Linux sysfs (`/sys/class/power_supply/bd71827_bat/` on PW5, with `lipc` fallback) and clamps sleep/awake durations to the next schedule phase boundary (`min(poll_interval, until - now)`). Intervals under `minSuspendInterval` (120s) stay awake on wall-clock timers.
 3. Clears and arms `/sys/class/rtc/rtc0/wakealarm` (`0` then `+<seconds>`), disables Wi-Fi (`wirelessEnable 0`), settles for 2s, and writes `mem` to `/sys/power/state` (automatically retrying transient early kernel rejects up to 2× with Wi-Fi still off before falling back to wall-clock wait).
 4. Keeps `preventScreenSaver=1` asserted across kernel suspends and re-asserts it after post-resume `waitForNetwork` (which polls `/proc/net/route` directly at 150ms intervals with zero subprocess forks), preventing `powerd`'s inactivity timer from hijacking the device into deep hibernation.
 

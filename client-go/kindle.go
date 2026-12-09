@@ -50,6 +50,7 @@ func (tc *TrackerClient) cleanup() {
 	cancel()
 
 	tc.disarmRTC()
+	tc.restoreCPUGovernors()
 	lipcSet("com.lab126.powerd", "preventScreenSaver", "0")
 
 	// Low-power mode stops the Amazon UI framework (lab126_gui) to allow

@@ -22,6 +22,7 @@ func ReadBatteryInfo(
 	// 1. Try sysfs power supply first (fast, zero forks)
 	if readFile != nil {
 		capacityPaths := []string{
+			"/sys/class/power_supply/bd71827_bat/capacity",
 			"/sys/class/power_supply/battery/capacity",
 			"/sys/class/power_supply/bd71828-battery/capacity",
 			"/sys/class/power_supply/max77696-battery/capacity",

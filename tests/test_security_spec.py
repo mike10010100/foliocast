@@ -677,6 +677,9 @@ class TestPathsLogsafeAndDiscovery(unittest.TestCase):
         lines = safe_log_lines("a\nb\r\nc\n" + "x\n" * 1500, max_lines=50)
         self.assertLessEqual(len(lines), 51)
         self.assertEqual(safe_log_lines("", max_lines=10), [])
+        self.assertEqual(
+            safe_log_lines("wlan0\t00000000\t0003\n"), ["wlan0 00000000 0003"]
+        )
 
     def test_discovery_helpers_and_mdns(self):
         self.assertTrue(discovery.is_private_address("127.0.0.1"))
