@@ -12,7 +12,10 @@ import (
 
 var logFlushTimeout = 1500 * time.Millisecond
 
-const maxBufferedLogs = 32
+const (
+	maxBufferedLogs = 32
+	maxLogBatchSize = 48 * 1024
+)
 
 func appendLogRetry(buf []string, msg string) []string {
 	if len(buf) >= maxBufferedLogs {
@@ -40,15 +43,23 @@ func (tc *TrackerClient) collectQueuedLogs(buf []string) []string {
 	}
 }
 
-// flushLogBuf delivers buffered log messages in FIFO order. On the first
-// failed send (e.g. Wi-Fi still associating or server momentarily unreachable)
-// it stops immediately and returns the remaining unsent slice so ordering is
-// preserved without burning timeouts across every queued entry.
+// flushLogBuf delivers buffered log messages in FIFO order, batching consecutive
+// lines into a single newline-delimited POST /log (up to maxLogBatchSize) to
+// minimize radio TX bursts. On the first failed send it stops immediately and
+// returns the remaining unsent slice so ordering is preserved without burning
+// timeouts across every queued entry.
 func (tc *TrackerClient) flushLogBuf(ctx context.Context, buf []string) []string {
-	for i, msg := range buf {
-		if !tc.postLog(ctx, msg) {
-			return buf[i:]
+	for len(buf) > 0 {
+		end := 1
+		size := len(buf[0])
+		for end < len(buf) && size+1+len(buf[end]) <= maxLogBatchSize {
+			size += 1 + len(buf[end])
+			end++
 		}
+		if !tc.postLog(ctx, strings.Join(buf[:end], "\n")) {
+			return buf
+		}
+		buf = buf[end:]
 	}
 	return nil
 }

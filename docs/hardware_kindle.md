@@ -149,8 +149,8 @@ lipc-set-prop -i com.lab126.cmd wirelessEnable 0
 In `sleep-suspend` mode (`client-go/power.go`):
 1. Stops `lab126_gui` and unloads `blanket` screensaver overlays once so Amazon UI never paints over the dashboard.
 2. Clamps sleep/awake durations to the next schedule phase boundary (`min(poll_interval, until - now)`). Intervals under `minSuspendInterval` (120s) stay awake on wall-clock timers.
-3. Clears and arms `/sys/class/rtc/rtc0/wakealarm` (`0` then `+<seconds>`), disables Wi-Fi (`wirelessEnable 0`), settles for 2s, and writes `mem` to `/sys/power/state`.
-4. Keeps `preventScreenSaver=1` asserted across kernel suspends and re-asserts it after post-resume `waitForNetwork`, preventing `powerd`'s inactivity timer from hijacking the device into deep hibernation.
+3. Clears and arms `/sys/class/rtc/rtc0/wakealarm` (`0` then `+<seconds>`), disables Wi-Fi (`wirelessEnable 0`), settles for 2s, and writes `mem` to `/sys/power/state` (automatically retrying transient early kernel rejects up to 2× with Wi-Fi still off before falling back to wall-clock wait).
+4. Keeps `preventScreenSaver=1` asserted across kernel suspends and re-asserts it after post-resume `waitForNetwork` (which polls `/proc/net/route` directly at 150ms intervals with zero subprocess forks), preventing `powerd`'s inactivity timer from hijacking the device into deep hibernation.
 
 ### 5.3 Bounded Timeouts & Persistent Device Identity
 
@@ -165,10 +165,7 @@ In `sleep-suspend` mode (`client-go/power.go`):
 2. **Server-Side Native Rendering**: The client reports `w` and `h` on `/dashboard.png?kindle=pw5&w=1648&h=1236...`. The server renders natively via `ScaledDraw` and rotates 90° counter-clockwise for the portrait framebuffer.
 3. **Atomic Staging & Hardware Waveform Render (`client-go/dashboard.go`)**:
    - The PNG is written atomically into the private `0700` directory `/tmp/foliocast/dashboard.png`.
-   - Rendered via Kindle's native full-flash waveform command to eliminate e-ink ghosting:
-     ```bash
-     eips -f -g /tmp/foliocast/dashboard.png
-     ```
+   - Rendered via Kindle's native framebuffer tool: partial non-flashing updates (`eips -g /tmp/foliocast/dashboard.png`) on consecutive same-view awake polls, with automatic full-flash refreshes (`eips -f -g /tmp/foliocast/dashboard.png`) on every 6th render, on view/presentation switches, and after waking from suspend to prevent e-ink ghosting.
    - `ETag` is committed only after `eips` exits `0`.
 
 ---

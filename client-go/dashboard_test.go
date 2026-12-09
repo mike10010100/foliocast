@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1215,5 +1217,128 @@ func TestMaybeUpdateBinary_SendsClientIDHeader(t *testing.T) {
 	}
 	if binaryClientID != "ota-custom-client-id-42" {
 		t.Errorf("binary X-FolioCast-Client-ID = %q, want ota-custom-client-id-42", binaryClientID)
+	}
+}
+
+func TestFetchAndDrawDashboard_PartialAndPeriodicFullRefresh(t *testing.T) {
+	patchRuntime(t)
+
+	origEvery := fullRefreshEvery
+	fullRefreshEvery = 3
+	defer func() { fullRefreshEvery = origEvery }()
+
+	var mu sync.Mutex
+	resolvedView := "transit_bus"
+	presentation := "interactive"
+	etagSeq := 0
+	var eipsCalls [][]string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		etagSeq++
+		rv := resolvedView
+		pr := presentation
+		tag := fmt.Sprintf(`"e%d"`, etagSeq)
+		mu.Unlock()
+		w.Header().Set("ETag", tag)
+		w.Header().Set("X-FolioCast-Poll-Interval", "60")
+		w.Header().Set("X-FolioCast-Resolved-View", rv)
+		w.Header().Set("X-FolioCast-Presentation", pr)
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte{0x89, 0x50, 0x4E, 0x47})
+	}))
+	defer srv.Close()
+
+	GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 85} }
+	osCreate = tempFileCreate(t)
+	origExec := execCommand
+	execCommand = func(name string, arg ...string) *exec.Cmd {
+		if name == "eips" {
+			mu.Lock()
+			eipsCalls = append(eipsCalls, append([]string(nil), arg...))
+			mu.Unlock()
+		}
+		return origExec("true")
+	}
+	defer func() { execCommand = origExec }()
+
+	tc := NewTrackerClient(srv.URL, "auto")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Call 0: first render -> full (-f)
+	// Calls 1..3: same view/pres -> partial (rendersSinceFull: 1, 2, 3)
+	// Call 4: periodic full (rendersSinceFull == 3 >= fullRefreshEvery) -> full (-f)
+	// Call 5: view changed -> full (-f)
+	// Call 6: presentation changed -> full (-f)
+	// Call 7: same -> partial, then requestFullRefresh -> Call 8 full (-f)
+	for i := 0; i < 9; i++ {
+		if i == 5 {
+			mu.Lock()
+			resolvedView = "weather"
+			mu.Unlock()
+		}
+		if i == 6 {
+			mu.Lock()
+			presentation = "idle"
+			mu.Unlock()
+		}
+		if i == 8 {
+			tc.requestFullRefresh()
+		}
+		tc.fetchAndDrawDashboard(ctx, cancel)
+	}
+
+	wantFull := []bool{true, false, false, false, true, true, true, false, true}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(eipsCalls) != len(wantFull) {
+		t.Fatalf("got %d eips calls, want %d", len(eipsCalls), len(wantFull))
+	}
+	for i, want := range wantFull {
+		hasF := len(eipsCalls[i]) > 0 && eipsCalls[i][0] == "-f"
+		if hasF != want {
+			t.Errorf("eips call %d args=%v: has -f=%v, want %v", i, eipsCalls[i], hasF, want)
+		}
+	}
+}
+
+func TestProcessControlHeaders_CachesUnchangedLighting(t *testing.T) {
+	patchRuntime(t)
+
+	var lipcGets int
+	origCtx := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		if name == "lipc-get-prop" {
+			lipcGets++
+			return origCtx(ctx, "echo", "0")
+		}
+		return origCtx(ctx, "true")
+	}
+	defer func() { execCommandContext = origCtx }()
+
+	tc := NewTrackerClient("http://127.0.0.1:8000", "auto")
+	hdr := http.Header{}
+	hdr.Set("X-FolioCast-Brightness", "0")
+	hdr.Set("X-FolioCast-Warmth", "0")
+
+	// First call queries flIntensity + schedAmberLevel (2 gets).
+	tc.processControlHeaders(context.Background(), hdr)
+	if lipcGets != 2 {
+		t.Fatalf("first lighting apply: lipcGets = %d, want 2", lipcGets)
+	}
+
+	// Repeated identical headers must hit the cache (0 additional gets).
+	tc.processControlHeaders(context.Background(), hdr)
+	tc.processControlHeaders(context.Background(), hdr)
+	if lipcGets != 2 {
+		t.Errorf("cached lighting checks invoked lipc-get-prop again: lipcGets = %d, want 2", lipcGets)
+	}
+
+	// Invalidation or target change forces a fresh check.
+	tc.invalidateLightingCache()
+	tc.processControlHeaders(context.Background(), hdr)
+	if lipcGets != 4 {
+		t.Errorf("post-invalidation lighting check: lipcGets = %d, want 4", lipcGets)
 	}
 }

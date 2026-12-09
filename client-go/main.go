@@ -76,6 +76,13 @@ type TrackerClient struct {
 	discoveryBackoff    time.Duration
 	lastRenderedView    string
 	presentation        string
+	lightingKnown       bool
+	lastBrightness      string
+	lastWarmth          string
+	forceFullRefresh    bool
+	rendersSinceFull    int
+	lastDrawnView       string
+	lastDrawnPresent    string
 }
 
 // NewTrackerClient constructs an initialized TrackerClient with default channels and timeouts.
@@ -113,7 +120,20 @@ func NewTrackerClient(server string, initialView string) *TrackerClient {
 		exitOnPowerKey:   true,
 		presentation:     "interactive",
 		discoveryBackoff: time.Minute,
+		forceFullRefresh: true,
 	}
+}
+
+func (tc *TrackerClient) invalidateLightingCache() {
+	tc.mu.Lock()
+	tc.lightingKnown = false
+	tc.mu.Unlock()
+}
+
+func (tc *TrackerClient) requestFullRefresh() {
+	tc.mu.Lock()
+	tc.forceFullRefresh = true
+	tc.mu.Unlock()
 }
 
 func (tc *TrackerClient) closeIdleConnections() {
@@ -224,9 +244,11 @@ func (tc *TrackerClient) interactionAwake(ctx context.Context, cancel context.Ca
 			if currB := lipcGet("com.lab126.powerd", "flIntensity"); currB != "" && currB != "0" {
 				lipcSet("com.lab126.powerd", "flIntensity", "0")
 				lipcSet("com.lab126.powerd", "schedAmberLevel", "0")
+				tc.invalidateLightingCache()
 				tc.logRemote(fmt.Sprintf("Interactive session ended: cleared frontlight (was %s).", currB))
 			} else if currW := lipcGet("com.lab126.powerd", "schedAmberLevel"); currW != "" && currW != "0" {
 				lipcSet("com.lab126.powerd", "schedAmberLevel", "0")
+				tc.invalidateLightingCache()
 			}
 		}
 	}()

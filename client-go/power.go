@@ -10,8 +10,13 @@ import (
 
 // suspendSettleDelay is how long to let the wireless interface and kernel wakeup
 // sources settle after disabling Wi-Fi before writing to /sys/power/state.
-// Variable for tests.
-var suspendSettleDelay = 2 * time.Second
+// Variables for tests.
+var (
+	suspendSettleDelay = 2 * time.Second
+	suspendRetryLimit  = 2
+	suspendRetryDelay  = 3 * time.Second
+	wakeAnomalySlack   = 15 * time.Second
+)
 
 // Sysfs wakealarm and power-state nodes. On the PW5 (BD71828 RTC) the kernel
 // wakealarm is the reliable wake source; powerd's rtcWakeup is only writable
@@ -112,6 +117,9 @@ func (tc *TrackerClient) disarmRTC() {
 // the wall clock. Intervals below minSuspendInterval also stay awake.
 func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.CancelFunc, allowSuspend bool) {
 	prepared := false
+	needNetWake := true
+	loggedAwakeKey := ""
+	loggedSuspendKey := ""
 	wakeLog := ""
 	for {
 		select {
@@ -121,16 +129,20 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 		default:
 		}
 
-		// Stay awake and ensure Wi-Fi is up to fetch/render. Re-assert
-		// preventScreenSaver=1 after waitForNetwork as well, in case the
-		// immediate post-resume LIPC call raced with powerd thawing.
-		lipcSet("com.lab126.powerd", "preventScreenSaver", "1")
-		tc.setWireless(true)
-		if !tc.waitForNetwork(ctx) {
-			tc.cleanup()
-			return
+		// Stay awake and ensure Wi-Fi is up to fetch/render. Skip redundant
+		// lipc forks on consecutive awake ticks (e.g. 60s peak polling) when
+		// Wi-Fi never went down; always re-assert preventScreenSaver=1 on
+		// startup, post-resume, and route recovery.
+		if needNetWake || !checkNetworkFn(ctx) {
+			lipcSet("com.lab126.powerd", "preventScreenSaver", "1")
+			tc.setWireless(true)
+			if !tc.waitForNetwork(ctx) {
+				tc.cleanup()
+				return
+			}
+			lipcSet("com.lab126.powerd", "preventScreenSaver", "1")
+			needNetWake = false
 		}
-		lipcSet("com.lab126.powerd", "preventScreenSaver", "1")
 		if wakeLog != "" {
 			tc.logRemote(wakeLog)
 			wakeLog = ""
@@ -139,6 +151,9 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 		if ctx.Err() != nil {
 			tc.cleanup()
 			return
+		}
+		if serverPollSec <= 0 {
+			needNetWake = true
 		}
 		// Sleep mode follows the *schedule's* cadence, deliberately ignoring the
 		// resident-mode "fast poll" hold. Otherwise an off-peak data tap held the
@@ -157,7 +172,12 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 		now := wallNowFn()
 		if !allowSuspend || !policy.Suspend || interval < minSuspendInterval {
 			waitInterval := policy.clampToBoundary(now, alignDelay(now, interval))
-			tc.logRemote(fmt.Sprintf("Sleep mode: staying awake for %s (allow=%v, suspend=%v).", waitInterval.Round(time.Second), allowSuspend, policy.Suspend))
+			loggedSuspendKey = ""
+			awakeKey := fmt.Sprintf("%s|%v|%v", policy.Phase, allowSuspend, policy.Suspend)
+			if awakeKey != loggedAwakeKey {
+				tc.logRemote(fmt.Sprintf("Sleep mode: staying awake for %s (phase=%s, allow=%v, suspend=%v).", waitInterval.Round(time.Second), policy.Phase, allowSuspend, policy.Suspend))
+				loggedAwakeKey = awakeKey
+			}
 			if !tc.waitOrInteract(ctx, cancel, waitInterval, policy) {
 				tc.cleanup()
 				return
@@ -167,6 +187,7 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 
 		wakeInterval := policy.clampToBoundary(now, interval)
 		if wakeInterval < minSuspendInterval {
+			loggedSuspendKey = ""
 			tc.logRemote(fmt.Sprintf("Sleep mode: boundary wake in %s (< minSuspendInterval); staying awake.", wakeInterval.Round(time.Second)))
 			if !tc.waitOrInteract(ctx, cancel, wakeInterval, policy) {
 				tc.cleanup()
@@ -207,23 +228,83 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 			continue
 		}
 
-		tc.logRemote(fmt.Sprintf("Sleep mode: suspending for %s (rtc armed, face=%s).", wakeInterval.Round(time.Second), tc.getPresentation()))
+		loggedAwakeKey = ""
+		suspendKey := fmt.Sprintf("%s|%s|%d", policy.Phase, tc.getPresentation(), int(wakeInterval.Seconds()))
+		if wakeInterval < interval || suspendKey != loggedSuspendKey {
+			tc.logRemote(fmt.Sprintf("Sleep mode: suspending for %s (rtc armed, face=%s).", wakeInterval.Round(time.Second), tc.getPresentation()))
+			loggedSuspendKey = suspendKey
+		}
 		tc.flushLogs(ctx)
 		tc.closeIdleConnections()
 		tc.setWireless(false)
+		needNetWake = true
 		if !sleepWithContext(ctx, suspendSettleDelay) {
 			tc.disarmRTC()
 			tc.setWireless(true)
 			tc.cleanup()
 			return
 		}
-		elapsed, err := tc.enterSuspend()
+
+		totalElapsed := time.Duration(0)
+		var err error
+		retries := 0
+		powerWakeDuringRetry := false
+		for {
+			var elapsed time.Duration
+			elapsed, err = tc.enterSuspend()
+			totalElapsed += elapsed
+			if err == nil {
+				break
+			}
+			if retries >= suspendRetryLimit || elapsed >= 10*time.Second {
+				break
+			}
+			remaining := wakeInterval - totalElapsed
+			if remaining < minSuspendInterval {
+				break
+			}
+			ok, pWake := tc.sleepRetryBackoff(ctx, suspendRetryDelay)
+			if !ok {
+				tc.disarmRTC()
+				tc.setWireless(true)
+				tc.cleanup()
+				return
+			}
+			if pWake {
+				powerWakeDuringRetry = true
+				break
+			}
+			totalElapsed += suspendRetryDelay
+			remaining = wakeInterval - totalElapsed
+			if remaining < minSuspendInterval || !tc.armSysfsWake(remaining) {
+				break
+			}
+			retries++
+		}
+
 		tc.closeIdleConnections()
+		tc.invalidateLightingCache()
+		tc.requestFullRefresh()
 		tc.setWireless(true)
+
+		if powerWakeDuringRetry {
+			tc.disarmRTC()
+			tc.drainPowerWake()
+			tc.logRemote(fmt.Sprintf("Power-button wake during suspend retry after %s: starting interactive session.", totalElapsed.Round(time.Second)))
+			if !tc.runInteractiveSession(ctx, cancel, policy) {
+				tc.cleanup()
+				return
+			}
+			continue
+		}
 		if err != nil {
 			tc.disarmRTC()
-			tc.logRemote(fmt.Sprintf("Sleep mode: suspend failed (%v) after %s; wall-clock wait.", err, elapsed.Round(time.Second)))
-			if !tc.waitOrInteract(ctx, cancel, wakeInterval, policy) {
+			tc.logRemote(fmt.Sprintf("Sleep mode: suspend failed (%v) after %s (%d retries); wall-clock wait.", err, totalElapsed.Round(time.Second), retries))
+			remaining := wakeInterval - totalElapsed
+			if remaining < time.Second {
+				remaining = time.Second
+			}
+			if !tc.waitOrInteract(ctx, cancel, remaining, policy) {
 				tc.cleanup()
 				return
 			}
@@ -235,14 +316,36 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 		if tc.rtcAlarmStillArmed() {
 			tc.disarmRTC()
 			tc.drainPowerWake()
-			tc.logRemote(fmt.Sprintf("Power-button wake after %s: starting interactive session.", elapsed.Round(time.Second)))
+			tc.logRemote(fmt.Sprintf("Power-button wake after %s: starting interactive session.", totalElapsed.Round(time.Second)))
 			if !tc.runInteractiveSession(ctx, cancel, policy) {
 				tc.cleanup()
 				return
 			}
 			continue
 		}
-		wakeLog = fmt.Sprintf("Sleep mode: woke after %s.", elapsed.Round(time.Second))
+		drift := totalElapsed - wakeInterval
+		if drift < 0 {
+			drift = -drift
+		}
+		if retries > 0 || drift > wakeAnomalySlack {
+			wakeLog = fmt.Sprintf("Sleep mode: woke after %s (expected %s, retries=%d).", totalElapsed.Round(time.Second), wakeInterval.Round(time.Second), retries)
+		}
+	}
+}
+
+func (tc *TrackerClient) sleepRetryBackoff(ctx context.Context, d time.Duration) (ok bool, powerWake bool) {
+	if d <= 0 {
+		return ctx.Err() == nil, false
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false, false
+	case <-tc.powerWakeCh:
+		return true, true
+	case <-timer.C:
+		return true, false
 	}
 }
 
@@ -294,9 +397,27 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 }
 
 var (
-	networkWaitAttempts = 30
-	networkWaitInterval = 500 * time.Millisecond
+	networkWaitAttempts = 100
+	networkWaitInterval = 150 * time.Millisecond
+	procNetRoutePath    = "/proc/net/route"
 )
+
+// hasDefaultRouteFromProcNetRoute parses Linux /proc/net/route contents and
+// reports whether an UP (RTF_UP=0x1) default route (Destination 00000000) exists.
+func hasDefaultRouteFromProcNetRoute(data []byte) bool {
+	lines := strings.Split(string(data), "\n")
+	for i := 1; i < len(lines); i++ {
+		fields := strings.Fields(lines[i])
+		if len(fields) < 4 || fields[1] != "00000000" {
+			continue
+		}
+		flags, err := strconv.ParseUint(fields[3], 16, 32)
+		if err == nil && (flags&0x1) != 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // waitForNetwork waits until the default route is reachable, so a fetch right
 // after resume doesn't fail before Wi-Fi has re-associated. Bounded so it can't
@@ -316,8 +437,13 @@ func (tc *TrackerClient) waitForNetwork(ctx context.Context) bool {
 	return ctx.Err() == nil
 }
 
-// checkNetworkFn reports whether the network looks usable. Seam for tests.
+// checkNetworkFn reports whether the network looks usable. Reads /proc/net/route
+// directly (zero subprocess forks) and falls back to `ip route` if unavailable.
+// Seam for tests.
 var checkNetworkFn = func(ctx context.Context) bool {
+	if data, err := osReadFile(procNetRoutePath); err == nil {
+		return hasDefaultRouteFromProcNetRoute(data)
+	}
 	cmd := execCommandContext(ctx, "ip", "route")
 	out, err := cmd.Output()
 	if err != nil {
