@@ -206,7 +206,7 @@ Lists all registered Kindle devices sorted by `last_seen` descending (including 
 ### 6.4 `POST /diag/request` and `POST /diag/probe`
 Both endpoints are strictly POST-only (`GET` returns `405 Method Not Allowed`):
 - **`POST /diag/request`**: Queues passive/full diagnostic capture (`level`: `1`, `quick`, or `full`).
-- **`POST /diag/probe`**: Queues a quarantined Kindle hardware probe (`probe`: `probe-frontlight`, `probe-touch`, `probe-touch-raw`, `probe-rtc`, `probe-lipc`, or `disable-ads`), delivered via `X-FolioCast-Diag: probe:<name>`.
+- **`POST /diag/probe`**: Queues a quarantined Kindle hardware probe (`probe`: `probe-frontlight`, `probe-touch`, `probe-touch-raw`, `probe-rtc`, `probe-lipc`, `probe-power`, `probe-net`, `probe-procs`, `probe-display`, `disable-ads`) or a strictly read-only, non-shell parameterized probe (`sysfs:<path>` jailed to `/sys/` and allowlisted `/proc/` diagnostic paths, or `lipc-get:<target>:<prop>`), delivered via `X-FolioCast-Diag: probe:<spec>`.
 
 ### 6.5 `POST /stop` and `POST /resume`
 Strictly POST-only (`GET` returns `405 Method Not Allowed`). `POST /stop` causes `/dashboard.png` polls to return HTTP `205 Reset Content` (exiting Kindle clients cleanly back to Kindle Home); `POST /resume` resumes serving.

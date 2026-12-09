@@ -8,6 +8,7 @@ import io
 import json
 import math
 import os
+import posixpath
 import re
 import secrets
 import signal
@@ -63,6 +64,7 @@ __all__ = [
     "parse_diag_battery",
     "parse_diag_versions",
     "sha256_file",
+    "validate_probe_spec",
 ]
 
 PORT = int(os.environ.get("PORT", 8000))
@@ -77,8 +79,74 @@ VALID_PROBES = (
     "probe-touch-raw",
     "probe-rtc",
     "probe-lipc",
+    "probe-power",
+    "probe-net",
+    "probe-procs",
+    "probe-display",
     "disable-ads",
 )
+
+_ALLOWED_PROC_FILES = frozenset(
+    {
+        "/proc/uptime",
+        "/proc/loadavg",
+        "/proc/meminfo",
+        "/proc/stat",
+        "/proc/interrupts",
+        "/proc/cpuinfo",
+        "/proc/version",
+        "/proc/cmdline",
+        "/proc/mounts",
+        "/proc/modules",
+        "/proc/devices",
+        "/proc/wakelocks",
+        "/proc/timer_list",
+    }
+)
+_ALLOWED_PROC_DIRS = (
+    "/proc/net",
+    "/proc/bus/input",
+    "/proc/sys/vm",
+    "/proc/sys/net",
+)
+_SYSFS_PATH_RE = re.compile(r"^/(?:[a-zA-Z0-9._+-]+/)*[a-zA-Z0-9._+-]+$")
+_LIPC_IDENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$")
+
+
+def validate_probe_spec(raw: str) -> str | None:
+    """Validates an allowlisted or jailed read-only probe specification.
+
+    Preserves case on parameterized sysfs/proc paths and LIPC property names.
+    """
+    spec = (raw or "").strip()
+    if not spec or len(spec) > 220 or "\r" in spec or "\n" in spec:
+        return None
+    low = spec.lower()
+    if low in VALID_PROBES:
+        return low
+    if low.startswith("sysfs:"):
+        raw_path = spec[len("sysfs:") :].strip().rstrip("/")
+        if not raw_path or len(raw_path) > 200 or not _SYSFS_PATH_RE.match(raw_path):
+            return None
+        if any(seg in (".", "..") for seg in raw_path.split("/")):
+            return None
+        clean = posixpath.normpath(raw_path)
+        if clean == "/sys" or clean.startswith("/sys/") or clean in _ALLOWED_PROC_FILES:
+            return f"sysfs:{clean}"
+        if any(clean == d or clean.startswith(d + "/") for d in _ALLOWED_PROC_DIRS):
+            return f"sysfs:{clean}"
+        return None
+    if low.startswith("lipc-get:"):
+        rest = spec[len("lipc-get:") :].strip()
+        parts = rest.split(":")
+        if (
+            len(parts) == 2
+            and _LIPC_IDENT_RE.match(parts[0])
+            and _LIPC_IDENT_RE.match(parts[1])
+        ):
+            return f"lipc-get:{parts[0]}:{parts[1]}"
+        return None
+    return None
 
 
 def init_control_token() -> str:
@@ -632,15 +700,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
             data = self._read_json_or_form(4096)
             if data is None:
                 return
-            probe = str(data.get("probe", data.get("name", ""))).strip().lower()
+            raw_probe = str(data.get("probe", data.get("name", ""))).strip()
             target = (
                 str(data.get("client_id", params.get("client_id", ["all"])[0])).strip()
                 or "all"
             )
-            if probe not in VALID_PROBES:
+            probe = validate_probe_spec(raw_probe)
+            if probe is None:
                 self._send_json(
                     400,
-                    {"error": f"invalid probe {probe!r}", "valid": list(VALID_PROBES)},
+                    {
+                        "error": f"invalid probe {raw_probe!r}",
+                        "valid": [
+                            *VALID_PROBES,
+                            "sysfs:<path>",
+                            "lipc-get:<target>:<prop>",
+                        ],
+                    },
                 )
                 return
             registry.set_diag(target, f"probe:{probe}")
