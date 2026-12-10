@@ -44,7 +44,7 @@ def safe_log_lines(text: str, max_lines: int = 200) -> list[str]:
     """
     lines = []
     for raw in text.splitlines():
-        line = strip_controls(raw).strip()
+        line = strip_controls(raw.replace("\t", " ")).strip()
         if line:
             lines.append(line)
         if len(lines) >= max_lines:

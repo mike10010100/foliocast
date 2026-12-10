@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.2] - 2026-12-09
+
+### Changed
+
+- **Reversible Secondary-CPU Offlining & Idle Bluetooth Disable (`client-go/power.go`, `client-go/kindle.go`, `client-go/main.go`)**:
+  - Offlines secondary CPU cores (`/sys/devices/system/cpu/cpu[1-9]*/online` -> `0`) on `runSleepLoop` startup to eliminate idle timer wakeups and core leakage while awake, restoring all offlined cores (`1`) in `cleanup()`.
+  - Disables idle Bluetooth via official LIPC string property (`lipc-set-prop -s com.lab126.btfd BTenable 0:1`) when no Bluetooth peripheral is connected (`BTconnectedDevName` empty), leaving MediaTek WMT / Wi-Fi untouched and re-enabling (`1:1`) in `cleanup()`.
+  - Stops `lab126_gui` (`Xorg`/`awesome`/`blanket`) immediately after the first rendered frame in `runSleepLoop` (including during awake `peak` windows) rather than waiting for the first `offpeak` suspend.
+  - Cancels `startPowerListener` (`lipc-wait-event`) cleanly before `syscall.Exec` on OTA, mode switch, and restart to prevent orphaned child processes.
+  - Updated `docs/hardware_kindle.md`.
+
+---
+
+## [2.5.1] - 2026-12-09
+
+### Changed
+
+- **Paperwhite 5 Sysfs Battery & `powersave` CPU Governor (`client-go/battery.go`, `client-go/power.go`, `client-go/kindle.go`, `client-go/diagnostics.go`)**:
+  - Added the real PW5 PMIC sysfs path (`/sys/class/power_supply/bd71827_bat/capacity`) first in `ReadBatteryInfo()` (and passive `GatherDiagnostics()`), enabling true zero-fork battery reads on PW5 hardware.
+  - Added best-effort `powersave` CPU scaling governor pinning (`setCPUGovernor("powersave")`) in `runSleepLoop()` to reduce awake `peak` CPU power, with automatic restoration of each core's original governor (`restoreCPUGovernors()`) in `cleanup()`.
+- **Userspace Process, Bluetooth & Tabular Log Polish (`client-go/actions.go`, `server/logsafe.py`, `docs/hardware_kindle.md`)**:
+  - Filtered kernel threads (`PPID == 2`) out of `probe-procs` so all running userspace Kindle daemons are visible, added Bluetooth inspection (`rfkill`, `hciconfig`, `/sys/class/bluetooth`, `btfd` LIPC) to `probe-net`, and added `current_avg` to `probe-power`.
+  - Preserved tabs as spaces in `safe_log_lines()` so tabular kernel/probe outputs remain aligned in logs.
+  - Corrected PW5 SoC documentation in `docs/hardware_kindle.md` to MediaTek MT8113/MT8512 (`hwtcon_v2`, `bd71827_bat`).
+
+---
+
+## [2.5.0] - 2026-12-09
+
+### Added
+
+- **Expanded Read-Only Kindle Hardware Probing (`client-go/actions.go`, `server/server.py`, `server/web_ui.py`)**:
+  - Added 4 allowlisted read-only system probes to `POST /diag/probe` and the Web UI: `probe-power` (sysfs `power_supply`, `/sys/power`, CPU frequency governors, active wakeup sources), `probe-net` (Wi-Fi power-save, `/proc/net/wireless`, routes, `wifid` state with SSID/BSSID redaction), `probe-procs` (process table, loadavg, meminfo, interrupts, `dmesg` tail), and `probe-display` (`fb0` attributes, EPDC sysfs, `eips` flags).
+  - Added 2 strictly read-only, non-shell parameterized probes validated on both server and client:
+    - `sysfs:<path>`: pure-Go read-only file/directory inspector jailed to `/sys/` and an allowlisted set of safe `/proc/` diagnostic files/subtrees, enforcing lexical and post-`EvalSymlinks` jail checks, non-regular-file (FIFO/device) rejection, and 16 KiB read caps.
+    - `lipc-get:<target>:<prop>`: invokes `lipc-get-prop` directly (no shell) with strict non-flag identifier validation (`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$`) and case preservation.
+  - Added a 32 KiB output cap on probe responses and wired a **Read-Only Inspector** input into the Web Control Plane UI.
+  - Synchronized `docs/api.md` and `docs/security.md`.
+
+---
+
+## [2.4.2] - 2026-12-09
+
+### Changed
+
+- **Kindle Battery & Awake-Cycle Efficiency (`client-go/power.go`, `client-go/dashboard.go`, `client-go/battery.go`, `client-go/client_log.go`, `client-go/main.go`, `client-go/kindle.go`, `client-go/schedule.go`)**:
+  - **Suspend Retry Before Awake Fallback**: Retries transient early `/sys/power/state` failures (`elapsed < 10s`) up to 2× after a 3s interruptible backoff while keeping Wi-Fi off and re-arming the RTC for the remaining duration, preventing a single kernel reject from leaving the Kindle awake for an entire 10m or 60m cycle.
+  - **Partial E-Ink Refresh With Periodic Full Scrub**: Uses non-flashing `eips -g` on routine consecutive same-view, same-presentation awake ticks (cutting full high-voltage EPDC flashes by ~83% during peak), while keeping full-flash `eips -f -g` on startup, view/presentation changes, post-suspend wakes, and every 6th render to clear ghosting.
+  - **Zero-Fork `/proc/net/route` Polling & Reduced `lipc` Forks**: Replaced `ip route` subprocess polling in `waitForNetwork()` with pure-Go `/proc/net/route` parsing at 150ms intervals (with `ip route` fallback), switched `ReadBatteryInfo()` to check Linux sysfs first before falling back to `lipc-get-prop`, cached unchanged schedule frontlight targets (`flIntensity`/`schedAmberLevel`, invalidated on taps, sessions, and suspend resumes), and skipped redundant `wirelessEnable`/`preventScreenSaver` `lipc-set-prop` forks across consecutive awake ticks.
+  - **Batched & Quiet Remote Logging**: Batched buffered log lines into newline-delimited `POST /log` requests (up to 48 KiB per request) and suppressed repetitive steady-state `"staying awake"` / routine `"suspending"` / on-time `"woke after"` chatter while preserving all phase transitions, clamps, retries, wake anomalies, errors, and power-button wakes.
+  - Added `/sys/class/power_supply/*` paths to passive `GatherDiagnostics()` and synced `docs/hardware_kindle.md`.
+
+---
+
 ## [2.4.1] - 2026-12-07
 
 ### Fixed

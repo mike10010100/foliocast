@@ -76,6 +76,17 @@ type TrackerClient struct {
 	discoveryBackoff    time.Duration
 	lastRenderedView    string
 	presentation        string
+	lightingKnown       bool
+	lastBrightness      string
+	lastWarmth          string
+	forceFullRefresh    bool
+	rendersSinceFull    int
+	lastDrawnView       string
+	lastDrawnPresent    string
+	savedGovernors      map[string]string
+	offlinedCPUs        []string
+	disabledBluetooth   bool
+	powerListenerCancel context.CancelFunc
 }
 
 // NewTrackerClient constructs an initialized TrackerClient with default channels and timeouts.
@@ -113,6 +124,29 @@ func NewTrackerClient(server string, initialView string) *TrackerClient {
 		exitOnPowerKey:   true,
 		presentation:     "interactive",
 		discoveryBackoff: time.Minute,
+		forceFullRefresh: true,
+	}
+}
+
+func (tc *TrackerClient) invalidateLightingCache() {
+	tc.mu.Lock()
+	tc.lightingKnown = false
+	tc.mu.Unlock()
+}
+
+func (tc *TrackerClient) requestFullRefresh() {
+	tc.mu.Lock()
+	tc.forceFullRefresh = true
+	tc.mu.Unlock()
+}
+
+func (tc *TrackerClient) stopPowerListener() {
+	tc.mu.Lock()
+	fn := tc.powerListenerCancel
+	tc.powerListenerCancel = nil
+	tc.mu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 
@@ -224,9 +258,11 @@ func (tc *TrackerClient) interactionAwake(ctx context.Context, cancel context.Ca
 			if currB := lipcGet("com.lab126.powerd", "flIntensity"); currB != "" && currB != "0" {
 				lipcSet("com.lab126.powerd", "flIntensity", "0")
 				lipcSet("com.lab126.powerd", "schedAmberLevel", "0")
+				tc.invalidateLightingCache()
 				tc.logRemote(fmt.Sprintf("Interactive session ended: cleared frontlight (was %s).", currB))
 			} else if currW := lipcGet("com.lab126.powerd", "schedAmberLevel"); currW != "" && currW != "0" {
 				lipcSet("com.lab126.powerd", "schedAmberLevel", "0")
+				tc.invalidateLightingCache()
 			}
 		}
 	}()
@@ -417,10 +453,15 @@ func run(parent context.Context) {
 	lipcSet("com.lab126.powerd", "preventScreenSaver", "1")
 
 	tc.startInputListeners(ctx, cancel)
+	plCtx, plCancel := context.WithCancel(ctx)
+	tc.mu.Lock()
+	tc.powerListenerCancel = plCancel
+	tc.mu.Unlock()
+	defer tc.stopPowerListener()
 	tc.wg.Add(1)
 	go func() {
 		defer tc.wg.Done()
-		tc.startPowerListener(ctx, cancel)
+		tc.startPowerListener(plCtx, cancel)
 	}()
 
 	initialPollSec := tc.fetchAndDrawDashboard(ctx, cancel)

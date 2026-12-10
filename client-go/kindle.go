@@ -17,12 +17,22 @@ import (
 // child process is terminated.
 var lipcCallTimeout = 2 * time.Second
 
-// lipcSet executes a lipc-set-prop command with a timeout bound, discarding output.
+// lipcSet executes an integer lipc-set-prop command with a timeout bound, discarding output.
 // The child process is terminated if the timeout expires.
 func lipcSet(prop, key, val string) {
 	ctx, cancel := context.WithTimeout(context.Background(), lipcCallTimeout)
 	defer cancel()
 	cmd := execCommandContext(ctx, "lipc-set-prop", "-i", prop, key, val)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	_ = cmd.Run()
+}
+
+// lipcSetStr executes a string lipc-set-prop (-s) command with a timeout bound.
+func lipcSetStr(prop, key, val string) {
+	ctx, cancel := context.WithTimeout(context.Background(), lipcCallTimeout)
+	defer cancel()
+	cmd := execCommandContext(ctx, "lipc-set-prop", "-s", prop, key, val)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	_ = cmd.Run()
@@ -50,6 +60,9 @@ func (tc *TrackerClient) cleanup() {
 	cancel()
 
 	tc.disarmRTC()
+	tc.restoreCPUGovernors()
+	tc.restoreSecondaryCPUs()
+	tc.restoreBluetooth()
 	lipcSet("com.lab126.powerd", "preventScreenSaver", "0")
 
 	// Low-power mode stops the Amazon UI framework (lab126_gui) to allow
@@ -94,6 +107,7 @@ func (tc *TrackerClient) cycleFrontlight() {
 
 	lipcSet("com.lab126.powerd", "flIntensity", strconv.Itoa(nextIntensity))
 	lipcSet("com.lab126.powerd", "schedAmberLevel", strconv.Itoa(nextWarmth))
+	tc.invalidateLightingCache()
 	tc.logRemote(fmt.Sprintf("Frontlight cycled: %s -> intensity %d (warmth %d)", currStr, nextIntensity, nextWarmth))
 }
 

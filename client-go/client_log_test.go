@@ -214,7 +214,11 @@ func TestClientLog_FlushLogsAndJSONEscapingSizeCap(t *testing.T) {
 		mu.Lock()
 		switch r.URL.Path {
 		case "/log":
-			logs = append(logs, string(b))
+			for _, ln := range strings.Split(string(b), "\n") {
+				if ln != "" {
+					logs = append(logs, ln)
+				}
+			}
 		case "/diag":
 			diagBody = string(b)
 		}
@@ -259,6 +263,7 @@ func TestClientLog_RetryBufferDeliversAfterOutage(t *testing.T) {
 	var mu sync.Mutex
 	failServer := true
 	var delivered []string
+	var okPosts int
 	var failAttempts int
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -270,7 +275,12 @@ func TestClientLog_RetryBufferDeliversAfterOutage(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		delivered = append(delivered, string(b))
+		okPosts++
+		for _, ln := range strings.Split(string(b), "\n") {
+			if ln != "" {
+				delivered = append(delivered, ln)
+			}
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
@@ -296,8 +306,8 @@ func TestClientLog_RetryBufferDeliversAfterOutage(t *testing.T) {
 		t.Fatal("expected at least one send attempt while offline")
 	}
 
-	// Restore connectivity: the next log + flushLogs must deliver offline-1,
-	// offline-2, and online-3 in strict FIFO order.
+	// Restore connectivity: the next log + flushLogs must batch and deliver
+	// offline-1, offline-2, and online-3 in strict FIFO order.
 	mu.Lock()
 	failServer = false
 	mu.Unlock()
@@ -307,10 +317,20 @@ func TestClientLog_RetryBufferDeliversAfterOutage(t *testing.T) {
 
 	mu.Lock()
 	got := append([]string(nil), delivered...)
+	posts := okPosts
 	mu.Unlock()
 	want := []string{"offline-1", "offline-2", "online-3"}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
 		t.Fatalf("delivered = %v, want %v", got, want)
+	}
+	if posts != 1 {
+		t.Errorf("expected 3 buffered logs to batch into 1 HTTP POST, got %d", posts)
+	}
+
+	// Verify flushLogBuf splits oversized batches exceeding maxLogBatchSize.
+	big := strings.Repeat("Z", maxLogBatchSize-10)
+	if rem := tc.flushLogBuf(ctx, []string{big, big}); len(rem) != 0 {
+		t.Errorf("expected oversized batch to flush in 2 chunks, rem=%d", len(rem))
 	}
 
 	cancel()

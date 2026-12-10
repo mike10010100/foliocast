@@ -354,10 +354,28 @@ def render_web_ui(
             <option value="probe:probe-touch-raw">Probe: touch-raw</option>
             <option value="probe:probe-rtc">Probe: rtc</option>
             <option value="probe:probe-lipc">Probe: lipc</option>
+            <option value="probe:probe-power">Probe: power</option>
+            <option value="probe:probe-net">Probe: net</option>
+            <option value="probe:probe-procs">Probe: procs</option>
+            <option value="probe:probe-display">Probe: display</option>
             <option value="probe:disable-ads">Action: disable-ads</option>
           </select>
         </div>
         <button type="button" class="secondary" id="sendDiagBtn">Queue</button>
+      </div>
+      <div class="ctrl-row" style="margin-top:8px;">
+        <div class="field">
+          <label for="customProbeKind">Read-Only Inspector</label>
+          <select id="customProbeKind" name="custom_probe_kind">
+            <option value="sysfs">sysfs / proc path</option>
+            <option value="lipc-get">lipc-get (target:prop)</option>
+          </select>
+        </div>
+        <div class="field" style="flex:1; min-width:220px;">
+          <label for="customProbeArg">Path or Target:Prop</label>
+          <input id="customProbeArg" type="text" placeholder="/sys/class/power_supply" autocomplete="off" spellcheck="false" />
+        </div>
+        <button type="button" class="secondary" id="sendCustomProbeBtn">Queue Probe</button>
       </div>
       <div id="ctrlMsg" class="msg" aria-live="polite"></div>
 
@@ -833,6 +851,23 @@ def render_web_ui(
       ? {{ client_id: targetDev.value, probe: val }}
       : {{ client_id: targetDev.value, level: val }};
     const r = await apiRequest("POST", url, payload, document.getElementById("ctrlMsg"));
+    if (r.ok) syncControlPlane(false);
+  }});
+  const customProbeKind = document.getElementById("customProbeKind");
+  const customProbeArg = document.getElementById("customProbeArg");
+  customProbeKind.addEventListener("change", () => {{
+    customProbeArg.placeholder = customProbeKind.value === "lipc-get"
+      ? "com.lab126.powerd:battLevel"
+      : "/sys/class/power_supply";
+  }});
+  document.getElementById("sendCustomProbeBtn").addEventListener("click", async () => {{
+    const arg = (customProbeArg.value || "").trim();
+    const msg = document.getElementById("ctrlMsg");
+    if (!arg) {{ setMsg(msg, "Enter a /sys or /proc path or target:prop.", "err"); return; }}
+    const r = await apiRequest("POST", "/diag/probe", {{
+      client_id: targetDev.value,
+      probe: `${{customProbeKind.value}}:${{arg}}`
+    }}, msg);
     if (r.ok) syncControlPlane(false);
   }});
 

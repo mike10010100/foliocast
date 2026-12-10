@@ -12,24 +12,17 @@ type BatteryInfo struct {
 	IsCharging bool // True if connected to external power
 }
 
-// ReadBatteryInfo extracts battery percentage and charging status
-// using lipc property getter or sysfs fallback
+// ReadBatteryInfo extracts battery percentage and charging status.
+// It checks Linux sysfs power_supply entries first (zero subprocess forks)
+// and falls back to LIPC powerd properties if sysfs is unavailable.
 func ReadBatteryInfo(
 	lipcGetter func(prop, key string) string,
 	readFile func(string) ([]byte, error),
 ) BatteryInfo {
-	// 1. Try LIPC powerd properties
-	if lipcGetter != nil {
-		lvlStr := strings.TrimSpace(lipcGetter("com.lab126.powerd", "battLevel"))
-		if lvl, err := strconv.Atoi(lvlStr); err == nil && lvl >= 0 && lvl <= 100 {
-			isCharge := strings.TrimSpace(lipcGetter("com.lab126.powerd", "isCharging")) == "1"
-			return BatteryInfo{Level: lvl, IsCharging: isCharge}
-		}
-	}
-
-	// 2. Sysfs power supply fallback
+	// 1. Try sysfs power supply first (fast, zero forks)
 	if readFile != nil {
 		capacityPaths := []string{
+			"/sys/class/power_supply/bd71827_bat/capacity",
 			"/sys/class/power_supply/battery/capacity",
 			"/sys/class/power_supply/bd71828-battery/capacity",
 			"/sys/class/power_supply/max77696-battery/capacity",
@@ -47,6 +40,15 @@ func ReadBatteryInfo(
 					return BatteryInfo{Level: lvl, IsCharging: isCharge}
 				}
 			}
+		}
+	}
+
+	// 2. LIPC powerd fallback
+	if lipcGetter != nil {
+		lvlStr := strings.TrimSpace(lipcGetter("com.lab126.powerd", "battLevel"))
+		if lvl, err := strconv.Atoi(lvlStr); err == nil && lvl >= 0 && lvl <= 100 {
+			isCharge := strings.TrimSpace(lipcGetter("com.lab126.powerd", "isCharging")) == "1"
+			return BatteryInfo{Level: lvl, IsCharging: isCharge}
 		}
 	}
 

@@ -81,4 +81,29 @@ func TestReadBatteryInfo(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("Sysfs preferred over LIPC without invoking lipc", func(t *testing.T) {
+		lipcCalled := false
+		info := ReadBatteryInfo(
+			func(prop, key string) string {
+				lipcCalled = true
+				return "50"
+			},
+			func(path string) ([]byte, error) {
+				if path == "/sys/class/power_supply/bd71827_bat/capacity" {
+					return []byte("78\n"), nil
+				}
+				if path == "/sys/class/power_supply/bd71827_bat/status" {
+					return []byte("Discharging\n"), nil
+				}
+				return nil, errors.New("not found")
+			},
+		)
+		if lipcCalled {
+			t.Error("expected sysfs read to succeed without calling lipc")
+		}
+		if info.Level != 78 || info.IsCharging {
+			t.Errorf("ReadBatteryInfo() = %+v, want level 78, charge false", info)
+		}
+	})
 }
