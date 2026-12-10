@@ -89,6 +89,7 @@ func (tc *TrackerClient) runLifecycleAction(ctx context.Context, name string) (s
 	if name == "restart" {
 		tc.logRemote("Restart action received; re-execing client binary...")
 		tc.flushLogs(ctx)
+		tc.stopPowerListener()
 		rebuilt := buildReexecArgs(os.Args, tc.getServerURL(), tc.getViewMode(), tc.isManualViewActive())
 		if err := sysExec(BinaryPath, rebuilt, os.Environ()); err == nil {
 			return "re-execed client binary", true

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.2] - 2026-12-09
+
+### Changed
+
+- **Reversible Secondary-CPU Offlining & Idle Bluetooth Disable (`client-go/power.go`, `client-go/kindle.go`, `client-go/main.go`)**:
+  - Offlines secondary CPU cores (`/sys/devices/system/cpu/cpu[1-9]*/online` -> `0`) on `runSleepLoop` startup to eliminate idle timer wakeups and core leakage while awake, restoring all offlined cores (`1`) in `cleanup()`.
+  - Disables idle Bluetooth via official LIPC string property (`lipc-set-prop -s com.lab126.btfd BTenable 0:1`) when no Bluetooth peripheral is connected (`BTconnectedDevName` empty), leaving MediaTek WMT / Wi-Fi untouched and re-enabling (`1:1`) in `cleanup()`.
+  - Stops `lab126_gui` (`Xorg`/`awesome`/`blanket`) immediately after the first rendered frame in `runSleepLoop` (including during awake `peak` windows) rather than waiting for the first `offpeak` suspend.
+  - Cancels `startPowerListener` (`lipc-wait-event`) cleanly before `syscall.Exec` on OTA, mode switch, and restart to prevent orphaned child processes.
+  - Updated `docs/hardware_kindle.md`.
+
+---
+
 ## [2.5.1] - 2026-12-09
 
 ### Changed

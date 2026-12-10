@@ -2016,3 +2016,104 @@ func TestSetAndRestoreCPUGovernors(t *testing.T) {
 		t.Errorf("savedGovernors should be cleared after restore, got %v", tc.savedGovernors)
 	}
 }
+
+func TestOfflineSecondaryCPUs_BluetoothAndStopPowerListener(t *testing.T) {
+	patchRuntime(t)
+
+	// 1. Secondary CPU hotplug offline + restore
+	online := map[string]string{
+		"/sys/devices/system/cpu/cpu1/online": "1",
+		"/sys/devices/system/cpu/cpu2/online": "0",
+		"/sys/devices/system/cpu/cpu3/online": "1",
+	}
+	globInputs = func(pattern string) ([]string, error) {
+		return []string{
+			"/sys/devices/system/cpu/cpu1/online",
+			"/sys/devices/system/cpu/cpu2/online",
+			"/sys/devices/system/cpu/cpu3/online",
+			"/sys/devices/system/cpu/cpu4/online",
+		}, nil
+	}
+	osReadFile = func(p string) ([]byte, error) {
+		if v, ok := online[p]; ok {
+			return []byte(v + "\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	osWriteFile = func(p string, data []byte, perm os.FileMode) error {
+		if strings.Contains(p, "cpu3") {
+			return os.ErrPermission
+		}
+		online[p] = string(data)
+		return nil
+	}
+
+	tc := NewTrackerClient("http://127.0.0.1:8000", "auto")
+	tc.offlineSecondaryCPUs()
+	if online["/sys/devices/system/cpu/cpu1/online"] != "0" {
+		t.Fatalf("cpu1 online = %q, want 0", online["/sys/devices/system/cpu/cpu1/online"])
+	}
+	if len(tc.offlinedCPUs) != 1 || tc.offlinedCPUs[0] != "/sys/devices/system/cpu/cpu1/online" {
+		t.Fatalf("offlinedCPUs = %v, want [cpu1]", tc.offlinedCPUs)
+	}
+	tc.restoreSecondaryCPUs()
+	if online["/sys/devices/system/cpu/cpu1/online"] != "1" {
+		t.Errorf("cpu1 online after restore = %q, want 1", online["/sys/devices/system/cpu/cpu1/online"])
+	}
+
+	// 2. Bluetooth disable (skip when connected or already off, disable+restore when idle/on)
+	var btState, btConnected string
+	var setCalls []string
+	origCtx := execCommandContext
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		if name == "lipc-get-prop" && len(arg) >= 2 {
+			if arg[1] == "BTconnectedDevName" {
+				return origCtx(ctx, "echo", btConnected)
+			}
+			if arg[1] == "BTstate" {
+				return origCtx(ctx, "echo", btState)
+			}
+		}
+		if name == "lipc-set-prop" {
+			setCalls = append(setCalls, strings.Join(arg, " "))
+		}
+		return origCtx(ctx, "true")
+	}
+	defer func() { execCommandContext = origCtx }()
+
+	// Connected device -> must NOT disable BT
+	btConnected = "Speaker"
+	btState = "1"
+	tc.disableBluetooth()
+	if len(setCalls) != 0 || tc.disabledBluetooth {
+		t.Errorf("must not disable BT while peripheral connected: calls=%v", setCalls)
+	}
+
+	// Already off -> no-op
+	btConnected = ""
+	btState = "0"
+	tc.disableBluetooth()
+	if len(setCalls) != 0 || tc.disabledBluetooth {
+		t.Errorf("must not disable BT when already off: calls=%v", setCalls)
+	}
+
+	// Idle & on -> disables with -s com.lab126.btfd BTenable 0:1 and restores 1:1
+	btState = "1"
+	tc.disableBluetooth()
+	if len(setCalls) != 1 || setCalls[0] != "-s com.lab126.btfd BTenable 0:1" || !tc.disabledBluetooth {
+		t.Fatalf("unexpected disableBluetooth calls=%v disabled=%v", setCalls, tc.disabledBluetooth)
+	}
+	tc.restoreBluetooth()
+	if len(setCalls) != 2 || setCalls[1] != "-s com.lab126.btfd BTenable 1:1" || tc.disabledBluetooth {
+		t.Fatalf("unexpected restoreBluetooth calls=%v disabled=%v", setCalls, tc.disabledBluetooth)
+	}
+
+	// 3. stopPowerListener cancels once and clears
+	canceled := 0
+	tc.powerListenerCancel = func() { canceled++ }
+	tc.stopPowerListener()
+	tc.stopPowerListener()
+	if canceled != 1 {
+		t.Errorf("stopPowerListener called cancel %d times, want 1", canceled)
+	}
+}
