@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.3] - 2026-12-10
+
+### Changed
+
+- **Container Base Image & CI Maintenance**:
+  - Upgraded runtime Docker base image from `python:3.14-slim` to `python:3.15-slim` (#32).
+  - Exempted Dependabot PRs from the SemVer/CHANGELOG PR gate in `.github/workflows/ci.yml`.
+
 ## [2.5.2] - 2026-12-09
 
 ### Changed
