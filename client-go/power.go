@@ -26,6 +26,7 @@ var (
 	sysfsWakeAlarmPath = "/sys/class/rtc/rtc0/wakealarm"
 	powerStatePath     = "/sys/power/state"
 	cpuFreqGlob        = "/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"
+	cpuOnlineGlob      = "/sys/devices/system/cpu/cpu[1-9]*/online"
 )
 
 // setCPUGovernor switches all scaling_governor sysfs nodes to gov, remembering
@@ -66,6 +67,66 @@ func (tc *TrackerClient) restoreCPUGovernors() {
 	tc.mu.Unlock()
 	for p, orig := range saved {
 		_ = osWriteFile(p, []byte(orig), 0644)
+	}
+}
+
+// offlineSecondaryCPUs takes non-boot CPU cores (cpu1+) offline in dedicated
+// dashboard mode to eliminate idle timer wakeups and core leakage. Records
+// offlined paths so cleanup() brings them back online cleanly.
+func (tc *TrackerClient) offlineSecondaryCPUs() {
+	paths, err := globInputs(cpuOnlineGlob)
+	if err != nil || len(paths) == 0 {
+		return
+	}
+	for _, p := range paths {
+		curBytes, err := osReadFile(p)
+		if err != nil || strings.TrimSpace(string(curBytes)) != "1" {
+			continue
+		}
+		if err := osWriteFile(p, []byte("0"), 0644); err != nil {
+			continue
+		}
+		tc.mu.Lock()
+		tc.offlinedCPUs = append(tc.offlinedCPUs, p)
+		tc.mu.Unlock()
+	}
+}
+
+// restoreSecondaryCPUs brings back online any CPU cores offlined by offlineSecondaryCPUs.
+func (tc *TrackerClient) restoreSecondaryCPUs() {
+	tc.mu.Lock()
+	saved := tc.offlinedCPUs
+	tc.offlinedCPUs = nil
+	tc.mu.Unlock()
+	for _, p := range saved {
+		_ = osWriteFile(p, []byte("1"), 0644)
+	}
+}
+
+// disableBluetooth turns off Kindle's Bluetooth daemon radio via LIPC when no
+// audio/BT peripheral is connected, leaving MediaTek WMT / Wi-Fi untouched.
+func (tc *TrackerClient) disableBluetooth() {
+	if strings.TrimSpace(lipcGet("com.lab126.btfd", "BTconnectedDevName")) != "" {
+		return
+	}
+	state := strings.TrimSpace(lipcGet("com.lab126.btfd", "BTstate"))
+	if state == "" || state == "0" {
+		return
+	}
+	lipcSetStr("com.lab126.btfd", "BTenable", "0:1")
+	tc.mu.Lock()
+	tc.disabledBluetooth = true
+	tc.mu.Unlock()
+}
+
+// restoreBluetooth re-enables Bluetooth if disableBluetooth turned it off.
+func (tc *TrackerClient) restoreBluetooth() {
+	tc.mu.Lock()
+	wasDisabled := tc.disabledBluetooth
+	tc.disabledBluetooth = false
+	tc.mu.Unlock()
+	if wasDisabled {
+		lipcSetStr("com.lab126.btfd", "BTenable", "1:1")
 	}
 }
 
@@ -159,6 +220,8 @@ func (tc *TrackerClient) disarmRTC() {
 // the wall clock. Intervals below minSuspendInterval also stay awake.
 func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.CancelFunc, allowSuspend bool) {
 	tc.setCPUGovernor("powersave")
+	tc.offlineSecondaryCPUs()
+	tc.disableBluetooth()
 	prepared := false
 	needNetWake := true
 	loggedAwakeKey := ""
@@ -197,6 +260,10 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 		}
 		if serverPollSec <= 0 {
 			needNetWake = true
+		} else if !prepared {
+			tc.prepareDisplayForSleep(ctx)
+			prepared = true
+			tc.logRemote("Sleep mode: framework stopped, screensaver unloaded.")
 		}
 		// Sleep mode follows the *schedule's* cadence, deliberately ignoring the
 		// resident-mode "fast poll" hold. Otherwise an off-peak data tap held the
@@ -240,12 +307,6 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 		}
 		if wakeInterval < interval {
 			tc.logRemote(fmt.Sprintf("Sleep mode: clamped sleep interval %s -> %s (phase until %s).", interval.Round(time.Second), wakeInterval.Round(time.Second), policy.Until.Format("15:04")))
-		}
-
-		if !prepared {
-			tc.prepareDisplayForSleep(ctx)
-			prepared = true
-			tc.logRemote("Sleep mode: framework stopped, screensaver unloaded.")
 		}
 
 		// Wait for any active diagnostics (notably probeRTCWake which mutates

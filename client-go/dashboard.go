@@ -388,6 +388,7 @@ func (tc *TrackerClient) maybeUpdateBinary(ctx context.Context, serverVer, serve
 	rebuiltArgs := buildReexecArgs(os.Args, server, tc.getViewMode(), tc.isManualViewActive())
 	tc.logRemote(fmt.Sprintf("OTA update successful! Hot-reloading into v%s via syscall.Exec...", manifest.Version))
 	tc.flushLogs(ctx)
+	tc.stopPowerListener()
 	if err := sysExec(BinaryPath, rebuiltArgs, os.Environ()); err != nil {
 		tc.logRemote(fmt.Sprintf("syscall.Exec failed: %v", err))
 		recordOTAFailure(serverSHA)
@@ -599,6 +600,7 @@ func (tc *TrackerClient) processControlHeaders(ctx context.Context, header http.
 			}
 			rebuiltArgs := buildReexecArgs(stripModeFlags(os.Args), tc.getServerURL(), tc.getViewMode(), tc.isManualViewActive())
 			rebuiltArgs = append(rebuiltArgs, flags...)
+			tc.stopPowerListener()
 			if err := sysExec(BinaryPath, rebuiltArgs, os.Environ()); err != nil {
 				tc.logRemote(fmt.Sprintf("Mode relaunch exec FAILED (%v); staying in %q.", err, currentModeName()))
 			}

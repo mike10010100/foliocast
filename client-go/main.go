@@ -84,6 +84,9 @@ type TrackerClient struct {
 	lastDrawnView       string
 	lastDrawnPresent    string
 	savedGovernors      map[string]string
+	offlinedCPUs        []string
+	disabledBluetooth   bool
+	powerListenerCancel context.CancelFunc
 }
 
 // NewTrackerClient constructs an initialized TrackerClient with default channels and timeouts.
@@ -135,6 +138,16 @@ func (tc *TrackerClient) requestFullRefresh() {
 	tc.mu.Lock()
 	tc.forceFullRefresh = true
 	tc.mu.Unlock()
+}
+
+func (tc *TrackerClient) stopPowerListener() {
+	tc.mu.Lock()
+	fn := tc.powerListenerCancel
+	tc.powerListenerCancel = nil
+	tc.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func (tc *TrackerClient) closeIdleConnections() {
@@ -440,10 +453,15 @@ func run(parent context.Context) {
 	lipcSet("com.lab126.powerd", "preventScreenSaver", "1")
 
 	tc.startInputListeners(ctx, cancel)
+	plCtx, plCancel := context.WithCancel(ctx)
+	tc.mu.Lock()
+	tc.powerListenerCancel = plCancel
+	tc.mu.Unlock()
+	defer tc.stopPowerListener()
 	tc.wg.Add(1)
 	go func() {
 		defer tc.wg.Done()
-		tc.startPowerListener(ctx, cancel)
+		tc.startPowerListener(plCtx, cancel)
 	}()
 
 	initialPollSec := tc.fetchAndDrawDashboard(ctx, cancel)
