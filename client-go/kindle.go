@@ -60,7 +60,6 @@ func (tc *TrackerClient) cleanup() {
 	cancel()
 
 	tc.disarmRTC()
-	tc.restoreCPUGovernors()
 	tc.restoreSecondaryCPUs()
 	tc.restoreBluetooth()
 	lipcSet("com.lab126.powerd", "preventScreenSaver", "0")
