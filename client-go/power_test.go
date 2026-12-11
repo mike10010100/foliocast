@@ -1966,14 +1966,15 @@ func TestSleepLoop_SuspendRetryExhaustedAndInterrupts(t *testing.T) {
 	})
 }
 
-func TestSetAndRestoreCPUGovernors(t *testing.T) {
+func TestRestoreDynamicCPUGovernor(t *testing.T) {
 	patchRuntime(t)
 
 	govs := map[string]string{
-		"/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor": "ondemand",
-		"/sys/devices/system/cpu/cpu1/cpufreq/scaling_governor": "powersave",
-		"/sys/devices/system/cpu/cpu2/cpufreq/scaling_governor": "ondemand",
+		"/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor": "powersave",
+		"/sys/devices/system/cpu/cpu1/cpufreq/scaling_governor": "ondemand",
+		"/sys/devices/system/cpu/cpu2/cpufreq/scaling_governor": "interactive",
 	}
+	writes := map[string]string{}
 	globInputs = func(pattern string) ([]string, error) {
 		return []string{
 			"/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
@@ -1989,49 +1990,340 @@ func TestSetAndRestoreCPUGovernors(t *testing.T) {
 		return nil, os.ErrNotExist
 	}
 	osWriteFile = func(p string, data []byte, perm os.FileMode) error {
-		if strings.Contains(p, "cpu2") {
-			return os.ErrPermission
-		}
+		writes[p] = string(data)
 		govs[p] = string(data)
 		return nil
 	}
 
 	tc := NewTrackerClient("http://127.0.0.1:8000", "auto")
-	tc.setCPUGovernor("powersave")
-	if govs["/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"] != "powersave" {
-		t.Fatalf("cpu0 governor = %q, want powersave", govs["/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"])
+	tc.restoreDynamicCPUGovernor()
+	if govs["/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"] != "ondemand" {
+		t.Fatalf("cpu0 governor = %q, want ondemand", govs["/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"])
 	}
-	if _, saved := tc.savedGovernors["/sys/devices/system/cpu/cpu1/cpufreq/scaling_governor"]; saved {
-		t.Error("cpu1 was already powersave and should not be in savedGovernors")
+	if len(writes) != 1 {
+		t.Errorf("expected exactly 1 governor write (only powersave core), got %v", writes)
 	}
-	if _, saved := tc.savedGovernors["/sys/devices/system/cpu/cpu2/cpufreq/scaling_governor"]; saved {
-		t.Error("cpu2 write failed and should not be in savedGovernors")
+	if govs["/sys/devices/system/cpu/cpu2/cpufreq/scaling_governor"] != "interactive" {
+		t.Errorf("interactive governor should remain untouched, got %q", govs["/sys/devices/system/cpu/cpu2/cpufreq/scaling_governor"])
+	}
+}
+
+func TestParsePowerButtonIRQCount(t *testing.T) {
+	pw5 := []byte(`           CPU0
+ 57:        590   mt-eint  29 Level     chg_det_int
+ 58:          1   mt-eint  30 Edge      hall_sensor
+195:    1046379  MT_SYSIRQ 132 Level     wlan0
+196:          4  bd71828_irq  17 Edge      gpio_keys
+197:          0  bd71828_irq  14 Edge      bd71828-pwr-longpush
+198:          0  bd71828_irq  15 Edge      bd71828-pwr-midpush
+199:          5  bd71828_irq  16 Edge      bd71828-pwr-shortpush
+200:         12  bd71828_irq  12 Edge      bd71828-pwr-dcin-in
+201:         13  bd71828_irq  13 Edge      bd71828-pwr-dcin-out
+`)
+	got, ok := parsePowerButtonIRQCount(pw5)
+	if !ok || got != 10 {
+		t.Fatalf("PW5 parsePowerButtonIRQCount = (%d, %v), want (10, true) (must exclude dcin-in/out & chg_det_int)", got, ok)
 	}
 
-	tc.restoreCPUGovernors()
-	if govs["/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"] != "ondemand" {
-		t.Errorf("cpu0 governor after restore = %q, want ondemand", govs["/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"])
+	smp := []byte(`           CPU0       CPU1
+ 42:          3          7  GICv3  12 Edge      gpio-keys
+ 43:          2          4  PMIC   15 Edge      max77696-onkey
+`)
+	got, ok = parsePowerButtonIRQCount(smp)
+	if !ok || got != 16 {
+		t.Fatalf("SMP parsePowerButtonIRQCount = (%d, %v), want (16, true)", got, ok)
 	}
-	if len(tc.savedGovernors) != 0 {
-		t.Errorf("savedGovernors should be cleared after restore, got %v", tc.savedGovernors)
+
+	unknown := []byte("           CPU0\n 19: 100 GICv3 27 Level arch_timer\n")
+	if got, ok = parsePowerButtonIRQCount(unknown); ok || got != 0 {
+		t.Fatalf("unknown hardware parsePowerButtonIRQCount = (%d, %v), want (0, false)", got, ok)
 	}
+}
+
+func TestSleepLoop_SpuriousEarlyWakeAndRealPowerIRQ(t *testing.T) {
+	patchRuntime(t)
+	origSettle, origRetryDelay, origMinSuspend, origHold, origSpuriousLimit := suspendSettleDelay, suspendRetryDelay, minSuspendInterval, interactionHoldDuration, spuriousWakeLimit
+	suspendSettleDelay = 0
+	suspendRetryDelay = 1 * time.Millisecond
+	minSuspendInterval = 120 * time.Second
+	interactionHoldDuration = 20 * time.Millisecond
+	spuriousWakeLimit = 2
+	t.Cleanup(func() {
+		suspendSettleDelay = origSettle
+		suspendRetryDelay = origRetryDelay
+		minSuspendInterval = origMinSuspend
+		interactionHoldDuration = origHold
+		spuriousWakeLimit = origSpuriousLimit
+	})
+
+	origCmd := execCommand
+	origCmdCtx := execCommandContext
+	execCommand = func(name string, arg ...string) *exec.Cmd { return exec.Command("true") }
+	execCommandContext = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "true")
+	}
+	t.Cleanup(func() {
+		execCommand = origCmd
+		execCommandContext = origCmdCtx
+	})
+
+	irqFixture := func(shortpush int) []byte {
+		return []byte(fmt.Sprintf("           CPU0\n196:          4  bd71828_irq  17 Edge      gpio_keys\n199:          %d  bd71828_irq  16 Edge      bd71828-pwr-shortpush\n", shortpush))
+	}
+
+	setupOffpeakServer := func(t *testing.T, onDash func(n int32, present string)) (*httptest.Server, *[]string, *sync.Mutex) {
+		t.Helper()
+		var dashCount int32
+		var logs []string
+		var mu sync.Mutex
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/dashboard.png":
+				n := atomic.AddInt32(&dashCount, 1)
+				if onDash != nil {
+					onDash(n, r.URL.Query().Get("present"))
+				}
+				w.Header().Set("X-FolioCast-Poll-Interval", "3600")
+				w.Header().Set("X-FolioCast-Policy", "v=2;phase=overnight;suspend=1;session=90;fast=600;hold=2700;sl=8,12;views=weather")
+				w.Header().Set("X-FolioCast-Presentation", "dormant")
+				_, _ = w.Write([]byte{0x89, 0x50, 0x4E, 0x47})
+			case "/log":
+				b, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				for _, ln := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+					if ln != "" {
+						logs = append(logs, ln)
+					}
+				}
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &logs, &mu
+	}
+
+	// 1. Spurious OS wake (alarmtimer) with unchanged power-button IRQ stays dark & re-suspends
+	t.Run("spurious early wake re-suspends without interactive session", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var interactiveReqs int32
+		srv, logs, mu := setupOffpeakServer(t, func(n int32, present string) {
+			if present == "interactive" {
+				atomic.AddInt32(&interactiveReqs, 1)
+			}
+			if n >= 2 {
+				cancel()
+			}
+		})
+		GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 60} }
+		osCreate = tempFileCreate(t)
+		checkNetworkFn = func(context.Context) bool { return true }
+
+		now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+		wallNowFn = func() time.Time { return now }
+
+		var suspendCalls int32
+		var alarmArmed atomic.Bool
+		var rearmedSecs []string
+		osReadFile = func(p string) ([]byte, error) {
+			switch p {
+			case sysfsWakeAlarmPath:
+				if alarmArmed.Load() {
+					return []byte("1796968800\n"), nil
+				}
+				return []byte("0\n"), nil
+			case procInterruptsPath:
+				return irqFixture(5), nil
+			default:
+				return nil, os.ErrNotExist
+			}
+		}
+		osWriteFile = func(p string, data []byte, perm os.FileMode) error {
+			if p == sysfsWakeAlarmPath {
+				s := string(data)
+				if s == "0" {
+					alarmArmed.Store(false)
+				} else if strings.HasPrefix(s, "+") {
+					alarmArmed.Store(true)
+					rearmedSecs = append(rearmedSecs, s)
+				}
+			}
+			if p == powerStatePath && string(data) == "mem" {
+				c := atomic.AddInt32(&suspendCalls, 1)
+				if c == 1 {
+					// Spurious 00:09 AM wake: 8m39s elapsed, RTC still armed, IRQ count unchanged
+					now = now.Add(8*time.Minute + 39*time.Second)
+				} else {
+					// Real RTC wake for remaining time: hardware clears wakealarm
+					now = now.Add(51*time.Minute + 21*time.Second)
+					alarmArmed.Store(false)
+				}
+			}
+			return nil
+		}
+
+		tc := NewTrackerClient(srv.URL, "auto")
+		tc.startLogSender(ctx)
+		tc.runSleepLoop(ctx, cancel, true)
+		tc.Wait()
+
+		if atomic.LoadInt32(&suspendCalls) != 2 {
+			t.Errorf("suspend calls = %d, want 2 (re-suspend after spurious wake)", suspendCalls)
+		}
+		if atomic.LoadInt32(&interactiveReqs) != 0 {
+			t.Errorf("spurious wake must not trigger interactive requests, got %d", interactiveReqs)
+		}
+		if len(rearmedSecs) < 2 {
+			t.Errorf("expected RTC re-arm after spurious wake, got %v", rearmedSecs)
+		}
+		mu.Lock()
+		joined := strings.Join(*logs, "\n")
+		mu.Unlock()
+		if strings.Contains(joined, "Power-button wake") {
+			t.Errorf("spurious wake must not log Power-button wake:\n%s", joined)
+		}
+		if !strings.Contains(joined, "spurious=1") {
+			t.Errorf("expected spurious=1 in wake log, got:\n%s", joined)
+		}
+	})
+
+	// 2. Real human power-button wake increments IRQ count and enters interactive session
+	t.Run("real power button IRQ delta triggers interactive session", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var interactiveReqs int32
+		srv, logs, mu := setupOffpeakServer(t, func(n int32, present string) {
+			if present == "interactive" {
+				atomic.AddInt32(&interactiveReqs, 1)
+			}
+			if n >= 3 {
+				cancel()
+			}
+		})
+		GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 60} }
+		osCreate = tempFileCreate(t)
+		checkNetworkFn = func(context.Context) bool { return true }
+
+		now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+		wallNowFn = func() time.Time { return now }
+
+		var shortpush atomic.Int32
+		shortpush.Store(5)
+		osReadFile = func(p string) ([]byte, error) {
+			switch p {
+			case sysfsWakeAlarmPath:
+				return []byte("1796968800\n"), nil
+			case procInterruptsPath:
+				return irqFixture(int(shortpush.Load())), nil
+			default:
+				return nil, os.ErrNotExist
+			}
+		}
+		osWriteFile = func(p string, data []byte, perm os.FileMode) error {
+			if p == powerStatePath && string(data) == "mem" {
+				now = now.Add(5 * time.Minute)
+				shortpush.Add(1) // Hardware power-button IRQ fired
+			}
+			return nil
+		}
+
+		tc := NewTrackerClient(srv.URL, "auto")
+		tc.startLogSender(ctx)
+		tc.runSleepLoop(ctx, cancel, true)
+		tc.Wait()
+
+		if atomic.LoadInt32(&interactiveReqs) == 0 {
+			t.Errorf("real power-button IRQ wake must request interactive dashboard")
+		}
+		mu.Lock()
+		joined := strings.Join(*logs, "\n")
+		mu.Unlock()
+		if !strings.Contains(joined, "Power-button wake after") {
+			t.Errorf("expected Power-button wake log, got:\n%s", joined)
+		}
+	})
+
+	// 3. Spurious wake exceeding spuriousWakeLimit exits cleanly without interactive session
+	t.Run("spurious wake limit breaks out non-interactively", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var interactiveReqs int32
+		srv, logs, mu := setupOffpeakServer(t, func(n int32, present string) {
+			if present == "interactive" {
+				atomic.AddInt32(&interactiveReqs, 1)
+			}
+			if n >= 2 {
+				cancel()
+			}
+		})
+		GetBatteryInfo = func() BatteryInfo { return BatteryInfo{Level: 60} }
+		osCreate = tempFileCreate(t)
+		checkNetworkFn = func(context.Context) bool { return true }
+
+		now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+		wallNowFn = func() time.Time { return now }
+
+		var suspendCalls int32
+		osReadFile = func(p string) ([]byte, error) {
+			switch p {
+			case sysfsWakeAlarmPath:
+				return []byte("1796968800\n"), nil
+			case procInterruptsPath:
+				return irqFixture(5), nil
+			default:
+				return nil, os.ErrNotExist
+			}
+		}
+		osWriteFile = func(p string, data []byte, perm os.FileMode) error {
+			if p == powerStatePath && string(data) == "mem" {
+				atomic.AddInt32(&suspendCalls, 1)
+				now = now.Add(5 * time.Minute)
+			}
+			return nil
+		}
+
+		tc := NewTrackerClient(srv.URL, "auto")
+		tc.startLogSender(ctx)
+		tc.runSleepLoop(ctx, cancel, true)
+		tc.Wait()
+
+		// spuriousWakeLimit=2 -> 3rd spurious wake breaks out without interactive session
+		if atomic.LoadInt32(&suspendCalls) != 3 {
+			t.Errorf("suspend calls = %d, want 3 (2 re-suspends + cap break)", suspendCalls)
+		}
+		if atomic.LoadInt32(&interactiveReqs) != 0 {
+			t.Errorf("capped spurious wakes must not enter interactive session, got %d", interactiveReqs)
+		}
+		mu.Lock()
+		joined := strings.Join(*logs, "\n")
+		mu.Unlock()
+		if !strings.Contains(joined, "spurious=3") {
+			t.Errorf("expected spurious=3 in wake log, got:\n%s", joined)
+		}
+	})
 }
 
 func TestOfflineSecondaryCPUs_BluetoothAndStopPowerListener(t *testing.T) {
 	patchRuntime(t)
 
-	// 1. Secondary CPU hotplug offline + restore
+	// 1. Secondary CPU hotplug offline + restore (including OTA-inherited offline cpu2)
 	online := map[string]string{
 		"/sys/devices/system/cpu/cpu1/online": "1",
 		"/sys/devices/system/cpu/cpu2/online": "0",
 		"/sys/devices/system/cpu/cpu3/online": "1",
+		"/sys/devices/system/cpu/cpu5/online": "bad",
 	}
+	writes := map[string]int{}
 	globInputs = func(pattern string) ([]string, error) {
 		return []string{
 			"/sys/devices/system/cpu/cpu1/online",
 			"/sys/devices/system/cpu/cpu2/online",
 			"/sys/devices/system/cpu/cpu3/online",
 			"/sys/devices/system/cpu/cpu4/online",
+			"/sys/devices/system/cpu/cpu5/online",
 		}, nil
 	}
 	osReadFile = func(p string) ([]byte, error) {
@@ -2044,6 +2336,7 @@ func TestOfflineSecondaryCPUs_BluetoothAndStopPowerListener(t *testing.T) {
 		if strings.Contains(p, "cpu3") {
 			return os.ErrPermission
 		}
+		writes[p]++
 		online[p] = string(data)
 		return nil
 	}
@@ -2053,12 +2346,15 @@ func TestOfflineSecondaryCPUs_BluetoothAndStopPowerListener(t *testing.T) {
 	if online["/sys/devices/system/cpu/cpu1/online"] != "0" {
 		t.Fatalf("cpu1 online = %q, want 0", online["/sys/devices/system/cpu/cpu1/online"])
 	}
-	if len(tc.offlinedCPUs) != 1 || tc.offlinedCPUs[0] != "/sys/devices/system/cpu/cpu1/online" {
-		t.Fatalf("offlinedCPUs = %v, want [cpu1]", tc.offlinedCPUs)
+	if writes["/sys/devices/system/cpu/cpu2/online"] != 0 {
+		t.Errorf("cpu2 was already offline and should not be written during offlineSecondaryCPUs")
+	}
+	if len(tc.offlinedCPUs) != 2 {
+		t.Fatalf("offlinedCPUs = %v, want [cpu1, cpu2]", tc.offlinedCPUs)
 	}
 	tc.restoreSecondaryCPUs()
-	if online["/sys/devices/system/cpu/cpu1/online"] != "1" {
-		t.Errorf("cpu1 online after restore = %q, want 1", online["/sys/devices/system/cpu/cpu1/online"])
+	if online["/sys/devices/system/cpu/cpu1/online"] != "1" || online["/sys/devices/system/cpu/cpu2/online"] != "1" {
+		t.Errorf("cpus online after restore = %v, want cpu1=1 and cpu2=1", online)
 	}
 
 	// 2. Bluetooth disable (skip when connected or already off, disable+restore when idle/on)

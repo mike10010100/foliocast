@@ -83,7 +83,6 @@ type TrackerClient struct {
 	rendersSinceFull    int
 	lastDrawnView       string
 	lastDrawnPresent    string
-	savedGovernors      map[string]string
 	offlinedCPUs        []string
 	disabledBluetooth   bool
 	powerListenerCancel context.CancelFunc

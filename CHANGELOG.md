@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.4] - 2026-12-11
+
+### Fixed
+
+- **Spurious OS Early-Wake Filtering (`client-go/power.go`)**:
+  - Snapshots physical power-button / magnetic-cover IRQ counts (`gpio_keys`, `bd71828-pwr-*push`, `hall_sensor`, `pwrkey`/`onkey`, explicitly excluding charger `dcin-in`/`dcin-out` IRQs) from `/proc/interrupts` across `/sys/power/state` suspends.
+  - When an early resume occurs with `/sys/class/rtc/rtc0/wakealarm` still armed and zero power-button IRQ or `KEY_POWER` delta (such as Lab126's daily `00:09` `alarmtimer`/`AdmDaemon` wake), stays dark with Wi-Fi off and immediately re-suspends for the remaining schedule window instead of falsely turning on the frontlight and launching an interactive session (bounded by `spuriousWakeLimit`, failing open on unfamiliar hardware).
+- **OTA Secondary-CPU Cleanup Tracking (`client-go/power.go`)**:
+  - Records secondary CPU cores already offlined across an OTA `syscall.Exec` hot-reload in `offlinedCPUs` so `cleanup()` always restores all cores cleanly on exit.
+
+### Changed
+
+- **Dynamic CPU Frequency Scaling With Single-Core Offlining (`client-go/power.go`, `client-go/kindle.go`, `client-go/main.go`, `docs/hardware_kindle.md`)**:
+  - Stopped pinning CPU scaling governors to `powersave` (which hurt race-to-idle during 60s active `peak` fetch/render bursts in live PW5 coulomb-counter telemetry) while keeping secondary CPU cores (`cpu1+`) offline.
+  - Automatically restores any `powersave`-pinned cores inherited across an OTA hot-reload from `v2.5.1`–`v2.5.3` back to `ondemand` on startup without requiring a reboot.
+
+---
+
 ## [2.5.3] - 2026-12-10
 
 ### Changed

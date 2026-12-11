@@ -15,23 +15,42 @@ var (
 	suspendSettleDelay = 2 * time.Second
 	suspendRetryLimit  = 2
 	suspendRetryDelay  = 3 * time.Second
+	spuriousWakeLimit  = 5
 	wakeAnomalySlack   = 15 * time.Second
 )
 
-// Sysfs wakealarm and power-state nodes. On the PW5 (BD71828 RTC) the kernel
-// wakealarm is the reliable wake source; powerd's rtcWakeup is only writable
-// inside its readyToSuspend window and adds a ~60s delay, so we drive the
-// kernel directly.
+// Sysfs wakealarm, power-state, CPU, and interrupt nodes. On the PW5 (BD71828
+// RTC) the kernel wakealarm is the reliable wake source; powerd's rtcWakeup is
+// only writable inside its readyToSuspend window and adds a ~60s delay, so we
+// drive the kernel directly.
 var (
 	sysfsWakeAlarmPath = "/sys/class/rtc/rtc0/wakealarm"
 	powerStatePath     = "/sys/power/state"
 	cpuFreqGlob        = "/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"
 	cpuOnlineGlob      = "/sys/devices/system/cpu/cpu[1-9]*/online"
+	procInterruptsPath = "/proc/interrupts"
 )
 
-// setCPUGovernor switches all scaling_governor sysfs nodes to gov, remembering
-// each core's previous governor so cleanup() can restore it cleanly.
-func (tc *TrackerClient) setCPUGovernor(gov string) {
+// humanWakeIRQKeywords match /proc/interrupts labels for physical user wake
+// inputs (power key and magnetic cover) while excluding charger/AC interrupts
+// (e.g. bd71828-pwr-dcin-in) and kernel alarmtimer wakes.
+var humanWakeIRQKeywords = []string{
+	"pwr-shortpush",
+	"pwr-midpush",
+	"pwr-longpush",
+	"gpio_keys",
+	"gpio-keys",
+	"pwrkey",
+	"power_key",
+	"onkey",
+	"hall_sensor",
+}
+
+// restoreDynamicCPUGovernor switches any CPU scaling_governor currently pinned
+// to "powersave" (e.g. inherited across an OTA syscall.Exec from v2.5.1-v2.5.3)
+// back to "ondemand" so 60s peak fetch/render bursts race to idle cleanly.
+// Cores already using a dynamic governor are left untouched.
+func (tc *TrackerClient) restoreDynamicCPUGovernor() {
 	paths, err := globInputs(cpuFreqGlob)
 	if err != nil || len(paths) == 0 {
 		return
@@ -41,38 +60,60 @@ func (tc *TrackerClient) setCPUGovernor(gov string) {
 		if err != nil {
 			continue
 		}
-		cur := strings.TrimSpace(string(curBytes))
-		if cur == "" || cur == gov {
-			continue
+		if strings.TrimSpace(string(curBytes)) == "powersave" {
+			_ = osWriteFile(p, []byte("ondemand"), 0644)
 		}
-		if err := osWriteFile(p, []byte(gov), 0644); err != nil {
-			continue
-		}
-		tc.mu.Lock()
-		if tc.savedGovernors == nil {
-			tc.savedGovernors = make(map[string]string)
-		}
-		if _, exists := tc.savedGovernors[p]; !exists {
-			tc.savedGovernors[p] = cur
-		}
-		tc.mu.Unlock()
 	}
 }
 
-// restoreCPUGovernors restores any CPU frequency governors changed by setCPUGovernor.
-func (tc *TrackerClient) restoreCPUGovernors() {
-	tc.mu.Lock()
-	saved := tc.savedGovernors
-	tc.savedGovernors = nil
-	tc.mu.Unlock()
-	for p, orig := range saved {
-		_ = osWriteFile(p, []byte(orig), 0644)
+// parsePowerButtonIRQCount sums per-CPU interrupt counts in /proc/interrupts
+// for physical power-button and magnetic-cover wake IRQs. Returns (0, false)
+// when no recognized power-button IRQ line is present so callers fail open on
+// unfamiliar hardware.
+func parsePowerButtonIRQCount(data []byte) (uint64, bool) {
+	var total uint64
+	matched := false
+	for _, line := range strings.Split(string(data), "\n") {
+		colon := strings.IndexByte(line, ':')
+		if colon < 0 {
+			continue
+		}
+		rest := line[colon+1:]
+		lower := strings.ToLower(rest)
+		isHumanIRQ := false
+		for _, kw := range humanWakeIRQKeywords {
+			if strings.Contains(lower, kw) {
+				isHumanIRQ = true
+				break
+			}
+		}
+		if !isHumanIRQ {
+			continue
+		}
+		matched = true
+		for _, f := range strings.Fields(rest) {
+			n, err := strconv.ParseUint(f, 10, 64)
+			if err != nil {
+				break
+			}
+			total += n
+		}
 	}
+	return total, matched
+}
+
+func readPowerButtonIRQCount() (uint64, bool) {
+	data, err := osReadFile(procInterruptsPath)
+	if err != nil {
+		return 0, false
+	}
+	return parsePowerButtonIRQCount(data)
 }
 
 // offlineSecondaryCPUs takes non-boot CPU cores (cpu1+) offline in dedicated
-// dashboard mode to eliminate idle timer wakeups and core leakage. Records
-// offlined paths so cleanup() brings them back online cleanly.
+// dashboard mode to eliminate idle timer wakeups and core leakage. Records both
+// newly offlined cores and cores already offlined across an OTA syscall.Exec so
+// cleanup() always brings them back online cleanly.
 func (tc *TrackerClient) offlineSecondaryCPUs() {
 	paths, err := globInputs(cpuOnlineGlob)
 	if err != nil || len(paths) == 0 {
@@ -80,10 +121,15 @@ func (tc *TrackerClient) offlineSecondaryCPUs() {
 	}
 	for _, p := range paths {
 		curBytes, err := osReadFile(p)
-		if err != nil || strings.TrimSpace(string(curBytes)) != "1" {
+		if err != nil {
 			continue
 		}
-		if err := osWriteFile(p, []byte("0"), 0644); err != nil {
+		cur := strings.TrimSpace(string(curBytes))
+		if cur == "1" {
+			if err := osWriteFile(p, []byte("0"), 0644); err != nil {
+				continue
+			}
+		} else if cur != "0" {
 			continue
 		}
 		tc.mu.Lock()
@@ -219,7 +265,7 @@ func (tc *TrackerClient) disarmRTC() {
 // `allowSuspend` gates the whole path for safe testing; without it we wait on
 // the wall clock. Intervals below minSuspendInterval also stay awake.
 func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.CancelFunc, allowSuspend bool) {
-	tc.setCPUGovernor("powersave")
+	tc.restoreDynamicCPUGovernor()
 	tc.offlineSecondaryCPUs()
 	tc.disableBluetooth()
 	prepared := false
@@ -349,22 +395,38 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 			return
 		}
 
+		tc.drainPowerWake()
+		prePowerIRQ, prePowerIRQOK := readPowerButtonIRQCount()
 		totalElapsed := time.Duration(0)
 		var err error
 		retries := 0
+		spuriousWakes := 0
 		powerWakeDuringRetry := false
+		humanWake := false
 		for {
 			var elapsed time.Duration
 			elapsed, err = tc.enterSuspend()
 			totalElapsed += elapsed
+			isSpurious := false
 			if err == nil {
-				break
-			}
-			if retries >= suspendRetryLimit || elapsed >= 10*time.Second {
-				break
-			}
-			remaining := wakeInterval - totalElapsed
-			if remaining < minSuspendInterval {
+				if !tc.rtcAlarmStillArmed() {
+					break
+				}
+				postPowerIRQ, postPowerIRQOK := readPowerButtonIRQCount()
+				if tc.consumePowerWake() || !prePowerIRQOK || !postPowerIRQOK || postPowerIRQ > prePowerIRQ {
+					humanWake = true
+					break
+				}
+				// Early resume with our RTC still armed and zero power-button IRQ delta
+				// (e.g. Lab126's daily alarmtimer/AdmDaemon wake): stay dark with Wi-Fi
+				// off and immediately re-suspend for the remaining interval.
+				spuriousWakes++
+				if spuriousWakes > spuriousWakeLimit || wakeInterval-totalElapsed < minSuspendInterval {
+					tc.disarmRTC()
+					break
+				}
+				isSpurious = true
+			} else if retries >= suspendRetryLimit || elapsed >= 10*time.Second || wakeInterval-totalElapsed < minSuspendInterval {
 				break
 			}
 			ok, pWake := tc.sleepRetryBackoff(ctx, suspendRetryDelay)
@@ -379,11 +441,18 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 				break
 			}
 			totalElapsed += suspendRetryDelay
-			remaining = wakeInterval - totalElapsed
+			remaining := wakeInterval - totalElapsed
 			if remaining < minSuspendInterval || !tc.armSysfsWake(remaining) {
+				if isSpurious {
+					tc.disarmRTC()
+				}
 				break
 			}
-			retries++
+			if isSpurious {
+				prePowerIRQ, prePowerIRQOK = readPowerButtonIRQCount()
+			} else {
+				retries++
+			}
 		}
 
 		tc.closeIdleConnections()
@@ -391,10 +460,14 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 		tc.requestFullRefresh()
 		tc.setWireless(true)
 
-		if powerWakeDuringRetry {
+		if powerWakeDuringRetry || humanWake {
 			tc.disarmRTC()
 			tc.drainPowerWake()
-			tc.logRemote(fmt.Sprintf("Power-button wake during suspend retry after %s: starting interactive session.", totalElapsed.Round(time.Second)))
+			if powerWakeDuringRetry {
+				tc.logRemote(fmt.Sprintf("Power-button wake during suspend retry after %s: starting interactive session.", totalElapsed.Round(time.Second)))
+			} else {
+				tc.logRemote(fmt.Sprintf("Power-button wake after %s: starting interactive session.", totalElapsed.Round(time.Second)))
+			}
 			if !tc.runInteractiveSession(ctx, cancel, policy) {
 				tc.cleanup()
 				return
@@ -415,24 +488,16 @@ func (tc *TrackerClient) runSleepLoop(ctx context.Context, cancel context.Cancel
 			continue
 		}
 
-		// Wake reason: a fired RTC alarm clears itself, so a still-armed alarm
-		// means a person woke us by pressing the power button, not the schedule.
-		if tc.rtcAlarmStillArmed() {
-			tc.disarmRTC()
-			tc.drainPowerWake()
-			tc.logRemote(fmt.Sprintf("Power-button wake after %s: starting interactive session.", totalElapsed.Round(time.Second)))
-			if !tc.runInteractiveSession(ctx, cancel, policy) {
-				tc.cleanup()
-				return
-			}
-			continue
-		}
 		drift := totalElapsed - wakeInterval
 		if drift < 0 {
 			drift = -drift
 		}
-		if retries > 0 || drift > wakeAnomalySlack {
-			wakeLog = fmt.Sprintf("Sleep mode: woke after %s (expected %s, retries=%d).", totalElapsed.Round(time.Second), wakeInterval.Round(time.Second), retries)
+		if retries > 0 || spuriousWakes > 0 || drift > wakeAnomalySlack {
+			if spuriousWakes > 0 {
+				wakeLog = fmt.Sprintf("Sleep mode: woke after %s (expected %s, retries=%d, spurious=%d).", totalElapsed.Round(time.Second), wakeInterval.Round(time.Second), retries, spuriousWakes)
+			} else {
+				wakeLog = fmt.Sprintf("Sleep mode: woke after %s (expected %s, retries=%d).", totalElapsed.Round(time.Second), wakeInterval.Round(time.Second), retries)
+			}
 		}
 	}
 }
@@ -474,6 +539,15 @@ func (tc *TrackerClient) runInteractiveSession(ctx context.Context, cancel conte
 		sessionTimeout = interactionHoldDuration
 	}
 	return tc.interactionAwake(ctx, cancel, sessionTimeout)
+}
+
+func (tc *TrackerClient) consumePowerWake() bool {
+	select {
+	case <-tc.powerWakeCh:
+		return true
+	default:
+		return false
+	}
 }
 
 func (tc *TrackerClient) drainPowerWake() {

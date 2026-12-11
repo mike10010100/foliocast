@@ -118,7 +118,7 @@ During interactive phases or power-button sessions, bottom-edge touch zones (`y 
 
 Pressing the physical Kindle power button emits `KEY_POWER` (`116`) on `/dev/input/event0`:
 - **In Dedicated Low-Power Mode (`sleep` / `sleep-suspend`, the Docker default)**:
-  - **While suspended or on an idle/dormant screen**: Wakes the SoC (detected via a still-armed RTC wakealarm) or handles `KEY_POWER` while awake to start a 90-second interactive session with session lighting and live touch buttons (switching to `interaction_view`, e.g. `transit_bus`, if configured on overnight/dormant phases).
+  - **While suspended or on an idle/dormant screen**: Wakes the SoC (verified via a still-armed RTC wakealarm paired with a physical power-button/cover `/proc/interrupts` IRQ or `KEY_POWER` event, so internal OS `alarmtimer` wakes stay dark and immediately re-suspend) or handles `KEY_POWER` while awake to start a 90-second interactive session with session lighting and live touch buttons (switching to `interaction_view`, e.g. `transit_bus`, if configured on overnight/dormant phases).
   - **During an active interactive session**: Pressing power exits the interactive session early and returns to idle/suspend (never killing the wall monitor).
 - **In `resident` Mode**: Pressing the power button cleanly exits FolioCast, restarts `lab126_gui`, and returns to Kindle Home.
 
@@ -147,9 +147,9 @@ lipc-set-prop -i com.lab126.cmd wirelessEnable 0
 ### 5.2 Kernel Suspend, RTC Wakealarms & `powerd` Hibernation Safety
 
 In `sleep-suspend` mode (`client-go/power.go`):
-1. Switches CPU frequency scaling governors (`/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`) to `powersave`, offlines secondary CPU cores (`/sys/devices/system/cpu/cpu[1-9]*/online`) to eliminate idle timer wakeups, disables idle Bluetooth via `com.lab126.btfd` (`BTenable 0:1` when no device is connected), and stops `lab126_gui` + unloads `blanket` screensaver overlays right after the first render (all restored cleanly in `cleanup()`).
+1. Offlines secondary CPU cores (`/sys/devices/system/cpu/cpu[1-9]*/online` -> `0`) to eliminate idle timer wakeups and core leakage while keeping dynamic CPU frequency scaling (`ondemand`) so active 60s `peak` fetch/render bursts race to idle cleanly, disables idle Bluetooth via `com.lab126.btfd` (`BTenable 0:1` when no device is connected), and stops `lab126_gui` + unloads `blanket` screensaver overlays right after the first render (all restored cleanly in `cleanup()`).
 2. Reads battery telemetry directly from Linux sysfs (`/sys/class/power_supply/bd71827_bat/` on PW5, with `lipc` fallback) and clamps sleep/awake durations to the next schedule phase boundary (`min(poll_interval, until - now)`). Intervals under `minSuspendInterval` (120s) stay awake on wall-clock timers.
-3. Clears and arms `/sys/class/rtc/rtc0/wakealarm` (`0` then `+<seconds>`), disables Wi-Fi (`wirelessEnable 0`), settles for 2s, and writes `mem` to `/sys/power/state` (automatically retrying transient early kernel rejects up to 2× with Wi-Fi still off before falling back to wall-clock wait).
+3. Clears and arms `/sys/class/rtc/rtc0/wakealarm` (`0` then `+<seconds>`), disables Wi-Fi (`wirelessEnable 0`), settles for 2s, snapshots physical power-button/cover IRQ counts in `/proc/interrupts`, and writes `mem` to `/sys/power/state`. Transient early kernel rejects retry up to 2× with Wi-Fi still off; spurious internal OS wakes (still-armed RTC with zero power-button IRQ delta) stay dark and immediately re-suspend for the remaining interval.
 4. Keeps `preventScreenSaver=1` asserted across kernel suspends and re-asserts it after post-resume `waitForNetwork` (which polls `/proc/net/route` directly at 150ms intervals with zero subprocess forks), preventing `powerd`'s inactivity timer from hijacking the device into deep hibernation.
 
 ### 5.3 Bounded Timeouts & Persistent Device Identity
